@@ -255,7 +255,7 @@ func (self *deadClientSweeper) sweep() int {
 		if !buffer.releaseDestination(view, now, mode == governShadow, func() {
 			sequences = buffer.CancelDestination(view.DestinationId)
 			if provider.localUserNat != nil {
-				flows = provider.localUserNat.CancelSource(view.DestinationId)
+				flows = provider.localUserNat.cancelProviderSource(view.DestinationId, provider.sourceRetirementOwnerId)
 			}
 		}) {
 			continue

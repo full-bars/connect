@@ -288,7 +288,7 @@ func (owner *providerReliablePacket) enterTcp(tcp4 *Tcp4Buffer, tcp6 *Tcp6Buffer
 		}
 		tcp.ttl = packet[8]
 		attempt = func() (bool, error) {
-			return tcp4.sendTransferKeyWithOwner(owner.source, owner.peer.TransferKey, owner.peer.ProvideMode, &tcp, 0, owner.packet, &owner.credit, owner)
+			return tcp4.sendTransferKeyWithOwner(owner.source, owner.peer.TransferKey, owner.peer.ProvideMode, &tcp, 0, owner.packet, &owner.credit, owner, owner.provider.sourceRetirementOwnerId)
 		}
 	} else {
 		protocol, source, destination, transport, valid := parseIpv6(packet)
@@ -298,7 +298,7 @@ func (owner *providerReliablePacket) enterTcp(tcp4 *Tcp4Buffer, tcp6 *Tcp6Buffer
 		}
 		tcp.ttl = packet[7]
 		attempt = func() (bool, error) {
-			return tcp6.sendTransferKeyWithOwner(owner.source, owner.peer.TransferKey, owner.peer.ProvideMode, &tcp, 0, owner.packet, &owner.credit, owner)
+			return tcp6.sendTransferKeyWithOwner(owner.source, owner.peer.TransferKey, owner.peer.ProvideMode, &tcp, 0, owner.packet, &owner.credit, owner, owner.provider.sourceRetirementOwnerId)
 		}
 	}
 	if !protocolOnlyFrame(protocol.MessageType_IpIpPacketToProvider, true, packet) {

@@ -455,13 +455,13 @@ func TestLocalUserNat_CancelSourceSumsShardsAndForgetsEndedOnes(t *testing.T) {
 	defer nat.Close()
 	source := NewId()
 	base := nat.CancelSource(source)
-	unsubA := nat.addSourceCancel(func(id Id) int {
+	unsubA := nat.addSourceCancel(func(id Id, _ uint64) int {
 		if id == source {
 			return 2
 		}
 		return 0
 	})
-	unsubB := nat.addSourceCancel(func(Id) int { return 3 })
+	unsubB := nat.addSourceCancel(func(Id, uint64) int { return 3 })
 	if got := nat.CancelSource(source); got != base+5 {
 		t.Fatalf("cancelled %d flows, want %d", got, base+5)
 	}
@@ -556,5 +556,65 @@ func TestDeadClientSweeper_AckBeforeCancelKeepsSequence(t *testing.T) {
 	after := DeadClientStatsNow()
 	if after.Released != before.Released || after.ByReasonSmall != before.ByReasonSmall {
 		t.Fatalf("the recovered destination was counted as released: before %+v after %+v", before, after)
+	}
+}
+
+func TestDeadClientSweeper_CancelSourceKeepsReplacementFlows(t *testing.T) {
+	t.Cleanup(setDeadClientModeForTest(governEnforce))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	natSettings := DefaultLocalUserNatSettingsWithBufferSize(16)
+	flows := make(chan *TcpSequence, 2)
+	natSettings.TcpBufferSettings.beforeSequenceRunWithStateForTest = func(flow *TcpSequence) {
+		flows <- flow
+		<-ctx.Done()
+	}
+	nat := NewLocalUserNat(ctx, "test", natSettings)
+	defer nat.Close()
+	providerSettings := DefaultRemoteUserNatProviderSettings()
+	providerSettings.SecurityPolicyGenerator = DisableSecurityPolicyWithStats
+	source := SourceId(NewId())
+	providers := make([]*RemoteUserNatProvider, 2)
+	tcpFlows := make([]*TcpSequence, 2)
+	for i := range providers {
+		client := NewClient(ctx, NewId(), NewNoContractClientOob(), DefaultClientSettings())
+		t.Cleanup(client.Close)
+		provider := NewRemoteUserNatProvider(client, nat, providerSettings)
+		t.Cleanup(provider.Close)
+		providers[i] = provider
+		path := icmpTcpTestPath(4)
+		path.SourcePort += i
+		packet := MessagePoolCopy(ipOosTcpPacketSequence(path, tcpFlagSyn, 100, nil))
+		frame, err := ipPacketToProviderFrame(packet, DefaultProtocolVersion)
+		if err != nil {
+			MessagePoolReturn(packet)
+			t.Fatal(err)
+		}
+		provider.ClientReceive(source, []*protocol.Frame{frame}, Peer{ProvideMode: protocol.ProvideMode_Public})
+		MessagePoolReturn(frame.MessageBytes)
+		if !frame.Raw {
+			MessagePoolReturn(packet)
+		}
+		select {
+		case tcpFlows[i] = <-flows:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("provider %d flow did not enter shared NAT", i)
+		}
+	}
+	now := time.Unix(200000, 0)
+	sweeper := newDeadClientSweeper(func() []*RemoteUserNatProvider { return providers })
+	sweeper.now = func() time.Time { return now }
+	sweeper.emit = func(string) {}
+	silent := providers[0].client.sendBuffer.yieldFor(source.SourceId)
+	silent.noteSend(100, now.Add(-sweeper.policy.HardSilence-time.Second).UnixNano())
+	silent.noteSend(100, now.Add(-time.Second).UnixNano())
+	live := providers[1].client.sendBuffer.yieldFor(source.SourceId)
+	live.noteLive(now.Add(-time.Second).UnixNano())
+
+	if released := sweeper.sweep(); released != 1 {
+		t.Fatalf("released %d destinations, want 1", released)
+	}
+	if tcpFlows[0].ctx.Err() == nil || tcpFlows[1].ctx.Err() != nil {
+		t.Fatalf("silent generation flow = %v, replacement flow = %v", tcpFlows[0].ctx.Err(), tcpFlows[1].ctx.Err())
 	}
 }

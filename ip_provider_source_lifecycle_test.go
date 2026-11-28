@@ -929,7 +929,7 @@ func TestLocalUserNatProtocolBuffersRetireExactSource(t *testing.T) {
 	}
 	if sent, err := udpBuffer.udpSend(
 		3, rejectedSource, TransferKey{}, protocol.ProvideMode_Public,
-		4, &parsedUdp{}, 0, nil,
+		4, &parsedUdp{}, 0, nil, 0,
 	); err != nil || sent {
 		t.Fatalf("retired UDP source was recreated: sent=%t err=%v", sent, err)
 	}

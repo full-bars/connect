@@ -812,7 +812,7 @@ type LocalUserNat struct {
 	// per-shard buffers register a source canceller so one client's flows can be
 	// released from outside the shard goroutines, see ip_dead_client.go
 	sourceCancelMutex  sync.Mutex
-	sourceCancels      map[uint64]func(sourceId Id) int
+	sourceCancels      map[uint64]func(sourceId Id, providerGeneration uint64) int
 	nextSourceCancelId uint64
 	// provider callback that retains the transfer lane
 	receiveTransferCallbacks *CallbackList[receiveTransferPacketFunction]
@@ -987,11 +987,11 @@ func (self *LocalUserNat) newSourceRetirementOwner() uint64 {
 
 // Publishes one exact-source tombstone for an owner. Protocol callbacks run
 // addSourceCancel registers a per-shard canceller and returns its unregister.
-func (self *LocalUserNat) addSourceCancel(cancel func(sourceId Id) int) func() {
+func (self *LocalUserNat) addSourceCancel(cancel func(sourceId Id, providerGeneration uint64) int) func() {
 	self.sourceCancelMutex.Lock()
 	defer self.sourceCancelMutex.Unlock()
 	if self.sourceCancels == nil {
-		self.sourceCancels = map[uint64]func(sourceId Id) int{}
+		self.sourceCancels = map[uint64]func(sourceId Id, providerGeneration uint64) int{}
 	}
 	self.nextSourceCancelId += 1
 	id := self.nextSourceCancelId
@@ -1006,15 +1006,26 @@ func (self *LocalUserNat) addSourceCancel(cancel func(sourceId Id) int) func() {
 // CancelSource cancels every UDP and TCP flow of one source client across all
 // shards and returns how many flows were cancelled.
 func (self *LocalUserNat) CancelSource(sourceId Id) int {
+	return self.cancelSource(sourceId, 0)
+}
+
+func (self *LocalUserNat) cancelProviderSource(sourceId Id, providerGeneration uint64) int {
+	if providerGeneration == 0 {
+		return 0
+	}
+	return self.cancelSource(sourceId, providerGeneration)
+}
+
+func (self *LocalUserNat) cancelSource(sourceId Id, providerGeneration uint64) int {
 	self.sourceCancelMutex.Lock()
-	cancels := make([]func(sourceId Id) int, 0, len(self.sourceCancels))
+	cancels := make([]func(sourceId Id, providerGeneration uint64) int, 0, len(self.sourceCancels))
 	for _, cancel := range self.sourceCancels {
 		cancels = append(cancels, cancel)
 	}
 	self.sourceCancelMutex.Unlock()
 	count := 0
 	for _, cancel := range cancels {
-		count += cancel(sourceId)
+		count += cancel(sourceId, providerGeneration)
 	}
 	return count
 }
@@ -1132,7 +1143,7 @@ func (self *LocalUserNat) SendPacketWithTimeout(source TransferPath, provideMode
 	// This list escapes into the queue. Build it only after admission; the
 	// temporary list used by reserveSendPacketsMemory stays on the stack.
 	return self.sendAdmittedTransferPacketsWithTimeout(source, TransferKey{}, provideMode,
-		[][]byte{packet}, timeout, memory)
+		[][]byte{packet}, timeout, memory, 0)
 }
 
 // `SendPacketWithTimeout` for a batch of packets from one source.
@@ -1148,6 +1159,7 @@ func (self *LocalUserNat) SendPacketsWithTimeout(source TransferPath, provideMod
 		provideMode,
 		packets,
 		timeout,
+		0,
 	)
 }
 
@@ -1229,6 +1241,7 @@ func (self *LocalUserNat) sendTransferPacketsWithTimeout(
 	provideMode protocol.ProvideMode,
 	packets [][]byte,
 	timeout time.Duration,
+	providerGeneration uint64,
 	completed ...func(),
 ) bool {
 	memory, admitted := self.reserveSendPacketsMemory(packets)
@@ -1239,7 +1252,7 @@ func (self *LocalUserNat) sendTransferPacketsWithTimeout(
 		return false
 	}
 	return self.sendAdmittedTransferPacketsWithTimeout(source, transferKey, provideMode,
-		packets, timeout, memory, completed...)
+		packets, timeout, memory, providerGeneration, completed...)
 }
 
 func (self *LocalUserNat) reserveSendPacketsMemory(packets [][]byte) (natMemoryReservation, bool) {
@@ -1267,6 +1280,7 @@ func (self *LocalUserNat) sendAdmittedTransferPacketsWithTimeout(
 	packets [][]byte,
 	timeout time.Duration,
 	memory natMemoryReservation,
+	providerGeneration uint64,
 	completed ...func(),
 ) bool {
 	var disposition *localUserNatSendDisposition
@@ -1285,11 +1299,12 @@ func (self *LocalUserNat) sendAdmittedTransferPacketsWithTimeout(
 	defer self.sendWg.Done()
 
 	sendPacket := &SendPacket{
-		source:      source.LocalMask(),
-		transferKey: transferKey,
-		provideMode: provideMode,
-		packets:     packets,
-		disposition: disposition,
+		source:             source.LocalMask(),
+		providerGeneration: providerGeneration,
+		transferKey:        transferKey,
+		provideMode:        provideMode,
+		packets:            packets,
+		disposition:        disposition,
 	}
 	// fast path without arming a timer
 	select {
@@ -1586,11 +1601,12 @@ func (self *LocalUserNat) Run() {
 				continue
 			}
 			shardSendPacket := &SendPacket{
-				source:      sendPacket.source,
-				transferKey: sendPacket.transferKey,
-				provideMode: sendPacket.provideMode,
-				packets:     packets,
-				disposition: sendPacket.disposition,
+				source:             sendPacket.source,
+				providerGeneration: sendPacket.providerGeneration,
+				transferKey:        sendPacket.transferKey,
+				provideMode:        sendPacket.provideMode,
+				packets:            packets,
+				disposition:        sendPacket.disposition,
 			}
 			if !forward(packetShard, shardSendPacket) {
 				for _, returnPackets := range shardPackets[packetShard+1:] {
@@ -1763,9 +1779,9 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 		return doneChannels
 	})
 	defer sourceRetirementUnsub()
-	sourceCancelUnsub := self.addSourceCancel(func(sourceId Id) int {
-		return udp4Buffer.CancelSource(sourceId) + udp6Buffer.CancelSource(sourceId) +
-			tcp4Buffer.CancelSource(sourceId) + tcp6Buffer.CancelSource(sourceId)
+	sourceCancelUnsub := self.addSourceCancel(func(sourceId Id, providerGeneration uint64) int {
+		return udp4Buffer.cancelSource(sourceId, providerGeneration) + udp6Buffer.cancelSource(sourceId, providerGeneration) +
+			tcp4Buffer.cancelSource(sourceId, providerGeneration) + tcp6Buffer.cancelSource(sourceId, providerGeneration)
 	})
 	defer sourceCancelUnsub()
 	defer func() {
@@ -1807,7 +1823,7 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 	var tcpPacket parsedTcp
 	var icmpPacket parsedIcmp
 
-	handleIpPacket := func(source TransferPath, transferKey TransferKey, provideMode protocol.ProvideMode, ipPacket []byte) {
+	handleIpPacket := func(source TransferPath, transferKey TransferKey, provideMode protocol.ProvideMode, ipPacket []byte, providerGeneration uint64) {
 		if len(ipPacket) == 0 {
 			MessagePoolReturn(ipPacket)
 			return
@@ -1841,6 +1857,7 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 						&udpPacket,
 						self.settings.UdpBufferSettings.WriteTimeout,
 						ipPacket,
+						providerGeneration,
 					)
 					return success && err == nil
 				}
@@ -1865,13 +1882,14 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 				}
 				tcpPacket.ttl = ipPacket[8]
 				c := func() bool {
-					success, err := tcp4Buffer.sendTransferKey(
+					success, err := tcp4Buffer.sendTransferKeyWithOwner(
 						source,
 						transferKey,
 						provideMode,
 						&tcpPacket,
 						self.settings.TcpBufferSettings.WriteTimeout,
 						ipPacket,
+						nil, nil, providerGeneration,
 					)
 					return success && err == nil
 				}
@@ -1965,6 +1983,7 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 						&udpPacket,
 						self.settings.UdpBufferSettings.WriteTimeout,
 						ipPacket,
+						providerGeneration,
 					)
 					return success && err == nil
 				}
@@ -1989,13 +2008,14 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 				}
 				tcpPacket.ttl = ipPacket[7]
 				c := func() bool {
-					success, err := tcp6Buffer.sendTransferKey(
+					success, err := tcp6Buffer.sendTransferKeyWithOwner(
 						source,
 						transferKey,
 						provideMode,
 						&tcpPacket,
 						self.settings.TcpBufferSettings.WriteTimeout,
 						ipPacket,
+						nil, nil, providerGeneration,
 					)
 					return success && err == nil
 				}
@@ -2096,7 +2116,7 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 			return
 		}
 		for _, ipPacket := range sendPacket.packets {
-			handleIpPacket(sendPacket.source, sendPacket.transferKey, sendPacket.provideMode, ipPacket)
+			handleIpPacket(sendPacket.source, sendPacket.transferKey, sendPacket.provideMode, ipPacket, sendPacket.providerGeneration)
 			if self.afterSendPacketForTest != nil {
 				self.afterSendPacketForTest()
 			}
@@ -2141,12 +2161,13 @@ func (self *LocalUserNat) CloseAndWait(ctx context.Context) error {
 
 // a batch of packets from one source
 type SendPacket struct {
-	source      TransferPath
-	transferKey TransferKey
-	provideMode protocol.ProvideMode
-	packets     [][]byte
-	disposition *localUserNatSendDisposition
-	reliable    *providerReliablePacket
+	providerGeneration uint64
+	source             TransferPath
+	transferKey        TransferKey
+	provideMode        protocol.ProvideMode
+	packets            [][]byte
+	disposition        *localUserNatSendDisposition
+	reliable           *providerReliablePacket
 }
 
 // One provider admission can fan into several LocalUserNat send shards. The
@@ -2891,6 +2912,7 @@ func (self *Udp4Buffer) send(source TransferPath, provideMode protocol.ProvideMo
 		udp,
 		timeout,
 		ipPacket,
+		0,
 	)
 }
 
@@ -2912,6 +2934,7 @@ func (self *Udp4Buffer) sendTransferKey(
 	udp *parsedUdp,
 	timeout time.Duration,
 	ipPacket []byte,
+	providerGeneration uint64,
 ) (bool, error) {
 	source = source.LocalMask()
 	bufferId := NewBufferId4(
@@ -2929,6 +2952,7 @@ func (self *Udp4Buffer) sendTransferKey(
 		udp,
 		timeout,
 		ipPacket,
+		providerGeneration,
 	)
 }
 
@@ -2965,6 +2989,7 @@ func (self *Udp6Buffer) send(source TransferPath, provideMode protocol.ProvideMo
 		udp,
 		timeout,
 		ipPacket,
+		0,
 	)
 }
 
@@ -2986,6 +3011,7 @@ func (self *Udp6Buffer) sendTransferKey(
 	udp *parsedUdp,
 	timeout time.Duration,
 	ipPacket []byte,
+	providerGeneration uint64,
 ) (bool, error) {
 	source = source.LocalMask()
 	bufferId := NewBufferId6(
@@ -3003,6 +3029,7 @@ func (self *Udp6Buffer) sendTransferKey(
 		udp,
 		timeout,
 		ipPacket,
+		providerGeneration,
 	)
 }
 
@@ -3072,6 +3099,7 @@ func (self *UdpBuffer[BufferId]) udpSend(
 	udp *parsedUdp,
 	timeout time.Duration,
 	ipPacket []byte,
+	providerGeneration uint64,
 ) (bool, error) {
 	source = source.LocalMask()
 	initSequence := func(skip *UdpSequence) *UdpSequence {
@@ -3084,6 +3112,9 @@ func (self *UdpBuffer[BufferId]) udpSend(
 		sequence, ok := self.sequences[bufferId]
 		if ok {
 			if skip == nil || skip != sequence {
+				if sequence.providerGeneration != providerGeneration {
+					sequence.providerGeneration = 0
+				}
 				return sequence
 			} else {
 				self.removeSequenceWithLock(bufferId, sequence)
@@ -3174,6 +3205,7 @@ func (self *UdpBuffer[BufferId]) udpSend(
 			self.socketReadPoller != nil && self.udpBufferSettings.SharedSocketLifecycle &&
 				self.udpBufferSettings.ProxySettings == nil
 		sequence.sharedLifecycleWake = self.sharedLifecycleWake
+		sequence.providerGeneration = providerGeneration
 		sequence.memoryIndexed.Store(true)
 		self.sequences[bufferId] = sequence
 		sourceSequences := self.sourceSequences[source]
@@ -3297,6 +3329,10 @@ func (self *UdpBuffer[BufferId]) removeSequenceWithLock(bufferId BufferId, seque
 // only cancels: each sequence's own exit path removes it from the maps, and the
 // source stays admissible, unlike setSourceRetired.
 func (self *UdpBuffer[BufferId]) CancelSource(sourceId Id) int {
+	return self.cancelSource(sourceId, 0)
+}
+
+func (self *UdpBuffer[BufferId]) cancelSource(sourceId Id, providerGeneration uint64) int {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
 	count := 0
@@ -3305,6 +3341,9 @@ func (self *UdpBuffer[BufferId]) CancelSource(sourceId Id) int {
 			continue
 		}
 		for _, sequence := range sequences {
+			if providerGeneration != 0 && sequence.providerGeneration != providerGeneration {
+				continue
+			}
 			sequence.Cancel()
 			count += 1
 		}
@@ -3418,6 +3457,9 @@ func (self *UdpBuffer[BufferId]) runSharedSocketLifecycle() {
 }
 
 type UdpSequence struct {
+	// Guarded by the flow buffer mutex. Zero marks an unowned flow or one
+	// reused by multiple generations during a handoff.
+	providerGeneration             uint64
 	memory                         natMemoryReservation
 	memoryClosed                   atomic.Bool
 	memoryIndexed                  atomic.Bool
@@ -4540,13 +4582,13 @@ func (self *Tcp4Buffer) sendTransferKey(
 	if len(prepaid) != 0 {
 		credit = prepaid[0]
 	}
-	return self.sendTransferKeyWithOwner(source, transferKey, provideMode, tcp, timeout, ipPacket, credit, nil)
+	return self.sendTransferKeyWithOwner(source, transferKey, provideMode, tcp, timeout, ipPacket, credit, nil, 0)
 }
 
 func (self *Tcp4Buffer) sendTransferKeyWithOwner(
 	source TransferPath, transferKey TransferKey, provideMode protocol.ProvideMode,
 	tcp *parsedTcp, timeout time.Duration, ipPacket []byte,
-	credit *natMemoryReservation, terminalOwner *providerReliablePacket,
+	credit *natMemoryReservation, terminalOwner *providerReliablePacket, providerGeneration uint64,
 ) (bool, error) {
 	source = source.LocalMask()
 	bufferId := NewBufferId4(
@@ -4566,6 +4608,7 @@ func (self *Tcp4Buffer) sendTransferKeyWithOwner(
 		ipPacket,
 		credit,
 		terminalOwner,
+		providerGeneration,
 	)
 }
 
@@ -4629,13 +4672,13 @@ func (self *Tcp6Buffer) sendTransferKey(
 	if len(prepaid) != 0 {
 		credit = prepaid[0]
 	}
-	return self.sendTransferKeyWithOwner(source, transferKey, provideMode, tcp, timeout, ipPacket, credit, nil)
+	return self.sendTransferKeyWithOwner(source, transferKey, provideMode, tcp, timeout, ipPacket, credit, nil, 0)
 }
 
 func (self *Tcp6Buffer) sendTransferKeyWithOwner(
 	source TransferPath, transferKey TransferKey, provideMode protocol.ProvideMode,
 	tcp *parsedTcp, timeout time.Duration, ipPacket []byte,
-	credit *natMemoryReservation, terminalOwner *providerReliablePacket,
+	credit *natMemoryReservation, terminalOwner *providerReliablePacket, providerGeneration uint64,
 ) (bool, error) {
 	source = source.LocalMask()
 	bufferId := NewBufferId6(
@@ -4655,6 +4698,7 @@ func (self *Tcp6Buffer) sendTransferKeyWithOwner(
 		ipPacket,
 		credit,
 		terminalOwner,
+		providerGeneration,
 	)
 }
 
@@ -4741,7 +4785,7 @@ func (self *TcpBuffer[BufferId]) tcpSend(
 		credit = prepaid[0]
 	}
 	return self.tcpSendWithOwner(bufferId, source, transferKey, provideMode, ipVersion,
-		tcp, timeout, ipPacket, credit, nil)
+		tcp, timeout, ipPacket, credit, nil, 0)
 }
 
 // Takes the packet on successful queue or terminal-control custody. Reliable
@@ -4757,6 +4801,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 	ipPacket []byte,
 	credit *natMemoryReservation,
 	terminalOwner *providerReliablePacket,
+	providerGeneration uint64,
 ) (bool, error) {
 	source = source.LocalMask()
 	protocolOnly := protocolOnlyFrame(protocol.MessageType_IpIpPacketToProvider, true, ipPacket)
@@ -4829,6 +4874,9 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 						}
 						return nil
 					}
+				}
+				if sequence.providerGeneration != providerGeneration {
+					sequence.providerGeneration = 0
 				}
 				return sequence
 			}
@@ -4953,6 +5001,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 		sequence.flowCloseCallback = self.flowCloseCallback
 		flowMemory := sequence.memory
 		sequence.memory = natMemoryReservation{}
+		sequence.providerGeneration = providerGeneration
 		self.sequences[bufferId] = sequence
 		sourceSequences := self.sourceSequences[source]
 		if sourceSequences == nil {
@@ -5145,6 +5194,10 @@ func (self *TcpBuffer[BufferId]) removeSequenceWithLock(bufferId BufferId, seque
 // only cancels: each sequence's own exit path removes it from the maps, and the
 // source stays admissible, unlike setSourceRetired.
 func (self *TcpBuffer[BufferId]) CancelSource(sourceId Id) int {
+	return self.cancelSource(sourceId, 0)
+}
+
+func (self *TcpBuffer[BufferId]) cancelSource(sourceId Id, providerGeneration uint64) int {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
 	count := 0
@@ -5153,6 +5206,9 @@ func (self *TcpBuffer[BufferId]) CancelSource(sourceId Id) int {
 			continue
 		}
 		for _, sequence := range sequences {
+			if providerGeneration != 0 && sequence.providerGeneration != providerGeneration {
+				continue
+			}
 			sequence.Cancel()
 			count += 1
 		}
@@ -5369,10 +5425,13 @@ const (
 
 // TcpSequence owns one user-NAT TCP flow and its bounded crossover reorder state.
 type TcpSequence struct {
-	memory natMemoryReservation
-	ctx    context.Context
-	cancel context.CancelFunc
-	log    Logger
+	// Guarded by the flow buffer mutex. Zero marks an unowned flow or one
+	// reused by multiple generations during a handoff.
+	providerGeneration uint64
+	memory             natMemoryReservation
+	ctx                context.Context
+	cancel             context.CancelFunc
+	log                Logger
 	// Closed by the owning buffer only after Run has joined child workers and
 	// drained every queued packet.
 	retirementDone chan struct{}
@@ -10789,6 +10848,7 @@ func (self *RemoteUserNatProvider) clientReceiveAdmitted(source TransferPath, fr
 				provideMode,
 				packetGroup.packets,
 				0,
+				self.sourceRetirementOwnerId,
 				func() {
 					self.releaseSourceLifecycle(source.SourceId, sourceLifecycle)
 				},
@@ -10811,7 +10871,7 @@ func (self *RemoteUserNatProvider) clientReceiveAdmitted(source TransferPath, fr
 							continue
 						}
 						if self.localUserNat.sendTransferPacketsWithTimeout(
-							source, transferKey, provideMode, [][]byte{packet}, 0,
+							source, transferKey, provideMode, [][]byte{packet}, 0, self.sourceRetirementOwnerId,
 							func() { self.releaseSourceLifecycle(source.SourceId, sourceLifecycle) },
 						) {
 							self.countRemoteIngress(peer.TransportType, 1, ByteCount(len(packet)))

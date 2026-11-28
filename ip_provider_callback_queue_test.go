@@ -812,6 +812,7 @@ func TestRemoteUserNatProviderOrphanRstDoesNotBlockLocalNatShard(t *testing.T) {
 			protocol.ProvideMode_Public,
 			[][]byte{packet},
 			-1,
+			0,
 		) {
 			MessagePoolReturn(packet)
 			t.Fatalf("local NAT rejected orphan packet %d", packetIndex)
