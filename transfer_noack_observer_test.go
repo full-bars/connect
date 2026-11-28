@@ -119,6 +119,7 @@ func TestNoAckSendObserverPairsCoalescedRouteWrite(t *testing.T) {
 		started = append(started, observation)
 		startedTokens[observation.Token] = true
 	}
+	before := DestinationSendStatsNow()
 	release()
 	var transferFrameBytes []byte
 	select {
@@ -133,6 +134,7 @@ func TestNoAckSendObserverPairsCoalescedRouteWrite(t *testing.T) {
 	if transferFrame.Pack == nil || len(transferFrame.Pack.Frames) != len(contents) {
 		t.Fatalf("coalesced transfer=%+v", transferFrame.Pack)
 	}
+	writtenBytes := int64(len(transferFrameBytes))
 	MessagePoolReturn(transferFrameBytes)
 	completions := map[uint64]NoAckSendObservation{}
 	for len(completions) < len(contents) {
@@ -146,6 +148,14 @@ func TestNoAckSendObserverPairsCoalescedRouteWrite(t *testing.T) {
 		if _, ok := completions[observation.Token]; !ok {
 			t.Fatalf("started token %d had no completion", observation.Token)
 		}
+	}
+	after := DestinationSendStatsNow()
+	if after.ClientFrames-before.ClientFrames != 1 || after.ClientBytes-before.ClientBytes != writtenBytes {
+		t.Errorf("coalesced NoAck write counted as %d frames and %d bytes, want 1 frame and %d bytes",
+			after.ClientFrames-before.ClientFrames, after.ClientBytes-before.ClientBytes, writtenBytes)
+	}
+	if _, ok := client.sendBuffer.yields.Load(destinationId); ok {
+		t.Error("NoAck write created a silence record")
 	}
 }
 

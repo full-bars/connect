@@ -153,6 +153,7 @@ func TestANoAckPackGoesStraightThroughAFullRetransmitBuffer(t *testing.T) {
 	harness := newNoAckFastPathHarness(t, ctx, 1)
 	harness.raiseBarrier(t)
 
+	before := DestinationSendStatsNow()
 	frame := noAckFastPathTestFrame(t)
 	admitted, err := harness.client.SendWithTimeoutDetailed(frame, harness.destinationId, nil, 0, NoAck())
 	if err != nil {
@@ -189,6 +190,14 @@ func TestANoAckPackGoesStraightThroughAFullRetransmitBuffer(t *testing.T) {
 	}
 	if !harness.attempted || !harness.written {
 		t.Errorf("the stage reported attempted %t written %t", harness.attempted, harness.written)
+	}
+	after := DestinationSendStatsNow()
+	if after.ClientFrames-before.ClientFrames != 1 || after.ClientBytes-before.ClientBytes != int64(harness.sequence.writeByteCount.Load()) {
+		t.Errorf("direct NoAck write counted as %d frames and %d bytes, want 1 frame and %d bytes",
+			after.ClientFrames-before.ClientFrames, after.ClientBytes-before.ClientBytes, harness.sequence.writeByteCount.Load())
+	}
+	if _, ok := harness.client.sendBuffer.yields.Load(harness.destinationId); ok {
+		t.Error("a direct NoAck write created a silence record")
 	}
 }
 

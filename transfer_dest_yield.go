@@ -451,11 +451,11 @@ func DestinationSendStatsNow() DestinationSendStats {
 	}
 }
 
-// noteYieldSend records a frame written to this sequence's destination.
-func (self *SendSequence) noteYieldSend(byteCount int) {
+// recordDestinationWrite counts a carrier write and tracks silence for ACK traffic.
+func (self *SendSequence) recordDestinationWrite(byteCount int, expectsAck bool) {
 	control := self.destination == ControlId
 	recordTransferDestinationSend(control, byteCount)
-	if self.sendBuffer == nil || control {
+	if !expectsAck || self.sendBuffer == nil || control {
 		return
 	}
 	self.sendBuffer.yieldFor(self.destination).noteSend(byteCount, time.Now().UnixNano())

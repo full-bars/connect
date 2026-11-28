@@ -9895,6 +9895,8 @@ func (self *SendSequence) writeNoAckFastPath(
 		return false
 	}
 
+	self.recordDestinationWrite(len(transferFrameBytes), false)
+
 	// written: the frame is consumed, and the pack completes exactly as the
 	// loop completes a no-acknowledgement item after its write
 	if sendPack.logicalGroup {
@@ -13167,9 +13169,7 @@ func (self *SendSequence) sendPreparedWithSetContractDisposition(
 		// A write that never reached a carrier says nothing about the destination,
 		// and neither does one that asked for no acknowledgement: nothing is
 		// expected back, so its silence is not evidence the client is gone.
-		if ack {
-			self.noteYieldSend(len(item.transferFrameBytes))
-		}
+		self.recordDestinationWrite(len(item.transferFrameBytes), ack)
 		item.transportWriteObserved = true
 		item.acks.observeTransportWrite(writeDisposition.transportType)
 		self.writeCount.Add(1)
