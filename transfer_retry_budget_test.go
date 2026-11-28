@@ -72,14 +72,14 @@ func TestRetryBudget_StartsWithAGrantSoAFreshProcessCanRecover(t *testing.T) {
 	}
 }
 
-func TestRetryBudget_ResendsAreChargedAgainstWhatWasFirstSent(t *testing.T) {
+func TestRetryBudget_ResendsAreChargedAgainstAcknowledgedBytes(t *testing.T) {
 	b, _ := newTestRetryBudget()
 	b.reset(0)
 
 	if ok, _ := b.allow(1); ok {
 		t.Fatal("an empty budget must refuse")
 	}
-	b.earn(10_000) // 10 KB first-sent earns 25%
+	b.earn(10_000) // 10 KB acknowledged earns 25%
 	if ok, _ := b.allow(2500); !ok {
 		t.Fatal("2.5 KB of resends is exactly the 25% earned")
 	}
@@ -126,13 +126,13 @@ func TestRetryBudget_RefusalsAreNotCharged(t *testing.T) {
 
 // The incident: a peer that never acks. Every unacked frame is resent on a
 // backed-off timer, so a node sends many times what it delivers. With the
-// budget the resends are bounded by what was first sent plus a small floor.
+// budget the resends are bounded by acknowledgements plus a small floor.
 // The same traffic runs once with the budget off and once enforced, on virtual
 // time, and the enforced run must put far fewer rewrites on the wire.
 func countRewritesToSilentPeer(t *testing.T, mode governMode) (rewrites int, deferred int64) {
 	restore := setGovernModeForTest(mode)
 	defer restore()
-	// freeze the budget clock so only first sends earn tokens: the 64 KiB/s floor
+	// freeze the budget clock so only acknowledgements earn tokens: the 64 KiB/s floor
 	// would otherwise cover this small test's whole volume
 	frozen := time.Now()
 	previousNow := transferResendBudget.now
