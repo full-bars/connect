@@ -196,12 +196,16 @@ func newDeadClientSweeper(providers func() []*RemoteUserNatProvider) *deadClient
 func (self *deadClientSweeper) run(stop <-chan struct{}) {
 	ticker := time.NewTicker(deadClientSweepInterval)
 	defer ticker.Stop()
+	self.runTicks(stop, ticker.C)
+}
+
+func (self *deadClientSweeper) runTicks(stop <-chan struct{}, ticks <-chan time.Time) {
 	for {
 		select {
 		case <-stop:
 			return
-		case <-ticker.C:
-			self.sweep()
+		case <-ticks:
+			HandleError(func() { self.sweep() })
 		}
 	}
 }
