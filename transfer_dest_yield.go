@@ -385,6 +385,7 @@ func recordRecoveredSilence(duration time.Duration) {
 // RecoveredSilenceHistogram is the count of silences that ended in an
 // acknowledgement, per bucket (cumulative, Prometheus style), with the bucket
 // upper bounds in seconds and +Inf last.
+// These buckets are available for applications to collect in-process.
 func RecoveredSilenceHistogram() (boundsSeconds []float64, cumulative []int64) {
 	total := int64(0)
 	for i := range recoveredSilenceCounts {
@@ -424,6 +425,7 @@ func recordReturnAfterRelease(shadow bool, duration time.Duration) {
 // destinations acknowledged again and how long they took (cumulative buckets,
 // bounds in seconds). Every count is a release that was wrong, or in shadow a
 // release that would have been.
+// These buckets are available for applications to collect in-process.
 func ReturnAfterReleaseHistogram(shadow bool) (boundsSeconds []float64, cumulative []int64) {
 	mode := 0
 	if shadow {
@@ -469,7 +471,8 @@ type DestinationSendStats struct {
 	ControlBytes  int64
 }
 
-// DestinationSendStatsNow reads the process-wide destination send counters.
+// DestinationSendStatsNow reads the process-wide destination send counters
+// for applications to collect in-process.
 func DestinationSendStatsNow() DestinationSendStats {
 	return DestinationSendStats{
 		ClientFrames:  destinationSendCounters.clientFrames.Load(),
