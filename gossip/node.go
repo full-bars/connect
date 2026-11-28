@@ -974,20 +974,14 @@ func allAddrsBackedOff(info peer.AddrInfo, backoff func(peer.ID, ma.Multiaddr) b
 
 // The extenders to dial this round. Connected peers count toward the target,
 // peers in backoff are skipped, and the free slots go to the next candidates
-// in order, so a backed-off peer holds no slot a working one could use. The
-// second result reports that a peer was skipped in backoff in a round whose
-// connected peers alone did not reach the target; it says nothing about the
-// dials the round chose.
-func selectExtenderDials(candidates []peer.AddrInfo, target int, connected func(peer.ID) bool, backedOff func(peer.AddrInfo) bool) ([]peer.AddrInfo, bool) {
+// in order, so a backed-off peer holds no slot a working one could use.
+func selectExtenderDials(candidates []peer.AddrInfo, target int, connected func(peer.ID) bool, backedOff func(peer.AddrInfo) bool) []peer.AddrInfo {
 	count := 0
 	var pending []peer.AddrInfo
-	skipped := false
 	for _, info := range candidates {
 		if connected(info.ID) {
 			count += 1
-		} else if backedOff(info) {
-			skipped = true
-		} else {
+		} else if !backedOff(info) {
 			pending = append(pending, info)
 		}
 	}
@@ -995,7 +989,7 @@ func selectExtenderDials(candidates []peer.AddrInfo, target int, connected func(
 	if remaining < len(pending) {
 		pending = pending[:remaining]
 	}
-	return pending, skipped && count < target
+	return pending
 }
 
 // Connects to every operator address and to enough extenders to reach the
@@ -1016,7 +1010,7 @@ func (self *Node) peer() {
 
 	// the extender target is counted on its own: the operator link is not one
 	// of the `PeerTarget` extenders (D3)
-	pendingAddrInfos, _ := selectExtenderDials(
+	pendingAddrInfos := selectExtenderDials(
 		self.extenderPeers(),
 		self.settings.PeerTarget,
 		func(id peer.ID) bool {

@@ -139,7 +139,7 @@ func TestInboundConnectionClearsDialBackoff(t *testing.T) {
 	for range 100 {
 		swarmNetwork.Backoff().AddBackoff(skippedPeer.ID, addr)
 	}
-	selectRound := func() ([]peer.AddrInfo, bool) {
+	selectRound := func() []peer.AddrInfo {
 		return selectExtenderDials(
 			[]peer.AddrInfo{skippedPeer, laterPeer},
 			1,
@@ -148,9 +148,9 @@ func TestInboundConnectionClearsDialBackoff(t *testing.T) {
 		)
 	}
 
-	got, skipped := selectRound()
-	if !skipped || len(got) != 1 || got[0].ID != laterPeer.ID {
-		t.Fatalf("selection in backoff: %v %v", got, skipped)
+	got := selectRound()
+	if len(got) != 1 || got[0].ID != laterPeer.ID {
+		t.Fatalf("selection in backoff: %v", got)
 	}
 
 	listener.incoming <- &inboundTestConn{id: skippedPeer.ID, addr: addr, done: make(chan struct{})}
@@ -165,8 +165,8 @@ func TestInboundConnectionClearsDialBackoff(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, skipped = selectRound()
-	if skipped || len(got) != 1 || got[0].ID != skippedPeer.ID {
-		t.Fatalf("selection after the inbound connection: %v %v", got, skipped)
+	got = selectRound()
+	if len(got) != 1 || got[0].ID != skippedPeer.ID {
+		t.Fatalf("selection after the inbound connection: %v", got)
 	}
 }
