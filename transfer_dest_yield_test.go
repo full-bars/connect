@@ -468,3 +468,25 @@ func TestLocalUserNat_CancelSourceSumsShardsAndForgetsEndedOnes(t *testing.T) {
 		t.Fatalf("an ended shard's canceller still ran: %d, want %d", got, base)
 	}
 }
+
+func TestDestinationYieldRetentionUsesMostRecentActivity(t *testing.T) {
+	now := time.Unix(200000, 0)
+	for _, recentSend := range []bool{true, false} {
+		t.Run(map[bool]string{true: "send", false: "ack"}[recentSend], func(t *testing.T) {
+			buffer := &SendBuffer{}
+			y := buffer.yieldFor(NewId())
+			old := now.Add(-2 * yieldRetention).UnixNano()
+			recent := now.Add(-time.Minute).UnixNano()
+			if recentSend {
+				y.noteAck(1, old)
+				y.noteSend(1, recent)
+			} else {
+				y.noteSend(1, old)
+				y.noteAck(1, recent)
+			}
+			if got := len(buffer.DestinationYields(now)); got != 1 {
+				t.Fatalf("got %d records, want 1", got)
+			}
+		})
+	}
+}
