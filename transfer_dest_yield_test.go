@@ -618,3 +618,42 @@ func TestDeadClientSweeper_CancelSourceKeepsReplacementFlows(t *testing.T) {
 		t.Fatalf("silent generation flow = %v, replacement flow = %v", tcpFlows[0].ctx.Err(), tcpFlows[1].ctx.Err())
 	}
 }
+
+func TestDeadClientSweeper_CancelSourceVisitsAllProvidersForOneBuffer(t *testing.T) {
+	t.Cleanup(setDeadClientModeForTest(governEnforce))
+	buffer := &SendBuffer{}
+	client := &Client{sendBuffer: buffer}
+	nat := &LocalUserNat{sourceRetirementOwnerIds: map[uint64]map[Id]bool{}}
+	first := nat.newSourceRetirementOwner()
+	second := nat.newSourceRetirementOwner()
+	providers := []*RemoteUserNatProvider{
+		{client: client, localUserNat: nat, sourceRetirementOwnerId: first},
+		{client: client, localUserNat: nat, sourceRetirementOwnerId: second},
+	}
+	destination := NewId()
+	cancelled := map[uint64]int{}
+	nat.addSourceCancel(func(sourceId Id, providerGeneration uint64) int {
+		if sourceId != destination {
+			t.Errorf("cancelled source %s, want %s", sourceId, destination)
+		}
+		cancelled[providerGeneration]++
+		return 1
+	})
+	now := time.Unix(200000, 0)
+	sweeper := newDeadClientSweeper(func() []*RemoteUserNatProvider { return providers })
+	sweeper.now = func() time.Time { return now }
+	sweeper.emit = func(string) {}
+	yield := buffer.yieldFor(destination)
+	yield.noteSend(100, now.Add(-sweeper.policy.HardSilence-time.Second).UnixNano())
+	yield.noteSend(100, now.Add(-time.Second).UnixNano())
+
+	if released := sweeper.sweep(); released != 1 {
+		t.Fatalf("released %d destinations, want 1", released)
+	}
+	if cancelled[first] != 1 || cancelled[second] != 1 {
+		t.Errorf("cancelled flow counts across shared send buffer = %v", cancelled)
+	}
+	if records := DeadClientStatsNow().Records; records != 1 {
+		t.Errorf("counted %d records for one shared buffer, want 1", records)
+	}
+}

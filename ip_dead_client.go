@@ -221,10 +221,12 @@ func (self *deadClientSweeper) sweep() int {
 
 	providers := self.providers()
 	var views []destinationYieldView
-	owners := map[*SendBuffer]*RemoteUserNatProvider{}
+	owners := map[*SendBuffer][]*RemoteUserNatProvider{}
 	for _, provider := range providers {
 		sendBuffer := provider.client.sendBuffer
-		owners[sendBuffer] = provider
+		owners[sendBuffer] = append(owners[sendBuffer], provider)
+	}
+	for sendBuffer := range owners {
 		for _, view := range sendBuffer.DestinationYields(now) {
 			view.owner = sendBuffer
 			views = append(views, view)
@@ -248,20 +250,18 @@ func (self *deadClientSweeper) sweep() int {
 	released := 0
 	for _, release := range decision.Release {
 		view := release.View
-		provider := owners[view.owner]
-		if provider == nil {
-			continue
-		}
+		buffer := view.owner
 		if self.beforeReleaseForTest != nil {
 			self.beforeReleaseForTest(view)
 		}
-		buffer := provider.client.sendBuffer
 		heldBytes := buffer.HeldBytes(view.DestinationId)
 		sequences, flows := 0, 0
 		if !buffer.releaseDestination(view, now, mode == governShadow, func() {
 			sequences = buffer.CancelDestination(view.DestinationId)
-			if provider.localUserNat != nil {
-				flows = provider.localUserNat.cancelProviderSource(view.DestinationId, provider.sourceRetirementOwnerId)
+			for _, provider := range owners[buffer] {
+				if provider.localUserNat != nil {
+					flows += provider.localUserNat.cancelProviderSource(view.DestinationId, provider.sourceRetirementOwnerId)
+				}
 			}
 		}) {
 			continue
