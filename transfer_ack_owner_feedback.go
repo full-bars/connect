@@ -14,6 +14,7 @@ func (self *SendSequence) applyAcceptedAckSnapshot(snapshot sequenceAckWindowSna
 			snapshot.headAck.compactContractRecoverySupported,
 			snapshot.headAck.receivedAtNanos,
 			snapshot.headAck.receiverTiming,
+			true,
 			snapshot.headAck,
 		)
 	}
@@ -28,6 +29,7 @@ func (self *SendSequence) applyAcceptedAckSnapshot(snapshot sequenceAckWindowSna
 			ack.compactContractRecoverySupported,
 			ack.receivedAtNanos,
 			ack.receiverTiming,
+			true,
 		)
 	}
 }

@@ -8870,6 +8870,7 @@ func (self *SendSequence) coalesceReceivedAck(
 		}
 		return
 	}
+	self.noteYieldLive(self.ackArrivalTime(ack.receivedAtNanos))
 	receiverTiming := self.observeReceiverAckRtt(ack)
 	if service := self.windowPacer.service; service != nil {
 		at := time.Now()
@@ -14555,7 +14556,7 @@ func (self *SendSequence) receiveAckAt(
 	compactContractRecoverySupported bool,
 	receivedAtNanos int64,
 ) {
-	self.receiveAckFeedbackAt(messageId, selective, tag, compactContractRecoverySupported, receivedAtNanos, false)
+	self.receiveAckFeedbackAt(messageId, selective, tag, compactContractRecoverySupported, receivedAtNanos, false, false)
 }
 
 // Explicit receiver timing is sampled before this worker applies delivery.
@@ -14567,6 +14568,7 @@ func (self *SendSequence) receiveAckFeedbackAt(
 	compactContractRecoverySupported bool,
 	receivedAtNanos int64,
 	receiverTiming bool,
+	livenessRecorded bool,
 	immediateBoundary ...sequenceAck,
 ) {
 	deliveryTime := time.Now()
@@ -14591,6 +14593,9 @@ func (self *SendSequence) receiveAckFeedbackAt(
 		}
 		// message not pending ack
 		return
+	}
+	if !livenessRecorded {
+		self.noteYieldLive(deliveryTime)
 	}
 	// Any acknowledgement of an outstanding item proves the destination live.
 	self.retainedSilenceStart = time.Time{}
@@ -14640,7 +14645,6 @@ func (self *SendSequence) receiveAckFeedbackAt(
 		item.resendTime = item.sendTime.Add(self.sendBufferSettings.SelectiveAckTimeout)
 		item.selectiveAcked = true
 		self.forgetFifoRepairItem(item)
-		self.noteYieldLive()
 		self.addResendItem(item)
 		if laneHeadAcked && !item.carrierChanged && 1 < item.sendCount {
 			if slot := self.laneSlotFor(item.carrierRoute); 0 <= slot {
@@ -14737,7 +14741,7 @@ func (self *SendSequence) receiveAckFeedbackAt(
 			}
 		}
 		transferResendBudget.earn(len(implicitItem.transferFrameBytes))
-		self.noteYieldAck(len(implicitItem.transferFrameBytes))
+		self.noteYieldAckedBytes(len(implicitItem.transferFrameBytes))
 		self.ackItem(implicitItem)
 		if self.sendBuffer != nil && self.sendBuffer.afterAckSendItemForTest != nil {
 			self.sendBuffer.afterAckSendItemForTest(self.id(), implicitSequenceNumber)

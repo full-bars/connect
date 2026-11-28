@@ -173,10 +173,11 @@ func registeredDeadClientProviders() []*RemoteUserNatProvider {
 }
 
 type deadClientSweeper struct {
-	providers func() []*RemoteUserNatProvider
-	policy    deadClientPolicy
-	now       func() time.Time
-	emit      func(string)
+	providers            func() []*RemoteUserNatProvider
+	policy               deadClientPolicy
+	now                  func() time.Time
+	emit                 func(string)
+	beforeReleaseForTest func(destinationYieldView)
 
 	mutex       sync.Mutex
 	shadowLogAt map[Id]time.Time
@@ -245,6 +246,21 @@ func (self *deadClientSweeper) sweep() int {
 		if provider == nil {
 			continue
 		}
+		if self.beforeReleaseForTest != nil {
+			self.beforeReleaseForTest(view)
+		}
+		buffer := provider.client.sendBuffer
+		heldBytes := buffer.HeldBytes(view.DestinationId)
+		sequences, flows := 0, 0
+		if !buffer.releaseDestination(view, now, mode == governShadow, func() {
+			sequences = buffer.CancelDestination(view.DestinationId)
+			if provider.localUserNat != nil {
+				flows = provider.localUserNat.CancelSource(view.DestinationId)
+			}
+		}) {
+			continue
+		}
+		deadClientCounters.releasedHeldBytes.Add(heldBytes)
 		switch release.Reason {
 		case deadClientReasonHealthy:
 			deadClientCounters.byReasonHealthy.Add(1)
@@ -259,8 +275,6 @@ func (self *deadClientSweeper) sweep() int {
 			// written to again starts a new silence and is counted again, which is
 			// exactly when enforce would have released it a second time.
 			deadClientCounters.wouldRelease.Add(1)
-			deadClientCounters.releasedHeldBytes.Add(provider.client.sendBuffer.HeldBytes(view.DestinationId))
-			provider.client.sendBuffer.MarkDestinationReleased(view.DestinationId, now, true)
 			if self.shouldLogShadow(view.DestinationId, now) {
 				self.emit(fmt.Sprintf(
 					"[govern] dead client %s silent %s (sent %.1f KiB, acked %.1f KiB; %d of %d active clients acking; %s); shadow, not released",
@@ -270,14 +284,6 @@ func (self *deadClientSweeper) sweep() int {
 			}
 			continue
 		}
-		heldBytes := provider.client.sendBuffer.HeldBytes(view.DestinationId)
-		sequences := provider.client.sendBuffer.CancelDestination(view.DestinationId)
-		flows := 0
-		if provider.localUserNat != nil {
-			flows = provider.localUserNat.CancelSource(view.DestinationId)
-		}
-		provider.client.sendBuffer.MarkDestinationReleased(view.DestinationId, now, false)
-		deadClientCounters.releasedHeldBytes.Add(heldBytes)
 		deadClientCounters.released.Add(1)
 		deadClientCounters.releasedFlows.Add(int64(flows))
 		deadClientCounters.releasedSequences.Add(int64(sequences))
