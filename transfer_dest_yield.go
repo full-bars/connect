@@ -24,6 +24,7 @@ type destinationYield struct {
 	destinationId Id
 	// Serializes delivery evidence and the decision to release a silence.
 	mutex           sync.Mutex
+	retired         bool
 	epoch           uint64
 	sentBytes       int64
 	ackedBytes      int64
@@ -34,27 +35,38 @@ type destinationYield struct {
 	releasedShadow  bool
 }
 
-func (self *destinationYield) noteSend(byteCount int, nowNano int64) {
+func (self *destinationYield) noteSend(byteCount int, nowNano int64) bool {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
+	if self.retired {
+		return false
+	}
 	self.sentBytes += int64(byteCount)
 	self.lastSendNano = nowNano
 	if self.silentSinceNano == 0 {
 		self.silentSinceNano = nowNano
 	}
+	return true
 }
 
-func (self *destinationYield) noteAckedBytes(byteCount int) {
+func (self *destinationYield) noteAckedBytes(byteCount int) bool {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
+	if self.retired {
+		return false
+	}
 	self.ackedBytes += int64(byteCount)
+	return true
 }
 
 // noteLive records proof of delivery as soon as a valid acknowledgement is
 // admitted. The send owner counts the bytes separately when it settles them.
-func (self *destinationYield) noteLive(nowNano int64) {
+func (self *destinationYield) noteLive(nowNano int64) bool {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
+	if self.retired {
+		return false
+	}
 	self.epoch++
 	self.lastAckNano = max(self.lastAckNano, nowNano)
 	if released := self.releasedAtNano; released != 0 && released < nowNano {
@@ -65,6 +77,7 @@ func (self *destinationYield) noteLive(nowNano int64) {
 	}
 	self.releasedAtNano = 0
 	self.silentSinceNano = 0
+	return true
 }
 
 // markReleasedWithLock starts timing the return and invalidates earlier views.
@@ -132,27 +145,45 @@ func (self *SendBuffer) yieldFor(destinationId Id) *destinationYield {
 // record idle for yieldRetention is dropped.
 func (self *SendBuffer) DestinationYields(now time.Time) []destinationYieldView {
 	var views []destinationYieldView
-	self.yields.Range(func(key, value any) bool {
-		yield := value.(*destinationYield)
-		yield.mutex.Lock()
-		// a destination nothing has been sent to or acknowledged by for a while is
-		// forgotten whether or not it was silent: silence only means something
-		// while we are still writing to it
-		lastActivity := max(yield.lastSendNano, yield.lastAckNano)
-		if lastActivity != 0 && yieldRetention < now.Sub(time.Unix(0, lastActivity)) {
-			self.yields.CompareAndDelete(key, yield)
-			yield.mutex.Unlock()
-			return true
-		}
+	self.visitDestinationYields(now, func(yield *destinationYield) {
 		views = append(views, yield.viewWithLock(now))
-		yield.mutex.Unlock()
-		return true
 	})
 	return views
 }
 
-// yieldRetention is how long a destination with nothing outstanding is remembered.
-const yieldRetention = 15 * time.Minute
+const (
+	yieldRetention     = 15 * time.Minute
+	yieldPruneInterval = time.Minute
+)
+
+// A write can trigger pruning even in clients with no provider sweeper. Only
+// one writer per buffer scans in an interval and pruning takes no snapshots.
+func (self *SendBuffer) pruneDestinationYields(now time.Time) {
+	next := self.nextYieldPruneNano.Load()
+	if next <= now.UnixNano() && self.nextYieldPruneNano.CompareAndSwap(next, now.Add(yieldPruneInterval).UnixNano()) {
+		self.visitDestinationYields(now, nil)
+	}
+}
+
+func (self *SendBuffer) visitDestinationYields(now time.Time, visit func(*destinationYield)) {
+	self.yields.Range(func(key, value any) bool {
+		yield := value.(*destinationYield)
+		yield.mutex.Lock()
+		defer yield.mutex.Unlock()
+		if yield.retired {
+			return true
+		}
+		// Only recent writes or acknowledgements keep a record around.
+		lastActivity := max(yield.lastSendNano, yield.lastAckNano)
+		if lastActivity == 0 || yieldRetention < now.Sub(time.Unix(0, lastActivity)) {
+			yield.retired = true
+			self.yields.CompareAndDelete(key, yield)
+		} else if visit != nil {
+			visit(yield)
+		}
+		return true
+	})
+}
 
 // MarkDestinationReleased forgets a destination's silence after releasing it and
 // starts timing how long it takes to come back.
@@ -161,7 +192,9 @@ func (self *SendBuffer) MarkDestinationReleased(destinationId Id, now time.Time,
 		yield := existing.(*destinationYield)
 		yield.mutex.Lock()
 		defer yield.mutex.Unlock()
-		yield.markReleasedWithLock(now.UnixNano(), shadow)
+		if !yield.retired {
+			yield.markReleasedWithLock(now.UnixNano(), shadow)
+		}
 	}
 }
 
@@ -169,15 +202,10 @@ func (self *SendBuffer) MarkDestinationReleased(destinationId Id, now time.Time,
 // accepted acknowledgements. The destination lock precedes the send buffer
 // and NAT shard locks; their cancellation paths do not wait for ACK workers.
 func (self *SendBuffer) releaseDestination(view destinationYieldView, now time.Time, shadow bool, cancel func()) bool {
-	existing, ok := self.yields.Load(view.DestinationId)
-	if !ok {
-		return false
-	}
-	yield := existing.(*destinationYield)
+	yield := view.record
 	yield.mutex.Lock()
 	defer yield.mutex.Unlock()
-	if current, _ := self.yields.Load(view.DestinationId); current != yield ||
-		yield != view.record || yield.epoch != view.epoch || yield.silentSinceNano == 0 {
+	if yield.retired || yield.epoch != view.epoch || yield.silentSinceNano == 0 {
 		return false
 	}
 	if !shadow {
@@ -458,7 +486,11 @@ func (self *SendSequence) recordDestinationWrite(byteCount int, expectsAck bool)
 	if !expectsAck || self.sendBuffer == nil || control {
 		return
 	}
-	self.sendBuffer.yieldFor(self.destination).noteSend(byteCount, time.Now().UnixNano())
+	now := time.Now()
+	for !self.sendBuffer.yieldFor(self.destination).noteSend(byteCount, now.UnixNano()) {
+		// Pruning retired the record between lookup and update.
+	}
+	self.sendBuffer.pruneDestinationYields(now)
 }
 
 // noteYieldAckedBytes counts a settled frame once, including after a selective ACK.
@@ -466,7 +498,9 @@ func (self *SendSequence) noteYieldAckedBytes(byteCount int) {
 	if self.sendBuffer == nil || self.destination == ControlId {
 		return
 	}
-	self.sendBuffer.yieldFor(self.destination).noteAckedBytes(byteCount)
+	if existing, ok := self.sendBuffer.yields.Load(self.destination); ok {
+		existing.(*destinationYield).noteAckedBytes(byteCount)
+	}
 }
 
 // noteYieldLive records proof the destination is receiving without counting bytes.
@@ -474,5 +508,7 @@ func (self *SendSequence) noteYieldLive(at time.Time) {
 	if self.sendBuffer == nil || self.destination == ControlId {
 		return
 	}
-	self.sendBuffer.yieldFor(self.destination).noteLive(at.UnixNano())
+	for !self.sendBuffer.yieldFor(self.destination).noteLive(at.UnixNano()) {
+		// Pruning retired the record between lookup and update.
+	}
 }

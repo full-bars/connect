@@ -6390,7 +6390,8 @@ type SendBuffer struct {
 	sendSequencesByDestination map[Id]map[*SendSequence]bool
 	sendSequenceDestinations   map[*SendSequence]map[Id]bool
 	// destination -> *destinationYield, see transfer_dest_yield.go
-	yields sync.Map
+	yields             sync.Map
+	nextYieldPruneNano atomic.Int64
 	// activeSendSequences retains every lifecycle worker through its final
 	// queue drain, including workers already removed from the lookup indexes.
 	activeSendSequences map[*SendSequence]bool
