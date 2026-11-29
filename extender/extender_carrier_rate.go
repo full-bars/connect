@@ -153,9 +153,11 @@ func (r *extenderCarrierRate) minutes(carrierIdx int, count int, now time.Time) 
 }
 
 // noteCarrierBytes adds n relayed bytes (and one read) to the carrier of ctx, on the
-// ingress side when ingress is true and on the egress side otherwise. It sits next
-// to the totals, so the per carrier counters always sum to them.
-func (self *ExtenderServer) noteCarrierBytes(ctx context.Context, n int, ingress bool) {
+// ingress side when ingress is true and on the egress side otherwise, split by the
+// family of the client connection. It sits next to the totals and their family
+// split, so the per carrier counters always sum to them and the family counters to
+// the totals.
+func (self *ExtenderServer) noteCarrierBytes(ctx context.Context, n int, ingress bool, family string) {
 	carrier := extenderContextCarrier(ctx)
 	if carrier == "" {
 		carrier = ExtenderCarrierTcp443
@@ -168,9 +170,23 @@ func (self *ExtenderServer) noteCarrierBytes(ctx context.Context, n int, ingress
 		self.ingressByteCountByCarrier[cIdx].Add(uint64(n))
 		self.ingressReadCountByCarrier[cIdx].Add(1)
 		processCarrierTraffic.ingress[cIdx].Add(uint64(n))
+		if family == "v4" {
+			self.ingressByteCountByCarrierV4[cIdx].Add(uint64(n))
+			processCarrierTraffic.ingressV4[cIdx].Add(uint64(n))
+		} else {
+			self.ingressByteCountByCarrierV6[cIdx].Add(uint64(n))
+			processCarrierTraffic.ingressV6[cIdx].Add(uint64(n))
+		}
 		return
 	}
 	self.egressByteCountByCarrier[cIdx].Add(uint64(n))
 	self.egressReadCountByCarrier[cIdx].Add(1)
 	processCarrierTraffic.egress[cIdx].Add(uint64(n))
+	if family == "v4" {
+		self.egressByteCountByCarrierV4[cIdx].Add(uint64(n))
+		processCarrierTraffic.egressV4[cIdx].Add(uint64(n))
+	} else {
+		self.egressByteCountByCarrierV6[cIdx].Add(uint64(n))
+		processCarrierTraffic.egressV6[cIdx].Add(uint64(n))
+	}
 }

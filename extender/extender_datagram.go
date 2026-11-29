@@ -54,7 +54,8 @@ func (self *ExtenderServer) relayDatagram(
 	// The family of the client's outer socket, exactly as the stream relay
 	// resolves it (A7): a destination with no address in that family fails
 	// here rather than crossing families.
-	network := datagramForwardNetwork(remoteAddressString(clientConn.RemoteAddr()))
+	clientAddress := remoteAddressString(clientConn.RemoteAddr())
+	network := datagramForwardNetwork(clientAddress)
 
 	forwardConn, err := self.dialDatagramForward(ctx, network, destination)
 	if err != nil {
@@ -62,8 +63,9 @@ func (self *ExtenderServer) relayDatagram(
 	}
 	defer forwardConn.Close()
 
-	self.noteRelayedConnOpen(ctx)
-	defer self.noteRelayedConnClose(ctx)
+	family := clientAddressFamily(clientAddress)
+	self.noteRelayedConnOpen(ctx, family)
+	defer self.noteRelayedConnClose(ctx, family)
 
 	// Either direction ending ends both: a udp socket with no reader is a
 	// leak, and a carrier with no writer is a client waiting forever.
@@ -100,7 +102,7 @@ func (self *ExtenderServer) relayDatagram(
 			// the totals cover every carrier, datagrams included
 			self.ingressByteCount.Add(int64(n))
 			self.ingressReadCount.Add(1)
-			self.noteCarrierBytes(ctx, n, true)
+			self.noteCarrierBytes(ctx, n, true, family)
 			if _, err := forwardConn.Write(buffer[:n]); err != nil {
 				self.reportError("datagram relay write destination", err)
 				return
@@ -124,7 +126,7 @@ func (self *ExtenderServer) relayDatagram(
 			// the answer side of the same relay, on the egress counters
 			self.egressByteCount.Add(int64(n))
 			self.egressReadCount.Add(1)
-			self.noteCarrierBytes(ctx, n, false)
+			self.noteCarrierBytes(ctx, n, false, family)
 			if err := writer.Write(clientConn, buffer[:n]); err != nil {
 				// An oversized reply is dropped rather than ending the relay:
 				// one bad packet from the destination must not take down a
