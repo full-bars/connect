@@ -9527,8 +9527,8 @@ func (self *RemoteUserNatProvider) countBlockEgress(packetCount int64, byteCount
 }
 
 // Counts packets from the tunnel handed to the exit NAT.
-func (self *RemoteUserNatProvider) countRemoteIngress(transportType TransportType, packetCount int64, byteCount ByteCount) {
-	self.packetStatsCounters.recordRemoteIngress(transportType, packetCount, byteCount)
+func (self *RemoteUserNatProvider) countRemoteIngress(transportType TransportType, packetCount int64, byteCount ByteCount, v6ByteCount ByteCount) {
+	self.packetStatsCounters.recordRemoteIngress(transportType, packetCount, byteCount, v6ByteCount)
 	self.packetStatsChange.raise()
 }
 
@@ -9796,10 +9796,15 @@ func (self *RemoteUserNatProvider) sendReturnPacket(item *providerReturnItem) bo
 	destinationId := item.source.SourceId
 	writeTimeout := self.returnWriteTimeout(item)
 	recoveryOption := self.returnSendRecoveryOption(item)
+	v6ByteCount := ByteCount(0)
+	if ipv6Packet(packet) {
+		v6ByteCount = item.packetByteCount
+	}
 	transportAttribution := newTransportPacketAttribution(
 		self.packetStatsCounters,
 		1,
 		item.packetByteCount,
+		v6ByteCount,
 	)
 	ackTarget := self.returnSendAckTarget(item)
 	var sent bool
@@ -9916,6 +9921,7 @@ func (self *RemoteUserNatProvider) sendReturnBatchWithLimits(
 	wrappedShares := make([][]byte, 0, maxFrames)
 	var chunkBytes int64
 	var chunkPacketBytes int64
+	var chunkPacketV6Bytes int64
 	allSent := true
 	flush := func() {
 		if len(frames) == 0 {
@@ -9928,10 +9934,12 @@ func (self *RemoteUserNatProvider) sendReturnBatchWithLimits(
 		groupOptions.DeliverImmediately = immediateIpAckFrames(sendFrames)
 		frameCount := len(sendFrames)
 		packetBytes := chunkPacketBytes
+		packetV6Bytes := chunkPacketV6Bytes
 		transportAttribution := newTransportPacketAttribution(
 			self.packetStatsCounters,
 			frameCount,
 			ByteCount(packetBytes),
+			ByteCount(packetV6Bytes),
 		)
 		sent := self.retryReturnSend(
 			item,
@@ -9969,6 +9977,7 @@ func (self *RemoteUserNatProvider) sendReturnBatchWithLimits(
 		wrappedShares = wrappedShares[:0]
 		chunkBytes = 0
 		chunkPacketBytes = 0
+		chunkPacketV6Bytes = 0
 	}
 	defer func() {
 		for _, frame := range frames {
@@ -10001,6 +10010,7 @@ func (self *RemoteUserNatProvider) sendReturnBatchWithLimits(
 		frames = append(frames, frame)
 		chunkBytes += int64(len(frame.MessageBytes))
 		chunkPacketBytes += int64(len(packet))
+		chunkPacketV6Bytes += int64(ipv6PacketByteCount(packet))
 		if maxFrames <= len(frames) || maxBytes <= chunkBytes {
 			flush()
 		}
@@ -10858,6 +10868,7 @@ func (self *RemoteUserNatProvider) clientReceiveAdmitted(source TransferPath, fr
 					peer.TransportType,
 					int64(len(packetGroup.packets)),
 					packetGroup.byteCount,
+					ipv6PacketsByteCount(packetGroup.packets),
 				)
 			} else {
 				// A flow group can contain both upload data and the ACKs
@@ -10874,7 +10885,7 @@ func (self *RemoteUserNatProvider) clientReceiveAdmitted(source TransferPath, fr
 							source, transferKey, provideMode, [][]byte{packet}, 0, self.sourceRetirementOwnerId,
 							func() { self.releaseSourceLifecycle(source.SourceId, sourceLifecycle) },
 						) {
-							self.countRemoteIngress(peer.TransportType, 1, ByteCount(len(packet)))
+							self.countRemoteIngress(peer.TransportType, 1, ByteCount(len(packet)), ipv6PacketByteCount(packet))
 							packetGroup.packets[i] = nil
 						}
 					}

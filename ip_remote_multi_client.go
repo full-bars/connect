@@ -7330,6 +7330,7 @@ func (self *RemoteUserNatMultiClient) sendPacketWithPolicy(
 			self.packetStatsCounters,
 			1,
 			byteCount,
+			ipv6PacketByteCount(packet),
 		),
 	}
 	success := false
@@ -7469,6 +7470,7 @@ func (self *RemoteUserNatMultiClient) sendReassembledUdpFragmentsWithPolicy(
 			self.packetStatsCounters,
 			len(fragments),
 			byteCount,
+			ipv6PacketsByteCount(fragments),
 		),
 	}
 	success := false
@@ -7809,6 +7811,7 @@ func (self *RemoteUserNatMultiClient) sendPacketGroup(
 			self.packetStatsCounters,
 			len(group.packets),
 			group.byteCount,
+			ipv6PacketsByteCount(group.packets),
 		),
 	}
 	completeObservations := true
@@ -10257,6 +10260,7 @@ func (self *RemoteUserNatMultiClient) clientReceivePackets(
 			transportType,
 			1,
 			ByteCount(len(packet)),
+			ipv6PacketByteCount(packet),
 		)
 		self.stampUplinkIngress()
 		if probeIngressPath(ipPath) {
@@ -10331,6 +10335,7 @@ func (self *RemoteUserNatMultiClient) clientReceivePacket(
 		transportType,
 		1,
 		ByteCount(len(packet)),
+		ipv6PacketByteCount(packet),
 	)
 
 	// every packet here is provider-originated by construction, so it is

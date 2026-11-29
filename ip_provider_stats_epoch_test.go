@@ -244,7 +244,7 @@ func TestProviderPacketStatsEpochReportsOneEpochAfterTheChange(t *testing.T) {
 		changedAt := time.Now()
 		provider.countBlockIngress(1, 100)
 		time.Sleep(eventEpoch / 2)
-		provider.countRemoteIngress(TransportTypeH3, 2, 300)
+		provider.countRemoteIngress(TransportTypeH3, 2, 300, 0)
 		time.Sleep(eventEpoch/2 - time.Nanosecond)
 		if _, ok := takeReport(); ok {
 			t.Fatal("a change was reported before its epoch ended")
@@ -260,7 +260,7 @@ func TestProviderPacketStatsEpochReportsOneEpochAfterTheChange(t *testing.T) {
 		}
 
 		// a carrier move changes no total and is still reported
-		attribution := newTransportPacketAttribution(provider.packetStatsCounters, 1, 64)
+		attribution := newTransportPacketAttribution(provider.packetStatsCounters, 1, 64, 0)
 		provider.countReturnAdmitted(attribution)
 		time.Sleep(eventEpoch)
 		if report, ok = takeReport(); !ok || report.stats.RemoteEgressPacketCount != 1 {

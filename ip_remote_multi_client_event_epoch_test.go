@@ -71,7 +71,7 @@ func TestMultiClientEventEpochIdleTicksAllocateNothing(t *testing.T) {
 	}
 
 	// a change after the idle epochs is still reported, transport stats too
-	multiClient.packetStatsCounters.recordRemoteIngress(TransportTypeH3, 2, 300)
+	multiClient.packetStatsCounters.recordRemoteIngress(TransportTypeH3, 2, 300, 0)
 	select {
 	case packetStats := <-packetStatsChannel:
 		AssertEqual(t, int64(2), packetStats.RemoteIngressPacketCount)
@@ -81,7 +81,7 @@ func TestMultiClientEventEpochIdleTicksAllocateNothing(t *testing.T) {
 	}
 
 	// a move between transports changes no total, and is still reported
-	multiClient.packetStatsCounters.recordRemoteEgress(TransportTypeUnknown, 1, 100)
+	multiClient.packetStatsCounters.recordRemoteEgress(TransportTypeUnknown, 1, 100, 0)
 	select {
 	case <-packetStatsChannel:
 	case <-time.After(5 * time.Second):
@@ -116,10 +116,10 @@ func TestPacketStatsCountersUnchangedSinceMatchesSnapshot(t *testing.T) {
 		func() { counters.blockEgressByteCount.Add(10) },
 		func() { counters.blockIngressPacketCount.Add(1) },
 		func() { counters.blockIngressByteCount.Add(10) },
-		func() { counters.recordRemoteEgress(TransportTypeH1, 1, 10) },
-		func() { counters.recordRemoteIngress(TransportTypeH3Dns, 1, 10) },
+		func() { counters.recordRemoteEgress(TransportTypeH1, 1, 10, 0) },
+		func() { counters.recordRemoteIngress(TransportTypeH3Dns, 1, 10, 0) },
 		func() { counters.moveRemoteEgress(TransportTypeH1, TransportTypeH3, 1, 10) },
-		func() { counters.recordRemoteIngress(TransportType("other"), 1, 10) },
+		func() { counters.recordRemoteIngress(TransportType("other"), 1, 10, 0) },
 	}
 	last := counters.snapshot()
 	for i, change := range changes {
@@ -202,7 +202,7 @@ func TestMultiClientEventEpochParksWhileIdle(t *testing.T) {
 			t.Fatalf("the event epoch woke %d times over 100 idle epochs", n)
 		}
 
-		multiClient.packetStatsCounters.recordRemoteIngress(TransportTypeH3, 2, 300)
+		multiClient.packetStatsCounters.recordRemoteIngress(TransportTypeH3, 2, 300, 0)
 		if packetStats := reportedWithinEpoch("a remote ingress"); packetStats.TransportStats[TransportTypeH3].RemoteIngressByteCount != 300 {
 			t.Fatalf("the remote ingress was reported as %+v", packetStats.TransportStats[TransportTypeH3])
 		}
@@ -212,7 +212,7 @@ func TestMultiClientEventEpochParksWhileIdle(t *testing.T) {
 
 		// the attribution moves an admitted packet to its transport when the
 		// route write is observed, after the send returned
-		attribution := newTransportPacketAttribution(multiClient.packetStatsCounters, 1, 100)
+		attribution := newTransportPacketAttribution(multiClient.packetStatsCounters, 1, 100, 0)
 		attribution.admit()
 		if packetStats := reportedWithinEpoch("a remote egress"); packetStats.TransportStats[TransportTypeUnknown].RemoteEgressByteCount != 100 {
 			t.Fatalf("the remote egress was reported as %+v", packetStats.TransportStats[TransportTypeUnknown])

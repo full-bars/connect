@@ -298,7 +298,8 @@ func (owner *providerDatagramReturn) step(retry time.Duration) bool {
 			owner.finish(false, true)
 			return false
 		}
-		owner.ack = owner.newAck(credit, newTransportPacketAttribution(provider.packetStatsCounters, 1, ByteCount(len(packet))))
+		packetBytes := ByteCount(len(packet))
+		owner.ack = owner.newAck(credit, newTransportPacketAttribution(provider.packetStatsCounters, 1, packetBytes, ipv6PacketByteCount(packet)))
 	}
 	if !owner.ack.credit.growRequired() {
 		return true

@@ -44,7 +44,7 @@ func TestMultiRouteSelectorReportsActualTransport(t *testing.T) {
 func TestTransportPacketAttributionReconcilesWithAggregate(t *testing.T) {
 	for _, firstTransport := range []TransportType{TransportTypeH1, TransportTypeH3} {
 		counters := &packetStatsCounters{}
-		attribution := newTransportPacketAttribution(counters, 2, 2400)
+		attribution := newTransportPacketAttribution(counters, 2, 2400, 0)
 		attribution.admit()
 
 		stats := counters.snapshot()
@@ -63,7 +63,7 @@ func TestTransportPacketAttributionReconcilesWithAggregate(t *testing.T) {
 			otherTransport = TransportTypeH3
 		}
 		attribution.observe(otherTransport)
-		counters.recordRemoteIngress(TransportTypeH1, 3, 3600)
+		counters.recordRemoteIngress(TransportTypeH1, 3, 3600, 0)
 		stats = counters.snapshot()
 		if stats.TransportStats[TransportTypeUnknown].RemoteEgressPacketCount != 0 ||
 			stats.TransportStats[TransportTypeUnknown].RemoteEgressByteCount != 0 ||

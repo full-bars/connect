@@ -171,13 +171,14 @@ func (self *RemoteUserNatMultiClient) sendNativePacketGroupWithResults(
 		self.tcpCollapseDropCount.Add(uint64(len(group.packets)))
 		return 0
 	}
-	packetCount, byteCount := 0, ByteCount(0)
+	packetCount, byteCount, v6ByteCount := 0, ByteCount(0), ByteCount(0)
 	for index := range parsed.packets {
 		packet := parsed.packets[index]
 		if packet.pureTcpAck() {
 			parsed.packets[packetCount] = packet
 			packetCount++
 			byteCount += ByteCount(len(packet.packet))
+			v6ByteCount += ipv6PacketByteCount(packet.packet)
 		} else {
 			*packet.ipPath = IpPath{}
 		}
@@ -195,6 +196,7 @@ func (self *RemoteUserNatMultiClient) sendNativePacketGroupWithResults(
 	if attribution := parsed.transportAttribution; attribution != nil {
 		attribution.stateLock.Lock()
 		attribution.packetCount, attribution.byteCount = int64(packetCount), byteCount
+		attribution.v6ByteCount = v6ByteCount
 		attribution.stateLock.Unlock()
 	}
 	admission.partitionPureAcks, admission.collapseRejected = false, false

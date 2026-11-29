@@ -175,10 +175,42 @@ type PacketStats struct {
 	BlockEgressByteCount     ByteCount
 	BlockIngressPacketCount  int64
 	BlockIngressByteCount    ByteCount
+	// RemoteIngressByteCountV6 and RemoteEgressByteCountV6 are the parts of
+	// RemoteIngressByteCount and RemoteEgressByteCount carried in IPv6 packets.
+	// Every remote byte is counted in exactly one family, so the IPv4 parts are
+	// the totals minus these.
+	RemoteIngressByteCountV6 ByteCount
+	RemoteEgressByteCountV6  ByteCount
 	// TransportStats partitions only the remote ingress/egress totals by the
 	// physical carrier. Local and blocked traffic never entered a carrier.
 	// Every TransportTypes entry is present in snapshots, including unknown.
 	TransportStats map[TransportType]*PacketStats
+}
+
+// ipv6Packet reports whether packet starts with an IPv6 header. One byte of
+// the header decides the version, so a caller that has no parsed path can still
+// split traffic by family for free.
+func ipv6Packet(packet []byte) bool {
+	return 0 < len(packet) && packet[0]>>4 == 6
+}
+
+// ipv6PacketByteCount returns the bytes of packet when it starts with an IPv6
+// header, and zero otherwise.
+func ipv6PacketByteCount(packet []byte) ByteCount {
+	if ipv6Packet(packet) {
+		return ByteCount(len(packet))
+	}
+	return 0
+}
+
+// ipv6PacketsByteCount returns the bytes of the packets that start with an IPv6
+// header, for a caller that counts a group of packets together.
+func ipv6PacketsByteCount(packets [][]byte) ByteCount {
+	var byteCount ByteCount
+	for _, packet := range packets {
+		byteCount += ipv6PacketByteCount(packet)
+	}
+	return byteCount
 }
 
 type PacketStatsFunction func(packetStats *PacketStats)
@@ -191,6 +223,8 @@ func packetStatsEqual(a *PacketStats, b *PacketStats) bool {
 		a.RemoteEgressByteCount != b.RemoteEgressByteCount ||
 		a.RemoteIngressPacketCount != b.RemoteIngressPacketCount ||
 		a.RemoteIngressByteCount != b.RemoteIngressByteCount ||
+		a.RemoteEgressByteCountV6 != b.RemoteEgressByteCountV6 ||
+		a.RemoteIngressByteCountV6 != b.RemoteIngressByteCountV6 ||
 		a.LocalEgressPacketCount != b.LocalEgressPacketCount ||
 		a.LocalEgressByteCount != b.LocalEgressByteCount ||
 		a.LocalIngressPacketCount != b.LocalIngressPacketCount ||
@@ -223,8 +257,10 @@ func packetStatsEqual(a *PacketStats, b *PacketStats) bool {
 type packetStatsCounters struct {
 	remoteEgressPacketCount  atomic.Int64
 	remoteEgressByteCount    atomic.Int64
+	remoteEgressByteCountV6  atomic.Int64
 	remoteIngressPacketCount atomic.Int64
 	remoteIngressByteCount   atomic.Int64
+	remoteIngressByteCountV6 atomic.Int64
 	localEgressPacketCount   atomic.Int64
 	localEgressByteCount     atomic.Int64
 	localIngressPacketCount  atomic.Int64
@@ -256,6 +292,8 @@ func (self *packetStatsCounters) snapshot() *PacketStats {
 		RemoteEgressByteCount:    ByteCount(self.remoteEgressByteCount.Load()),
 		RemoteIngressPacketCount: self.remoteIngressPacketCount.Load(),
 		RemoteIngressByteCount:   ByteCount(self.remoteIngressByteCount.Load()),
+		RemoteEgressByteCountV6:  ByteCount(self.remoteEgressByteCountV6.Load()),
+		RemoteIngressByteCountV6: ByteCount(self.remoteIngressByteCountV6.Load()),
 		LocalEgressPacketCount:   self.localEgressPacketCount.Load(),
 		LocalEgressByteCount:     ByteCount(self.localEgressByteCount.Load()),
 		LocalIngressPacketCount:  self.localIngressPacketCount.Load(),
@@ -290,8 +328,10 @@ func (self *packetStatsCounters) unchangedSince(last *PacketStats) bool {
 	defer self.transportStatsLock.Unlock()
 	if self.remoteEgressPacketCount.Load() != last.RemoteEgressPacketCount ||
 		ByteCount(self.remoteEgressByteCount.Load()) != last.RemoteEgressByteCount ||
+		ByteCount(self.remoteEgressByteCountV6.Load()) != last.RemoteEgressByteCountV6 ||
 		self.remoteIngressPacketCount.Load() != last.RemoteIngressPacketCount ||
 		ByteCount(self.remoteIngressByteCount.Load()) != last.RemoteIngressByteCount ||
+		ByteCount(self.remoteIngressByteCountV6.Load()) != last.RemoteIngressByteCountV6 ||
 		self.localEgressPacketCount.Load() != last.LocalEgressPacketCount ||
 		ByteCount(self.localEgressByteCount.Load()) != last.LocalEgressByteCount ||
 		self.localIngressPacketCount.Load() != last.LocalIngressPacketCount ||
@@ -356,6 +396,7 @@ func (self *packetStatsCounters) recordRemoteEgress(
 	transportType TransportType,
 	packetCount int64,
 	byteCount ByteCount,
+	v6ByteCount ByteCount,
 ) {
 	// runs after the unlock below
 	defer self.change()
@@ -363,6 +404,9 @@ func (self *packetStatsCounters) recordRemoteEgress(
 	defer self.transportStatsLock.Unlock()
 	self.remoteEgressPacketCount.Add(packetCount)
 	self.remoteEgressByteCount.Add(int64(byteCount))
+	if 0 < v6ByteCount {
+		self.remoteEgressByteCountV6.Add(int64(v6ByteCount))
+	}
 	stats := self.transportStatsWithLock(transportType)
 	stats.RemoteEgressPacketCount += packetCount
 	stats.RemoteEgressByteCount += byteCount
@@ -395,6 +439,7 @@ func (self *packetStatsCounters) recordRemoteIngress(
 	transportType TransportType,
 	packetCount int64,
 	byteCount ByteCount,
+	v6ByteCount ByteCount,
 ) {
 	// runs after the unlock below
 	defer self.change()
@@ -402,6 +447,9 @@ func (self *packetStatsCounters) recordRemoteIngress(
 	defer self.transportStatsLock.Unlock()
 	self.remoteIngressPacketCount.Add(packetCount)
 	self.remoteIngressByteCount.Add(int64(byteCount))
+	if 0 < v6ByteCount {
+		self.remoteIngressByteCountV6.Add(int64(v6ByteCount))
+	}
 	stats := self.transportStatsWithLock(transportType)
 	stats.RemoteIngressPacketCount += packetCount
 	stats.RemoteIngressByteCount += byteCount
@@ -417,6 +465,7 @@ type transportPacketAttribution struct {
 	counters      *packetStatsCounters
 	packetCount   int64
 	byteCount     ByteCount
+	v6ByteCount   ByteCount
 	admitted      bool
 	observed      bool
 	transportType TransportType
@@ -426,11 +475,13 @@ func newTransportPacketAttribution(
 	counters *packetStatsCounters,
 	packetCount int,
 	byteCount ByteCount,
+	v6ByteCount ByteCount,
 ) *transportPacketAttribution {
 	return &transportPacketAttribution{
 		counters:      counters,
 		packetCount:   int64(packetCount),
 		byteCount:     byteCount,
+		v6ByteCount:   v6ByteCount,
 		transportType: TransportTypeUnknown,
 	}
 }
@@ -468,6 +519,7 @@ func (self *transportPacketAttribution) admit() {
 		self.transportType,
 		self.packetCount,
 		self.byteCount,
+		self.v6ByteCount,
 	)
 }
 

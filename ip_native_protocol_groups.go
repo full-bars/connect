@@ -42,6 +42,7 @@ func (self *RemoteUserNatMultiClient) sendNativeProtocolRuns(
 		packets := make([]parsedPacket, end-start)
 		paths := make([]IpPath, len(packets))
 		byteCount := ByteCount(0)
+		v6ByteCount := ByteCount(0)
 		for index := range packets {
 			original := &group.packets[start+index]
 			paths[index] = *original.ipPath
@@ -50,10 +51,11 @@ func (self *RemoteUserNatMultiClient) sendNativeProtocolRuns(
 				pin: original.pin, transportAttribution: original.transportAttribution,
 			}
 			byteCount += ByteCount(len(original.packet))
+			v6ByteCount += ipv6PacketByteCount(original.packet)
 		}
 		child := &parsedPacketGroup{
 			packets: packets, ipPath: packets[0].ipPath, pin: group.pin, byteCount: byteCount,
-			transportAttribution: newTransportPacketAttribution(self.packetStatsCounters, len(packets), byteCount),
+			transportAttribution: newTransportPacketAttribution(self.packetStatsCounters, len(packets), byteCount, v6ByteCount),
 		}
 		admission := ipPacketGroupAdmission{nativeIngress: true, expectedUpdate: update, expectedEpoch: epoch}
 		if self.sendParsedPacketGroupAttempt(source, provideMode, child, 0, true, &admission) {
