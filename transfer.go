@@ -6711,6 +6711,7 @@ func (self *SendBuffer) createSendSequence(id sendSequenceId, sendPack *SendPack
 		logicalLaneResendBudget,
 	)
 	if sendSequence.session == nil && sendSequence.ctx.Err() != nil {
+		sendSequence.resendQueue.Clear()
 		if logicalLaneBaseSequence != nil {
 			logicalLaneBaseSequence.idleCondition.UpdateClose()
 		}
@@ -16267,6 +16268,9 @@ type ReceiveBuffer struct {
 	// activeReceiveSequences retains workers through their final Pack-channel
 	// drain, which occurs after their public head/index entries are removed.
 	activeReceiveSequences map[*ReceiveSequence]bool
+	// Retiring ordinary workers count until exit; replacements can temporarily
+	// put the count above the limit while those workers exit.
+	liveOrdinaryWorkers int
 	// Bounded successful immediate receipts outlive ordinary worker retirement.
 	immediateHistories map[receiveSequenceHeadKey]*receiveImmediateHistory
 	// the live sequence holding each open receive contract, for the
@@ -16456,6 +16460,7 @@ func (self *ReceiveBuffer) pack(receivePack *ReceivePack, timeout time.Duration)
 		headKey.LogicalLane = logicalLane
 	}
 
+	replacement := false
 	initReceiveSequence := func(skip *ReceiveSequence) *ReceiveSequence {
 		for {
 			if self.beforeCreateReceiveSequenceForTest != nil {
@@ -16527,6 +16532,7 @@ func (self *ReceiveBuffer) pack(receivePack *ReceivePack, timeout time.Duration)
 					return nil
 				}
 				self.mutex.Lock()
+				replacement = true
 				self.removeReceiveSequenceWithLock(
 					receiveSequenceId,
 					headKey,
@@ -16609,7 +16615,7 @@ func (self *ReceiveBuffer) pack(receivePack *ReceivePack, timeout time.Duration)
 			if self.receiveBufferSettings != nil && self.receiveBufferSettings.MaxPeerSequenceCount > 0 {
 				limit = self.receiveBufferSettings.MaxPeerSequenceCount
 			}
-			if !headKey.Source.IsControlSource() && len(self.activeReceiveSequences) >= limit {
+			if !headKey.Source.IsControlSource() && !replacement && self.liveOrdinaryWorkers >= limit {
 				self.mutex.Unlock()
 				self.client.recordReceivePackHandoffDrop(receivePack.MessageByteCount)
 				receivePack.messagePoolReturn()
@@ -16640,6 +16646,7 @@ func (self *ReceiveBuffer) pack(receivePack *ReceivePack, timeout time.Duration)
 				logicalLaneReceiveBudget,
 			)
 			if receiveSequence.session == nil && receiveSequence.ctx.Err() != nil {
+				receiveSequence.receiveQueue.Clear()
 				self.mutex.Unlock()
 				self.client.recordReceivePackHandoffDrop(receivePack.MessageByteCount)
 				receivePack.messagePoolReturn()
@@ -16658,6 +16665,9 @@ func (self *ReceiveBuffer) pack(receivePack *ReceivePack, timeout time.Duration)
 			self.receiveSequences[receiveSequenceId] = receiveSequence
 			self.headReceiveSequenceIds[headKey] = receiveSequenceId
 			self.activeReceiveSequences[receiveSequence] = true
+			if !headKey.Source.IsControlSource() {
+				self.liveOrdinaryWorkers++
+			}
 			if ledger := self.client.memoryOwnerLedger; ledger != nil {
 				ledger.admit(transferMemoryOwnerReceive, receiveSequence.memoryOwnerChannelBytes())
 			}
@@ -16706,6 +16716,9 @@ func (self *ReceiveBuffer) runReceiveSequence(
 	defer func() {
 		self.mutex.Lock()
 		delete(self.activeReceiveSequences, receiveSequence)
+		if !headKey.Source.IsControlSource() {
+			self.liveOrdinaryWorkers--
+		}
 		if ledger := self.client.memoryOwnerLedger; ledger != nil {
 			ledger.finish(transferMemoryOwnerReceive, receiveSequence.memoryOwnerChannelBytes(), cleanup)
 		}
