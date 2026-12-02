@@ -4,7 +4,10 @@ import (
 	"context"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -33,6 +36,117 @@ func resetOrCreateTimer(timer **time.Timer, timeout time.Duration) <-chan time.T
 		(*timer).Reset(timeout)
 	}
 	return (*timer).C
+}
+
+// cgroupV2MemoryCeiling returns the tightest positive memory.max or memory.high
+// found on the process's own cgroup or any ancestor up to the mount root.
+// selfCgroup is the content of /proc/self/cgroup; only its cgroup v2 line
+// ("0::/path") is used. memory.high counts because the kernel throttles and
+// reclaims a cgroup that crosses it, so it is the practical ceiling even though
+// memory.max is higher. ok is false when nothing limits the process, or the
+// tree cannot be read (callers then fall back to cgroup v1 / MemTotal).
+func cgroupV2MemoryCeiling(mount string, selfCgroup string) (ceiling int64, ok bool) {
+	ceiling, _, ok = cgroupV2MemoryCeilingSource(mount, selfCgroup)
+	return ceiling, ok
+}
+
+// cgroupV2MemoryCeilingSource is cgroupV2MemoryCeiling that also names the limit
+// that binds, as "memory.max at /system.slice/x.service".
+func cgroupV2MemoryCeilingSource(mount string, selfCgroup string) (ceiling int64, source string, ok bool) {
+	rel := ""
+	for _, line := range strings.Split(selfCgroup, "\n") {
+		if strings.HasPrefix(line, "0::") {
+			rel = strings.TrimSpace(strings.TrimPrefix(line, "0::"))
+			break
+		}
+	}
+	if rel == "" {
+		return 0, "", false
+	}
+	dir := filepath.Join(mount, rel)
+	mount = filepath.Clean(mount)
+	for {
+		for _, name := range []string{"memory.max", "memory.high"} {
+			data, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				continue
+			}
+			v, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+			if err != nil || v <= 0 {
+				continue // "max", empty, or garbage: this file sets no limit
+			}
+			if !ok || v < ceiling {
+				ceiling, ok = v, true
+				at := strings.TrimPrefix(dir, mount)
+				if at == "" {
+					at = "/"
+				}
+				source = name + " at " + at
+			}
+		}
+		if dir == mount || len(dir) <= len(mount) {
+			return ceiling, source, ok
+		}
+		dir = filepath.Dir(dir)
+	}
+}
+
+// ramLimitFallbackSource is the EffectiveRAMLimit source for the placeholder
+// value returned when no memory limit could be read at all. Callers that need
+// to know whether the byte count is a measurement must compare the source, not
+// the value: 850 MiB is also a plausible real host.
+const ramLimitFallbackSource = "fallback default, host memory unreadable"
+
+// ramLimitMinPlausibleBytes is the smallest value accepted as a real reading.
+// Anything below 1 MiB truncates to 0 MiB in headroom arithmetic and cannot be
+// a host total or a cgroup limit, so it is a corrupt or partial read.
+const ramLimitMinPlausibleBytes = 1 << 20
+
+// DetectEffectiveRAMLimitBytes returns the effective RAM ceiling in bytes.
+// Checks cgroup v2, then cgroup v1, then host physical RAM.
+func DetectEffectiveRAMLimitBytes() int64 {
+	v, _ := EffectiveRAMLimit()
+	return v
+}
+
+// EffectiveRAMLimitKnown is EffectiveRAMLimit plus whether the value is a real
+// reading. When detection fails, EffectiveRAMLimit returns an 850 MiB
+// placeholder with ramLimitFallbackSource; callers that must distinguish the
+// placeholder from a real reading branch on the bool.
+func EffectiveRAMLimitKnown() (int64, bool) {
+	v, source := EffectiveRAMLimit()
+	return v, ramLimitKnown(v, source)
+}
+
+// ramLimitKnown classifies one EffectiveRAMLimit result. It is split out so a
+// test can exercise the fallback source without making host memory unreadable.
+func ramLimitKnown(v int64, source string) bool {
+	return v >= ramLimitMinPlausibleBytes && source != ramLimitFallbackSource
+}
+
+// EffectiveRAMLimit is DetectEffectiveRAMLimitBytes plus a human-readable name
+// for where the number came from.
+func EffectiveRAMLimit() (int64, string) {
+	// cgroup v2: the tightest memory.max/memory.high on this process's own
+	// cgroup or any ancestor (systemd MemoryMax=/MemoryHigh= live there).
+	if self, err := os.ReadFile("/proc/self/cgroup"); err == nil {
+		if v, src, ok := cgroupV2MemoryCeilingSource("/sys/fs/cgroup", string(self)); ok {
+			return v, "cgroup v2 " + src
+		}
+	}
+	// cgroup v1: sentinel for "no limit" is near max int64; filter anything >= 1 TiB
+	const oneTiB = 1 << 40
+	if data, err := os.ReadFile("/sys/fs/cgroup/memory/memory.limit_in_bytes"); err == nil {
+		if v, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64); err == nil && v > 0 && v < oneTiB {
+			return v, "cgroup v1 memory.limit_in_bytes"
+		}
+	}
+	// host physical RAM: /proc/meminfo on Linux, sysctl on macOS/BSD,
+	// GlobalMemoryStatusEx on Windows
+	if v, ok := HostMemoryTotalBytes(); ok {
+		return v, "host MemTotal, no cgroup limit found"
+	}
+	return 850 * 1024 * 1024, ramLimitFallbackSource
 }
 
 func NewMonitor() *Monitor {
