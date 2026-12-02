@@ -1116,7 +1116,8 @@ func DefaultReceiveBufferSettingsWithBufferSize(bufferSize int) *ReceiveBufferSe
 // Shared implementation keeps every non-memory default identical.
 func defaultReceiveBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteCount ByteCount) *ReceiveBufferSettings {
 	settings := &ReceiveBufferSettings{
-		GapTimeout: 60 * time.Second,
+		MaxPeerSequenceCount: defaultPeerSlotLimit(),
+		GapTimeout:           60 * time.Second,
 		// the receive idle timeout should be a bit longer than the send idle timeout
 		IdleTimeout:          120 * time.Second,
 		SequenceBufferSize:   bufferSize,
@@ -6709,6 +6710,12 @@ func (self *SendBuffer) createSendSequence(id sendSequenceId, sendPack *SendPack
 		self.sendBufferSettings,
 		logicalLaneResendBudget,
 	)
+	if sendSequence.session == nil && sendSequence.ctx.Err() != nil {
+		if logicalLaneBaseSequence != nil {
+			logicalLaneBaseSequence.idleCondition.UpdateClose()
+		}
+		return nil
+	}
 	if logicalLaneBaseSequence != nil {
 		sendSequence.logicalLaneBaseSequence = logicalLaneBaseSequence
 		sendSequence.logicalLaneBasePinned = true
@@ -7862,6 +7869,9 @@ func newSendSequenceWithLogicalLane(
 			networkPeer,
 			logicalLane,
 		)
+		if seq.session == nil && client.encryptionSessionManager.settings.Mode != EncryptionModeOff {
+			seq.cancel()
+		}
 	}
 	return seq
 }
@@ -15924,6 +15934,10 @@ const (
 )
 
 type ReceiveBufferSettings struct {
+	// Live ordinary peer workers, including retiring generations. A nonpositive
+	// value uses the memory-scaled default. Platform control can still close or
+	// repair peers.
+	MaxPeerSequenceCount int
 	// Nil by default. Metadata-only diagnostic trace; must not block.
 	ProgressObserver func(TransferProgressEvent)
 	GapTimeout       time.Duration
@@ -16591,6 +16605,16 @@ func (self *ReceiveBuffer) pack(receivePack *ReceivePack, timeout time.Duration)
 				continue
 			}
 
+			limit := defaultPeerSlotLimit()
+			if self.receiveBufferSettings != nil && self.receiveBufferSettings.MaxPeerSequenceCount > 0 {
+				limit = self.receiveBufferSettings.MaxPeerSequenceCount
+			}
+			if !headKey.Source.IsControlSource() && len(self.activeReceiveSequences) >= limit {
+				self.mutex.Unlock()
+				self.client.recordReceivePackHandoffDrop(receivePack.MessageByteCount)
+				receivePack.messagePoolReturn()
+				return nil
+			}
 			if self.log.V(2).Enabled() {
 				self.log.Infof("[r]new sequence %s\n", receivePack.SequenceId)
 			}
@@ -16615,6 +16639,12 @@ func (self *ReceiveBuffer) pack(receivePack *ReceivePack, timeout time.Duration)
 				self.receiveBufferSettings,
 				logicalLaneReceiveBudget,
 			)
+			if receiveSequence.session == nil && receiveSequence.ctx.Err() != nil {
+				self.mutex.Unlock()
+				self.client.recordReceivePackHandoffDrop(receivePack.MessageByteCount)
+				receivePack.messagePoolReturn()
+				return nil
+			}
 			receiveSequence.contractHolders = self.contractHolders
 			if history := self.immediateHistories[headKey]; history != nil && history.sequenceId == receivePack.SequenceId {
 				receiveSequence.immediateHistory = history
@@ -17192,6 +17222,9 @@ func newReceiveSequenceWithLogicalLaneBudget(
 			encryptionRole,
 			transferKey.EncryptionCompanion,
 		)
+		if seq.session == nil && client.encryptionSessionManager.settings.Mode != EncryptionModeOff {
+			seq.cancel()
+		}
 	}
 	return seq
 }
