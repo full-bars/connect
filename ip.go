@@ -784,6 +784,9 @@ type LocalUserNatSettings struct {
 // lossless. Route promotion can briefly reorder source-side TCP packets, which
 // each TCP sequence retains within a bounded crossover window.
 type LocalUserNat struct {
+	// filled by an attaching provider (ip_security_nat_dial.go)
+	providerDialPolicy *providerNatDialPolicy
+
 	ctx       context.Context
 	cancel    context.CancelFunc
 	clientTag string
@@ -941,7 +944,9 @@ func newAdmittedLocalUserNat(ctx context.Context, clientTag string, settings *Lo
 		settings = &copied
 	}
 	settings = boundedNatMemorySettings(settings)
+	settings, providerDialPolicy := withProviderDialPolicy(settings)
 	localUserNat := &LocalUserNat{
+		providerDialPolicy:              providerDialPolicy,
 		ctx:                             cancelCtx,
 		cancel:                          cancel,
 		clientTag:                       clientTag,
@@ -2290,6 +2295,9 @@ func applyPathMtu(
 }
 
 type UdpBufferSettings struct {
+	// the owning nat's provider-local slot (ip_security_nat_dial.go)
+	providerDialPolicy *providerNatDialPolicy
+
 	MemoryBudget *TransferMemoryBudget
 	// Shadow observes the socket default; mirror applies the first datagram's
 	// TTL/hop limit. Native (including the zero value) leaves sockets untouched.
@@ -3779,7 +3787,7 @@ func (self *UdpSequence) openSocket() (net.Conn, error) {
 	self.log.V(2).Infof("[init]udp connect\n")
 	dialCtx, egressDial := self.egressTarget.dialContext(self.ctx)
 	dialStart := time.Now()
-	socket, err := self.udpBufferSettings.DialContext(
+	socket, err := dialProviderNatDestination(self.udpBufferSettings.providerDialPolicy, &self.udpBufferSettings.ConnectSettings, self.provideMode,
 		dialCtx,
 		"udp",
 		self.IpPath().DestinationHostPort(),
@@ -4300,6 +4308,9 @@ func (self *StreamState) udpPacket(payload []byte) []byte {
 }
 
 type TcpBufferSettings struct {
+	// the owning nat's provider-local slot (ip_security_nat_dial.go)
+	providerDialPolicy *providerNatDialPolicy
+
 	MemoryBudget *TransferMemoryBudget
 	// Shadow observes the socket default; mirror applies the first SYN's
 	// TTL/hop limit. Native (including the zero value) leaves sockets untouched.
@@ -5982,7 +5993,7 @@ func (self *TcpSequence) Run() {
 		var dialCtx context.Context
 		dialCtx, egressDial = self.egressTarget.dialContext(self.ctx)
 		dialStart := time.Now()
-		socket, err = self.tcpBufferSettings.DialContext(
+		socket, err = dialProviderNatDestination(self.tcpBufferSettings.providerDialPolicy, &self.tcpBufferSettings.ConnectSettings, self.provideMode,
 			dialCtx,
 			"tcp",
 			self.IpPath().DestinationHostPort(),
@@ -8461,6 +8472,11 @@ func newAdmittedRemoteUserNatProvider(client *Client, localUserNat *LocalUserNat
 	// the client ctx) so Close stops it, rather than leaking it for the life of the client
 	cancelCtx, cancel := context.WithCancel(client.Ctx())
 	securityPolicy := newNatProviderSecurityPolicy(cancelCtx, settings, memory.budget != nil)
+	// install the provider role's provider-local rule at the nat's socket
+	// before any receive callback. A custom policy keeps its own rules
+	if guard := providerLocalGuardOf(securityPolicy); guard != nil && localUserNat != nil && localUserNat.providerDialPolicy != nil {
+		localUserNat.providerDialPolicy.current.Store(guard)
+	}
 	userNatProvider := &RemoteUserNatProvider{
 		memory:                   memory,
 		retainedMemoryBudget:     memory.budget,

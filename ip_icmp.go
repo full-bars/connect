@@ -112,6 +112,9 @@ type icmpEgress interface {
 }
 
 type IcmpBufferSettings struct {
+	// the owning nat's provider-local slot (ip_security_nat_dial.go)
+	providerDialPolicy *providerNatDialPolicy
+
 	MemoryBudget *TransferMemoryBudget
 	// nil resolves to the local user nat `Log`
 	Log          Logger
@@ -793,6 +796,10 @@ func (self *IcmpSequence) Run() {
 		// flow drops, as it does where the platform has no echo socket
 		// (net_proxy_packet_path.go)
 		self.log.V(1).Infof("[init]icmp connect refused: the exit's egress is a proxy, which carries no icmp\n")
+		return
+	}
+	if _, err := self.icmpBufferSettings.providerDialPolicy.refuse(self.provideMode, net.JoinHostPort(self.destinationIp.String(), "0")); err != nil {
+		self.log.V(1).Infof("[init]icmp connect error = %s\n", err)
 		return
 	}
 	newEgress := newIcmpEgress
