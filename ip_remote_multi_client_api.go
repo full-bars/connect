@@ -1711,6 +1711,14 @@ func (self *ApiMultiClientGenerator) NewClientContext(
 	// windows found peers and failed every one).
 	if clientSettings.EncryptionSettings != nil && clientSettings.EncryptionSettings.Mode == EncryptionModeRequired {
 		clientSettings.ClientKeyRegistrationRequired = true
+		// A companion reply rides the companion contract; a required client
+		// needs the regular contract so the responder can verify the session
+		// against the client key it reads from the platform. The switch is
+		// made on a copy, so a settings object shared with another candidate
+		// is not rewritten.
+		encryption := *clientSettings.EncryptionSettings
+		encryption.EncryptionControlUseCompanion = false
+		clientSettings.EncryptionSettings = &encryption
 	}
 	client := NewClient(ctx, args.ClientId, clientOob, clientSettings)
 	settings := self.newPlatformTransportSettings()
