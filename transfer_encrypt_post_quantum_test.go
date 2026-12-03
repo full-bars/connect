@@ -160,3 +160,45 @@ func TestRequiredSessionWithoutPostQuantumGroupFailsClosed(t *testing.T) {
 		t.Fatalf("a session with no post-quantum group established: %v", epoch.handshakeErr)
 	}
 }
+
+// The advertisement must not claim more than a session can serve: a config
+// that cannot negotiate TLS 1.3, or that is replaced per connection or per
+// name, supports no post-quantum claim.
+func TestServesPostQuantumEncryptionNeedsAUsableConfig(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cert, err := generateSequenceTlsCertificate()
+	AssertEqual(t, err, nil)
+	client := testingProvideClient(t, ctx, EncryptionModeOpportunistic, &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		ClientAuth:   tls.RequireAnyClientCert,
+		MinVersion:   tls.VersionTLS13,
+	})
+	manager := client.EncryptionSessionManager()
+	AssertEqual(t, manager.ServesPostQuantumEncryption(), true)
+
+	manager.stateLock.Lock()
+	original := manager.serverTlsConfig.Clone()
+	manager.stateLock.Unlock()
+	cases := map[string]func(*tls.Config){
+		"tls 1.2 ceiling":     func(c *tls.Config) { c.MaxVersion = tls.VersionTLS12 },
+		"floor above tls 1.3": func(c *tls.Config) { c.MinVersion = tls.VersionTLS13 + 1 },
+		"config callback": func(c *tls.Config) {
+			c.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) { return nil, nil }
+		},
+		"certificate callback": func(c *tls.Config) {
+			c.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return nil, nil }
+		},
+		"several chains": func(c *tls.Config) { c.Certificates = append(c.Certificates, c.Certificates[0]) },
+	}
+	for name, change := range cases {
+		config := original.Clone()
+		change(config)
+		manager.stateLock.Lock()
+		manager.serverTlsConfig = config
+		manager.stateLock.Unlock()
+		if manager.ServesPostQuantumEncryption() {
+			t.Errorf("%s: still claims post-quantum support", name)
+		}
+	}
+}

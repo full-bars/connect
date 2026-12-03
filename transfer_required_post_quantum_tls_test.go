@@ -2,7 +2,11 @@ package connect
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
+	"crypto/x509"
+	"math/big"
 	"net"
 	"slices"
 	"strings"
@@ -126,40 +130,72 @@ func TestRequiredPostQuantumNegotiationError(t *testing.T) {
 }
 
 // TestRequiredPostQuantumTLSConfigRefusesTLS12Peer drives a real handshake
-// against a peer that can only do TLS 1.2. The old curve-only filter produced a
-// config that completed this handshake with a classical key exchange.
+// against a peer that can only do TLS 1.2 static RSA, which has no key exchange
+// group for a curve filter to restrict. The control shows that the same peer is
+// reachable without the TLS 1.3 minimum.
 func TestRequiredPostQuantumTLSConfigRefusesTLS12Peer(t *testing.T) {
-	cert, err := generateSequenceTlsCertificate()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
 	}
-	serverConn, clientConn := net.Pipe()
-	defer serverConn.Close()
-	defer clientConn.Close()
-	deadline := time.Now().Add(10 * time.Second)
-	serverConn.SetDeadline(deadline)
-	clientConn.SetDeadline(deadline)
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	staticRsa := []uint16{tls.TLS_RSA_WITH_AES_128_GCM_SHA256}
 
-	server := tls.Server(serverConn, &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
-		MaxVersion:   tls.VersionTLS12,
-	})
-	go func() {
-		_ = server.Handshake()
-	}()
+	handshake := func(clientConfig *tls.Config) (tls.ConnectionState, error) {
+		serverConn, clientConn := net.Pipe()
+		defer serverConn.Close()
+		defer clientConn.Close()
+		deadline := time.Now().Add(10 * time.Second)
+		serverConn.SetDeadline(deadline)
+		clientConn.SetDeadline(deadline)
+		server := tls.Server(serverConn, &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			MinVersion:   tls.VersionTLS12,
+			MaxVersion:   tls.VersionTLS12,
+			CipherSuites: staticRsa,
+		})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if server.Handshake() != nil {
+				serverConn.Close()
+			}
+		}()
+		client := tls.Client(clientConn, clientConfig)
+		err := client.Handshake()
+		state := client.ConnectionState()
+		clientConn.Close()
+		<-done
+		return state, err
+	}
+	base := func() *tls.Config {
+		return &tls.Config{
+			InsecureSkipVerify: true,
+			MinVersion:         tls.VersionTLS12,
+			CipherSuites:       staticRsa,
+			CurvePreferences:   []tls.CurveID{tls.X25519MLKEM768},
+		}
+	}
 
-	config := requiredPostQuantumTLSConfig(&tls.Config{
-		InsecureSkipVerify: true,
-		MinVersion:         tls.VersionTLS12,
-	}, EncryptionModeRequired)
+	if _, err := handshake(base()); err != nil {
+		t.Fatalf("control: the curve list alone did not complete a static RSA handshake: %v", err)
+	}
+	config := requiredPostQuantumTLSConfig(base(), EncryptionModeRequired)
 	if config == nil {
 		t.Fatal("required config was refused before the handshake")
 	}
-	client := tls.Client(clientConn, config)
-	if err := client.Handshake(); err == nil {
-		state := client.ConnectionState()
-		t.Fatalf("required config negotiated version %#x group %s with a TLS 1.2 peer", state.Version, state.CurveID)
+	if state, err := handshake(config); err == nil {
+		t.Fatalf("required config negotiated version %#x with a TLS 1.2 static RSA peer", state.Version)
 	}
 }
 

@@ -3950,6 +3950,22 @@ func (self *EncryptionSessionManager) ServesPostQuantumEncryption() bool {
 	if self.closed || self.serverTlsConfig == nil || len(self.selfCertPem) == 0 {
 		return false
 	}
+	// X25519MLKEM768 is a TLS 1.3 key exchange, so the version interval has to
+	// include 1.3. A zero bound is the crypto/tls default, which leaves it in.
+	if tls.VersionTLS13 < self.serverTlsConfig.MinVersion {
+		return false
+	}
+	if 0 < self.serverTlsConfig.MaxVersion && self.serverTlsConfig.MaxVersion < tls.VersionTLS13 {
+		return false
+	}
+	// A callback can replace the config or the identity per connection, and of
+	// several static chains the contract publishes only the first. None of
+	// these supports a claim.
+	if self.serverTlsConfig.GetConfigForClient != nil ||
+		self.serverTlsConfig.GetCertificate != nil ||
+		1 < len(self.serverTlsConfig.Certificates) {
+		return false
+	}
 	// an empty list is the crypto/tls default, which leads with the hybrid
 	curves := self.serverTlsConfig.CurvePreferences
 	return len(curves) == 0 || slices.Contains(curves, tls.X25519MLKEM768)
