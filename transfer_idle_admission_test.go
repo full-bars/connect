@@ -56,12 +56,18 @@ func TestRequiredEncryptionIdleCheckPreservesHandshakeAdmission(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			serverTlsConfig.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			// Observe ClientHello through GetCertificate, not GetConfigForClient: a
+			// required session refuses a config callback, because the callback's
+			// config would decide the accepted key exchanges (see
+			// requiredPostQuantumTLSConfig). The static chain stays in place so
+			// the manager still publishes the same certificate.
+			serverCertificate := serverTlsConfig.Certificates[0]
+			serverTlsConfig.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 				serverReceived.Store(true)
 				clientHelloOnce.Do(func() { close(clientHelloReceived) })
 				select {
 				case <-serverFlightReady:
-					return nil, nil
+					return &serverCertificate, nil
 				case <-ctx.Done():
 					return nil, ctx.Err()
 				}

@@ -1583,6 +1583,10 @@ func (self *peerEncryptionSession) buildAndStartEpochWithLock() {
 		// config has no post-quantum group. Fail the epoch closed so the
 		// cipher stays nil, matching a never-completed handshake.
 		e.handshakeErr = fmt.Errorf("%s tls config unavailable", self.role)
+		if self.settings != nil && self.settings.Mode == EncryptionModeRequired {
+			e.handshakeErr = fmt.Errorf("required post-quantum %s TLS config unavailable", self.role)
+			self.client.log.Errorf("[tls]%s %s\n", self.logTag, e.handshakeErr)
+		}
 		close(e.handshakeDone)
 		close(e.establishmentDone)
 		self.epoch = e
@@ -1886,6 +1890,11 @@ func (self *peerEncryptionSession) completeHandshake(e *tlsHandshakeEpoch, err e
 		case <-e.handshakeDone:
 			return false
 		default:
+		}
+		if err == nil && self.settings != nil && self.settings.Mode == EncryptionModeRequired {
+			if negotiationErr := requiredPostQuantumNegotiationError(e.tlsConn.ConnectionState()); negotiationErr != nil {
+				err = negotiationErr
+			}
 		}
 		if err == nil {
 			c, cipherErr := newSequenceCipher(e.tlsConn)
@@ -3440,6 +3449,62 @@ func pqeDisplay(curve tls.CurveID) (bool, string) {
 	}
 }
 
+// requiredPostQuantumTLSConfig returns the TLS config a session in required
+// mode may use: TLS 1.3 only, with post-quantum key-exchange groups only. It
+// returns nil when the config cannot satisfy that — a TLS 1.2 ceiling, a
+// GetConfigForClient callback that could replace this config per connection,
+// or no post-quantum group — and the epoch build turns a nil config into a
+// closed epoch, so a required session never carries data.
+func requiredPostQuantumTLSConfig(config *tls.Config, mode EncryptionMode) *tls.Config {
+	if config == nil || mode != EncryptionModeRequired {
+		return config
+	}
+	if config.GetConfigForClient != nil {
+		return nil
+	}
+	// A curve allowlist does not constrain static RSA key exchange in TLS 1.2.
+	// Required sessions need TLS 1.3 as well as a post-quantum group.
+	if config.MaxVersion != 0 && config.MaxVersion < tls.VersionTLS13 {
+		return nil
+	}
+	if config.MinVersion < tls.VersionTLS13 {
+		config.MinVersion = tls.VersionTLS13
+	}
+	curves := config.CurvePreferences
+	if len(curves) == 0 {
+		// crypto/tls reads an empty list as its own defaults
+		curves = DefaultSequencePostQuantumCurves
+	}
+	postQuantumCurves := []tls.CurveID{}
+	for _, curve := range curves {
+		if isPostQuantumKeyExchange(curve) {
+			postQuantumCurves = append(postQuantumCurves, curve)
+		}
+	}
+	if len(postQuantumCurves) == 0 {
+		// an empty list would read as the crypto/tls defaults again
+		return nil
+	}
+	config.CurvePreferences = postQuantumCurves
+	return config
+}
+
+// requiredPostQuantumNegotiationError rejects a completed handshake that does
+// not meet required mode: TLS 1.3 with a post-quantum key exchange. The config
+// filter above makes this unreachable through a normal config (a TLS 1.2 peer
+// cannot complete a TLS 1.3-only handshake, and only post-quantum groups are
+// offered), so this is defense in depth against a config replaced under the
+// handshake.
+func requiredPostQuantumNegotiationError(state tls.ConnectionState) error {
+	if state.Version == tls.VersionTLS13 && isPostQuantumKeyExchange(state.CurveID) {
+		return nil
+	}
+	return fmt.Errorf(
+		"required post-quantum TLS negotiation failed: version %#x group %s",
+		state.Version, state.CurveID,
+	)
+}
+
 // pqeCurveOf returns the negotiated TLS curve of an epoch, or 0 when the
 // epoch or its TLS connection is absent (synthetic/test epochs have no
 // handshake).
@@ -3749,22 +3814,10 @@ func (self *EncryptionSessionManager) sessionTlsConfigWithLock(role sequenceTlsR
 		}
 	}
 	if config != nil && self.settings.Mode == EncryptionModeRequired {
-		curves := config.CurvePreferences
-		if len(curves) == 0 {
-			// crypto/tls reads an empty list as its own defaults
-			curves = DefaultSequencePostQuantumCurves
-		}
-		postQuantumCurves := []tls.CurveID{}
-		for _, curve := range curves {
-			if isPostQuantumKeyExchange(curve) {
-				postQuantumCurves = append(postQuantumCurves, curve)
-			}
-		}
-		if len(postQuantumCurves) == 0 {
-			// an empty list would read as the defaults again
-			return nil
-		}
-		config.CurvePreferences = postQuantumCurves
+		// Required mode also needs TLS 1.3 and must refuse a config whose
+		// version interval or a GetConfigForClient callback could still
+		// negotiate a classical key exchange (see requiredPostQuantumTLSConfig).
+		return requiredPostQuantumTLSConfig(config, self.settings.Mode)
 	}
 	return config
 }
