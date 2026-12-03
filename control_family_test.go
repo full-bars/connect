@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -955,5 +956,37 @@ func TestALiveDemotionIsRevalidatedAgainstTheOtherFamily(t *testing.T) {
 				t.Fatalf("status %q describes a demotion the dialer is no longer acting on", got)
 			}
 		})
+	}
+}
+
+// A name lookup that times out says nothing about the address family, even
+// though the resolver error reports itself as a timeout.
+func TestIsPathFailureIgnoresDNSErrors(t *testing.T) {
+	lookup := &net.DNSError{Err: "i/o timeout", Name: "example.invalid", IsTimeout: true}
+	for name, err := range map[string]error{
+		"dns timeout":         lookup,
+		"dialed dns timeout":  &net.OpError{Op: "dial", Err: lookup},
+		"wrapped dns timeout": fmt.Errorf("control: %w", lookup),
+		"dns not found":       &net.DNSError{Err: "no such host", Name: "example.invalid", IsNotFound: true},
+		"dialed dns not found": &net.OpError{
+			Op: "dial", Err: &net.DNSError{Err: "no such host", Name: "example.invalid", IsNotFound: true},
+		},
+	} {
+		if isPathFailure(err) {
+			t.Errorf("%s: isPathFailure(%v) = true, want false", name, err)
+		}
+	}
+	// a connect timeout and a no-route are still the family's evidence
+	if !isPathFailure(&net.OpError{Op: "dial", Err: &timeoutError{}}) {
+		t.Error("a connect timeout must still count as a path failure")
+	}
+	for _, errno := range []syscall.Errno{syscall.ENETUNREACH, syscall.EHOSTUNREACH} {
+		if !isPathFailure(&net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "connect", Err: errno}}) {
+			t.Errorf("%v: a no-route must still count as a path failure", errno)
+		}
+	}
+	// and any other errno in the chain is not
+	if isPathFailure(&net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}) {
+		t.Error("a refusal must not count as a path failure")
 	}
 }
