@@ -8268,7 +8268,11 @@ type RemoteUserNatProvider struct {
 	client                   *Client
 	cancel                   context.CancelFunc
 	localUserNat             *LocalUserNat
-	securityPolicy           SecurityPolicy
+	// the provider-local guard this provider installed at the nat's socket,
+	// nil for a policy without one. Close clears the nat's slot only while it
+	// still holds this guard, so a provider attached later keeps its own.
+	natProviderDialGuard *providerLocalGuard
+	securityPolicy       SecurityPolicy
 	// Immutable provider identity sent to each authenticated source on its
 	// first packet. The policy digest is computed once at construction, never
 	// on a packet hot path.
@@ -8472,10 +8476,14 @@ func newAdmittedRemoteUserNatProvider(client *Client, localUserNat *LocalUserNat
 	// the client ctx) so Close stops it, rather than leaking it for the life of the client
 	cancelCtx, cancel := context.WithCancel(client.Ctx())
 	securityPolicy := newNatProviderSecurityPolicy(cancelCtx, settings, memory.budget != nil)
-	// install the provider role's provider-local rule at the nat's socket
-	// before any receive callback. A custom policy keeps its own rules
-	if guard := providerLocalGuardOf(securityPolicy); guard != nil && localUserNat != nil && localUserNat.providerDialPolicy != nil {
-		localUserNat.providerDialPolicy.current.Store(guard)
+	// Install the provider role's provider-local rule at the nat's socket
+	// before any receive callback. The slot follows THIS provider, a custom
+	// policy with no provider-local rule of its own included: a nat is not
+	// single use, and a reused one must not keep ruling on the previous
+	// provider's destinations.
+	natProviderDialGuard := providerLocalGuardOf(securityPolicy)
+	if localUserNat != nil && localUserNat.providerDialPolicy != nil {
+		localUserNat.providerDialPolicy.current.Store(natProviderDialGuard)
 	}
 	userNatProvider := &RemoteUserNatProvider{
 		memory:                   memory,
@@ -8485,6 +8493,7 @@ func newAdmittedRemoteUserNatProvider(client *Client, localUserNat *LocalUserNat
 		client:                   client,
 		cancel:                   cancel,
 		localUserNat:             localUserNat,
+		natProviderDialGuard:     natProviderDialGuard,
 		securityPolicy:           securityPolicy,
 		buildVersion:             BuildVersion(),
 		securityPolicyHash:       SecurityPolicyHash(securityPolicy),
@@ -10957,6 +10966,12 @@ func (self *RemoteUserNatProvider) Close() {
 		// cancellation stopped their sender worker.
 		if self.cancel != nil {
 			self.cancel()
+		}
+		// The nat outlives this provider. Clear its dial guard only while the
+		// slot still holds the guard this provider installed: a provider that
+		// attached later owns the slot now, and its guard must stay.
+		if self.localUserNat != nil && self.localUserNat.providerDialPolicy != nil {
+			self.localUserNat.providerDialPolicy.current.CompareAndSwap(self.natProviderDialGuard, nil)
 		}
 		self.stateLock.Lock()
 		self.sourceLifecycleClosed = true
