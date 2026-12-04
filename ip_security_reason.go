@@ -66,8 +66,9 @@ const (
 	// the destination is the provider host itself or on one of its links
 	// (ip_security_local.go); provider role only
 	SecurityPolicyReasonProviderLocal
-	// the provider has not read its own addresses yet, so it refuses every
-	// otherwise public destination (ip_security_local.go); provider role only
+	// the provider has not read its own addresses yet (ip_security_local.go);
+	// provider role only. Retained for compatibility; since 2026-12-03 the
+	// rule is open before the first read, so nothing produces it.
 	SecurityPolicyReasonProviderLocalUnknown
 
 	// one past the last reason

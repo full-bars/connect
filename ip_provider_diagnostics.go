@@ -39,7 +39,12 @@ import (
 // Generation 4 (2026-11-09): the service anycast addresses, port control,
 // TURN and DNS-SD service registration, are provider-local
 // (ip_security_local.go, providerLocalAnycastAddrs).
-const SecurityPolicyRulesGeneration uint64 = 4
+//
+// Generation 5 (2026-12-03): the provider-local widths are narrowed to the
+// interface IPv4 address and the interface IPv6 /64, the observed width
+// defaults to /64, the rule is open before the first interface read, and a
+// refusal reports no abuse (owner decision, ip_security_local.go).
+const SecurityPolicyRulesGeneration uint64 = 5
 
 // The rules generation a policy enforces:
 // SecurityPolicyRulesGeneration for the built-in policy in either direction,

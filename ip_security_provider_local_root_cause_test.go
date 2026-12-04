@@ -17,8 +17,9 @@ package connect
 // for every relationship but a same-network one, unspecified included, on a
 // host with a global IPv6 /64 and a public IPv4 address: tcp, udp dns and
 // icmp echo, to the host, its router, its /64, its IPv4 address in both
-// forms, carrier-grade nat and tailscale's MagicDNS. It asserts results only,
-// so it runs unchanged against the code before the fix.
+// forms, carrier-grade nat and tailscale's MagicDNS. It asserts results only.
+// Since the narrowing of 2026-12-03 the host and its links are drops, not
+// incidents, which report no abuse.
 
 import (
 	"context"
@@ -46,6 +47,7 @@ func TestProviderPolicyRefusesProviderHostAndLink(t *testing.T) {
 		protocol IpProtocol
 		port     int
 		payload  []byte
+		want     SecurityPolicyResult
 	}
 	destinations := []destination{}
 	for _, service := range []struct {
@@ -66,14 +68,17 @@ func TestProviderPolicyRefusesProviderHostAndLink(t *testing.T) {
 		for _, host := range []struct {
 			what string
 			ip   string
+			want SecurityPolicyResult
 		}{
-			{"the host's own ipv6", "2a01:4f8:c17:1234::10"},
-			{"the router at <prefix>::1", "2a01:4f8:c17:1234::1"},
-			{"another host in the /64", "2a01:4f8:c17:1234::beef"},
-			{"the host's own public ipv4", "203.0.113.10"},
-			{"the host's own public ipv4, v4-mapped", "::ffff:203.0.113.10"},
-			{"a 100.64.0.0/10 address", "100.101.102.103"},
-			{"tailscale MagicDNS", "100.100.100.100"},
+			// the provider host and its /64: a drop, which reports no abuse
+			{"the host's own ipv6", "2a01:4f8:c17:1234::10", SecurityPolicyResultDrop},
+			{"the router at <prefix>::1", "2a01:4f8:c17:1234::1", SecurityPolicyResultDrop},
+			{"another host in the /64", "2a01:4f8:c17:1234::beef", SecurityPolicyResultDrop},
+			{"the host's own public ipv4", "203.0.113.10", SecurityPolicyResultDrop},
+			{"the host's own public ipv4, v4-mapped", "::ffff:203.0.113.10", SecurityPolicyResultDrop},
+			// an address class the public rule refuses: an incident, reported
+			{"a 100.64.0.0/10 address", "100.101.102.103", SecurityPolicyResultIncident},
+			{"tailscale MagicDNS", "100.100.100.100", SecurityPolicyResultIncident},
 		} {
 			destinations = append(destinations, destination{
 				what:     host.what,
@@ -81,6 +86,7 @@ func TestProviderPolicyRefusesProviderHostAndLink(t *testing.T) {
 				protocol: service.protocol,
 				port:     service.port,
 				payload:  service.payload,
+				want:     host.want,
 			})
 		}
 	}
@@ -108,8 +114,12 @@ func TestProviderPolicyRefusesProviderHostAndLink(t *testing.T) {
 	}
 	inner := policy.(*reverseSecurityPolicy).policy.(*securityPolicy)
 	sender := NewId()
-	check := func(mode protocol.ProvideMode, want SecurityPolicyResult) {
+	check := func(mode protocol.ProvideMode, override *SecurityPolicyResult) {
 		for _, d := range destinations {
+			want := d.want
+			if override != nil {
+				want = *override
+			}
 			name := fmt.Sprintf("%s %s %s %s/%d", mode, d.what, d.ip, d.protocol, d.port)
 			if r, err := policy.InspectIngress(mode, path(d), d.payload); err != nil || r != want {
 				t.Errorf("%s: InspectIngress = %s (%v), want %s", name, r, err, want)
@@ -131,8 +141,9 @@ func TestProviderPolicyRefusesProviderHostAndLink(t *testing.T) {
 		protocol.ProvideMode_Stream,
 		protocol.ProvideMode_PublicStream,
 	} {
-		check(mode, SecurityPolicyResultIncident)
+		check(mode, nil)
 	}
 	// a user's own devices may still reach their own LAN
-	check(protocol.ProvideMode_Network, SecurityPolicyResultAllow)
+	allow := SecurityPolicyResultAllow
+	check(protocol.ProvideMode_Network, &allow)
 }

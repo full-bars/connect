@@ -116,7 +116,7 @@ func testAnycastPath(d testAnycastDestination, sourcePort int) *IpPath {
 }
 
 // A consumer's packets to the service anycast addresses, each service's own
-// request and anything else, are provider-local incidents on every entry the
+// request and anything else, are provider-local drops on every entry the
 // provider takes and for every relationship but a same-network one, in both
 // families and the IPv4-mapped form.
 func TestProviderPolicyRefusesServiceAnycast(t *testing.T) {
@@ -157,7 +157,7 @@ func TestProviderPolicyRefusesServiceAnycast(t *testing.T) {
 		protocol.ProvideMode_Stream,
 		protocol.ProvideMode_PublicStream,
 	} {
-		check(mode, SecurityPolicyResultIncident)
+		check(mode, SecurityPolicyResultDrop)
 	}
 	// a user's own devices may still use their own network's services
 	check(protocol.ProvideMode_Network, SecurityPolicyResultAllow)
@@ -174,8 +174,8 @@ func TestProviderPolicyRefusesServiceAnycast(t *testing.T) {
 }
 
 // Service anycast is local before any read of this host's addresses has
-// succeeded: an incident with the reason provider-local, not the fail-closed
-// drop the guard gives every other public destination then.
+// succeeded: a drop with the reason provider-local, and no abuse report,
+// while every other public destination is allowed then.
 func TestProviderPolicyRefusesServiceAnycastBeforeTheFirstRead(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -194,7 +194,7 @@ func TestProviderPolicyRefusesServiceAnycastBeforeTheFirstRead(t *testing.T) {
 			continue
 		}
 		request := testAnycastPath(d, 47000+i)
-		if r, err := policy.InspectIngress(protocol.ProvideMode_Public, request, d.payload); err != nil || r != SecurityPolicyResultIncident {
+		if r, err := policy.InspectIngress(protocol.ProvideMode_Public, request, d.payload); err != nil || r != SecurityPolicyResultDrop {
 			t.Errorf("udp/%d to %s before the first read = %s (%v), want incident", d.port, d.ip, r, err)
 		}
 		if count := stats.Reasons(false)[SecurityPolicyReasonProviderLocal][newSecurityDestinationPort(request)]; count == 0 {

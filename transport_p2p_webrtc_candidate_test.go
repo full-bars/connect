@@ -36,7 +36,7 @@ func TestRemoteIceCandidateAllowed(t *testing.T) {
 		{"the cloud metadata endpoint", "candidate:11 1 tcp 1518280447 169.254.169.254 80 typ host tcptype passive", false},
 		{"this host's own ipv6", "candidate:12 1 udp 2130706431 2a01:4f8:c17:1234::10 50000 typ host", false},
 		{"this host's router", "candidate:13 1 udp 2130706431 2a01:4f8:c17:1234::1 53 typ host", false},
-		{"another subnet of this host's /56", "candidate:14 1 udp 2130706431 2a01:4f8:c17:12ab::5 50000 typ host", false},
+		{"the next /64 inside this host's /56", "candidate:14 1 udp 2130706431 2a01:4f8:c17:12ab::5 50000 typ host", true},
 		{"this host's public ipv4", "candidate:15 1 udp 2130706431 203.0.113.10 8080 typ host", false},
 		{"an mdns name", "candidate:16 1 udp 2130706431 0c9f6e5f-3c66-4b46-9d8e-1f2a3b4c5d6e.local 50000 typ host", false},
 		{"a host name", "candidate:17 1 udp 2130706431 router.example 50000 typ host", false},
