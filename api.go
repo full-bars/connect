@@ -283,6 +283,17 @@ func (self *BringYourApi) AuthNetworkClientSync(authNetworkClient *AuthNetworkCl
 func (self *BringYourApi) AuthNetworkClientSyncWithCtx(ctx context.Context, authNetworkClient *AuthNetworkClientArgs) (result *AuthNetworkClientResult, err error) {
 	ctx, observation := beginAuthRequestObservation(ctx, self.ctx)
 	defer func() { observation.finish(result, err) }()
+	if authNetworkClient != nil && authNetworkClient.ClientId == nil && authNetworkClient.SourceClientId != nil {
+		operation := &verifiedHttpOperation{
+			strategy:       self.clientStrategy,
+			endpoint:       authNetworkClientHttpEndpoint,
+			sourceClientId: *authNetworkClient.SourceClientId,
+		}
+		ctx = context.WithValue(ctx, authNetworkClientHttpOperationKey{}, operation)
+		defer func() {
+			operation.finish(err == nil && result != nil && result.Error == nil && result.ByClientJwt != "")
+		}()
+	}
 	return HttpPostWithStrategy(
 		ctx,
 		self.clientStrategy,
@@ -388,13 +399,15 @@ type FindProviders2Args struct {
 	// server ignores it.
 	PostQuantumEncryption bool `json:"post_quantum_encryption,omitempty"`
 	// Keeps only modern providers in every draw, providers named by a
-	// `ClientId` spec included. A provider is modern when the platform's
-	// capability probe measured it within the last seven days negotiating
-	// end-to-end post-quantum encryption with resizable transfer windows, or,
-	// for a provider holding only a Network key, which the probe cannot reach,
-	// when its latest provide declared post-quantum encryption. A client whose
-	// window clients require end-to-end encryption sets it. With neither this
-	// nor `PostQuantumEncryption` set, the request is the capability-blind
+	// `ClientId` spec included, except a named provider in the caller's own
+	// network. A provider is modern when the platform's probe measured it
+	// negotiating end-to-end post-quantum encryption with resizable transfer
+	// windows; no provider is modern by its own declaration. The caller's own
+	// devices are answered without the requirement, since the probe cannot
+	// reach a device that provides only to its network; the window client
+	// still requires the sealed session with it. A client whose window
+	// clients require end-to-end encryption sets it. With neither this nor
+	// `PostQuantumEncryption` set, the request is the capability-blind
 	// discovery of an older client. An older server ignores it.
 	RequireModernProvider bool `json:"require_modern_provider,omitempty"`
 	// Asks for the requested targets only. Unset, as before the field, a city
@@ -476,15 +489,26 @@ func (self *BringYourApi) FindProviders2Sync(findProviders2 *FindProviders2Args)
 // FindProviders2SyncWithCtx is the caller-bounded form used by multi-client
 // maintenance, so a discovery request cannot own the only enumerator forever.
 func (self *BringYourApi) FindProviders2SyncWithCtx(ctx context.Context, findProviders2 *FindProviders2Args) (*FindProviders2Result, error) {
-	return HttpPostWithStrategy(
+	byJwt := self.ByJwt()
+	var operation *verifiedHttpOperation
+	if byJwt != "" {
+		windowDiscovery, _ := ctx.Value(windowDiscoveryHttpKey{}).(bool)
+		operation = &verifiedHttpOperation{strategy: self.clientStrategy, windowDiscovery: windowDiscovery}
+		ctx = context.WithValue(ctx, findProvidersHttpOperationKey{}, operation)
+	}
+	result, err := HttpPostWithStrategy(
 		ctx,
 		self.clientStrategy,
 		fmt.Sprintf("%s/network/find-providers2", self.apiUrl),
 		findProviders2,
-		self.ByJwt(),
+		byJwt,
 		&FindProviders2Result{},
 		NewNoopApiCallback[*FindProviders2Result](),
 	)
+	if operation != nil {
+		operation.finish(err == nil && result != nil && result.Providers != nil)
+	}
+	return result, err
 }
 
 type ConnectControlCallback ApiCallback[*ConnectControlResult]
@@ -525,7 +549,7 @@ func (self *BringYourApi) connectControlWithCtx(ctx context.Context, connectCont
 		HttpPostWithRawFunction(
 			ctx,
 			func(ctx context.Context, requestUrl string, body []byte, byJwt string) ([]byte, error) {
-				return httpPostWithStrategyRaw(ctx, self.clientStrategy, requestUrl, body, byJwt, probeClaimed)
+				return httpPostWithStrategyRaw(ctx, self.clientStrategy, requestUrl, body, byJwt, probeClaimed, 0)
 			},
 			fmt.Sprintf("%s/connect/control", self.apiUrl),
 			connectControl,

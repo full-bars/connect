@@ -49,7 +49,7 @@ info:
     the server-to-server webhooks (payment processors, app stores and the
     email provider), the operator's provider probe control plane, the admin
     reports, the operator's own evidence publishing, the validator's head
-    summary upload, the provider work intake (the signed originals the SDK
+    summary upload and rate class mint, the provider work intake (the signed originals the SDK
     and the independent work authorities post), the acceptance-test routes
     and the extender directory calls the SDK makes on its own. They stay in
     this document so the server's route and conformance checks cover them;
@@ -152,9 +152,13 @@ tags:
       - discovery and status: `/hello`, `/status`, `/clock`, `/my-ip-info`,
         `/robots.txt` and the policy redirects (`/privacy.txt`, `/terms.txt`,
         `/vdp.txt`)
+      - the ad and tracker blocker's signed list (`/blocker/update`), which
+        an app with the blocker on downloads whole about once a day
       - lag.dev (`/lag`): a guest session, the extenders it can measure and
         the tickets of a track
       - client public keys (`/key`) and client log upload (`/log`)
+      - abuse (`/abuse`): reports from ur.io's form, and a network's own
+        abuse cases, appeals and standing
       - Stripe checkout and the customer portal (`/stripe`), and data packs
         bought without signing in (`/pay/data`)
       - crypto invoices (`/pay/crypto`, `/pay/data/crypto-intent`): Pro and
@@ -334,6 +338,64 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/NetworkHealthResult"
+
+  /blocker/update:
+    get:
+      x-status: planned
+      tags: [Other]
+      summary: The blocker's signed list
+      description: |
+        The newest data set of the ad and tracker blocker, as one signed
+        file (connect `ip_blocker_update.go`, format v1): the packed tables
+        of the built-in list, their pepper, a version (the generation time,
+        unix seconds) and an Ed25519 signature over all of it. Each nightly
+        release publishes the list it generated; every API process keeps
+        the newest copy that verifies under the key compiled into connect
+        and serves it as is.
+
+        An app checks about once a day, and only while its blocker is on.
+        It verifies the file against the same compiled key, refuses any
+        version not newer than the one it holds, and otherwise keeps its
+        current list. Every device downloads the same whole file, so a check
+        names no host and nothing about what the device looks up.
+
+        No auth. `version` is the version the caller holds: a copy that is
+        not newer answers `304`. `404` while no signed list is published,
+        which is the state until the production signing key exists. The
+        answer is cacheable for five minutes, and its strong `ETag` is the
+        quoted hex sha256 of the body.
+      operationId: blockerUpdate
+      security: []
+      parameters:
+        - name: version
+          in: query
+          required: false
+          description: The version of the list the caller holds, unix seconds.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+      responses:
+        "200":
+          description: The signed list
+          headers:
+            ETag:
+              schema:
+                type: string
+            Cache-Control:
+              schema:
+                type: string
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "304":
+          description: |
+            The copy is not newer than `version`, or the one named by
+            `If-None-Match` is still current
+        "404":
+          description: No signed list is published
 
   /stats/last-90:
     get:
@@ -1342,6 +1404,236 @@ paths:
         "403":
           $ref: "#/components/responses/EmbedClientJwtRefused"
 
+  /auth/email-change:
+    get:
+      x-status: planned
+      tags: [Authentication]
+      summary: The account's pending email change
+      description: |
+        The email change the caller's account has waiting for its two codes,
+        or `pending: false`. Network credential only: the network's sign-in
+        token. A client token is refused with 403, and an API key is answered
+        `owner_only`.
+      operationId: authEmailChangeStatus
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthEmailChangeStatusResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+    post:
+      x-status: planned
+      tags: [Authentication]
+      summary: Start a verified email change
+      description: |
+        Starts changing the account's email sign-in to `new_email`. A code is
+        sent to the current email and another to the new one; the change
+        happens only when both are confirmed through
+        `POST /auth/email-change/confirm` before `expires_at_millis`. The
+        password stays the same. The account's sign-in email addresses get a
+        security notice when the change is requested and again when it
+        completes, and completing it signs out the account's other sessions.
+
+        A new request replaces a waiting one. Requests are limited per
+        account and per address. Network credential only: the network's
+        sign-in token. A client token is refused with 403, and an API key is
+        answered `owner_only`. Refusals come back in the result `error` as a
+        200 (`AuthEmailChangeError`).
+      operationId: authEmailChange
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AuthEmailChangeArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthEmailChangeResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
+  /auth/email-change/confirm:
+    post:
+      x-status: planned
+      tags: [Authentication]
+      summary: Confirm a waiting email change
+      description: |
+        Confirms the waiting email change with the code sent to the current
+        email (`current_code`), the code sent to the new email (`new_code`),
+        or both. Each right code confirms its address; when both addresses
+        are confirmed the change completes (`complete: true`): the email
+        sign-in and the account email become the new address, and the
+        account's other sessions are signed out
+        (`other_sessions_signed_out`; false when the current sign-in has no
+        session to keep, in which case Settings > Sessions signs them out).
+        A wrong code counts against the request; too many end it
+        (`too_many_tries`). Network credential only, as for
+        `POST /auth/email-change`.
+      operationId: authEmailChangeConfirm
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AuthEmailChangeConfirmArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthEmailChangeConfirmResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
+  /auth/email-change/cancel:
+    post:
+      x-status: planned
+      tags: [Authentication]
+      summary: Cancel a waiting email change
+      description: |
+        Ends the waiting email change, if any; its codes stop working.
+        Network credential only, as for `POST /auth/email-change`.
+      operationId: authEmailChangeCancel
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AuthEmailChangeCancelArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthEmailChangeCancelResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
+  /auth/microsoft/start:
+    get:
+      x-status: planned
+      tags: [Authentication]
+      summary: Start Sign in with Microsoft in the browser
+      description: |
+        Every app (and ur.io) signs in with Microsoft through the browser:
+        it opens this endpoint with a fresh `state` and `nonce` per attempt,
+        and the endpoint answers `302` to Microsoft's authorize page
+        (`login.microsoftonline.com/common/oauth2/v2.0/authorize`) with the
+        server's Microsoft client, `response_type=code`,
+        `scope=openid email profile`, `prompt=select_account` and
+        `redirect_uri` = `GET /auth/microsoft/callback`. The client id lives
+        only on the server, so no app carries it.
+
+        `state` is opaque except for its optional `platform` claim, as for
+        the Apple and Google callbacks: base64url JSON with a `platform` key
+        picks where the result returns (`android` → `ur://`, `ios`, `macos`,
+        `windows` and `linux` → `urnetwork://`, `web` → ur.io's
+        `/auth/microsoft/callback` page, the result in the fragment); without
+        it the android scheme is used. Without a configured Microsoft client,
+        or for a malformed `state` or `nonce`, the answer goes straight back
+        to the app with `error` (`not_configured`, `invalid_request`).
+      operationId: authMicrosoftStart
+      security: []
+      parameters:
+        - in: query
+          name: state
+          required: true
+          schema:
+            type: string
+          description: The attempt's state, at most 1024 characters of the base64url alphabet, `.`, `-` and `_`.
+        - in: query
+          name: nonce
+          required: true
+          schema:
+            type: string
+          description: The attempt's nonce, 16 to 256 characters of the same alphabet. The identity token carries it as its `nonce` claim.
+      responses:
+        '302':
+          description: Redirect to Microsoft's authorize page, or back to the app with `error`.
+          headers:
+            Location:
+              schema:
+                type: string
+
+  /auth/microsoft/callback:
+    get:
+      x-status: planned
+      tags: [Authentication]
+      summary: Sign in with Microsoft return
+      description: |
+        Microsoft redirects the browser here with the authorization code of
+        an attempt `GET /auth/microsoft/start` began. This endpoint exchanges
+        it at Microsoft's token endpoint with the server's client secret and
+        answers `302` to where the attempt's `platform` returns:
+
+        ```
+        <scheme>://oauth/microsoft?state=…&id_token=…
+        <scheme>://oauth/microsoft?state=…&error=…
+        https://ur.io/auth/microsoft/callback#state=…&id_token=…
+        ```
+
+        Nothing is stored. The app checks that `state` is the attempt it
+        started and that the identity token's `nonce` claim is the one it
+        minted, then signs in with the token through `POST /auth/login`
+        (`auth_jwt_type: microsoft`) or adds it with `POST /auth/add-auth`.
+        The server accepts a Microsoft identity token only for its own
+        client id and only with an email Microsoft verified: a personal
+        Microsoft account's email, or a work or school account's email whose
+        domain its organization verified (the `xms_edov` claim).
+      operationId: authMicrosoftCallback
+      security: []
+      parameters:
+        - in: query
+          name: state
+          required: true
+          schema:
+            type: string
+          description: The attempt's state, echoed by Microsoft untouched.
+        - in: query
+          name: code
+          schema:
+            type: string
+          description: Microsoft's authorization code, exchanged here for the identity token.
+        - in: query
+          name: error
+          schema:
+            type: string
+          description: Microsoft's error, e.g. `access_denied`.
+        - in: query
+          name: error_description
+          schema:
+            type: string
+          description: Microsoft's description of its error.
+      responses:
+        '302':
+          description: Redirect to the attempt's return url.
+          headers:
+            Location:
+              schema:
+                type: string
+              example: 'urnetwork://oauth/microsoft?state=eyJwbGF0Zm9ybSI6IndpbmRvd3MiLCJ0b2tlbiI6IjEyMyJ9&id_token=eyJ...'
+        '400':
+          description: No `state`.
+        '405':
+          description: Not a `GET`.
+
   /auth/generate-seedphrase:
     post:
       tags: [Authentication]
@@ -1416,13 +1708,17 @@ paths:
         Two more limits apply to every hosted proxy create (a new client
         with `proxy_config`, top-level or ancillary), and these are always
         enforced, whether or not the deployment enforces concurrent clients:
-        - The active proxy cap: a free network may hold 5 active hosted
-          proxies and a Pro network 1000. Over it the call answers with
+        - The active proxy cap: a free network may hold 1 active hosted
+          proxy and a Pro network 20. A network on Pro (Founder), Pro since
+          before the cap went from 1000 to 20 (`plan_label` and `founder` on
+          `/subscription/balance`), keeps 1000. Over it the call answers with
           `error.client_limit_exceeded` and the message "Your plan's limit
-          of 5 active proxies is reached. Remove a proxy you no longer use
-          at https://ur.io/app/proxies to create another, or upgrade to UR
-          Pro for more." A Pro network's message stops after "create
-          another".
+          of 1 active proxy is reached. Remove proxies you no longer use at
+          https://ur.io/app/proxies to create another, or upgrade to UR Pro
+          for more." A Pro network's message names its cap and stops after
+          "create another". A lower cap removes nothing: proxies a network
+          holds over it keep working, and it creates again once it holds
+          fewer than its cap.
         - The create rate: a free network may create 5 hosted proxies a
           minute and a Pro network 20. A create these limits refuse still
           counts toward its minute. Over the rate the call answers with
@@ -1434,9 +1730,9 @@ paths:
         so they answer the way the plan limit above does: 200 with the
         error, or HTTP 402 with the terms for a Pro month to a caller that
         asks for them with `X-UR-X402: 1`. Only a new proxy is refused: the
-        network's existing proxies keep working, and removing one makes room
-        for the next. A re-auth of an existing client counts toward neither
-        limit.
+        network's existing proxies keep working, those over a lowered cap
+        too, and the network can create again once it holds fewer than its
+        cap. A re-auth of an existing client counts toward neither limit.
 
         A network on an Embed plan has a per-network client allowance that
         sets both client limits and its active proxy cap.
@@ -1482,13 +1778,32 @@ paths:
         - the location names one provider (`connect_location_id.client_id`):
           "A unique exit picks its own provider: use a country, region, city,
           group or best available location."
-        - `unique_exit_replace` is not `auto` or `manual`:
-          'unique_exit_replace must be "auto" or "manual".'
         - no exit the network does not already hold is available in the
           location: `error.no_unique_supply` with the message "No unique exit
           IP is available in this location right now. Try another location,
-          or best available."
+          or best available." (with `exit_class`: "No unique residential
+          exit IP is available in this location right now. Try more
+          locations, or try again later.")
         The created proxy reports its exit in `proxy_config_result.exit`.
+
+        `proxy_config.exit_class` and `exit_location_ids` are refused in
+        the same way, before anything is created and without spending the
+        cap or the rate, when:
+        - `exit_class` is not `residential`: 'exit_class must be
+          "residential".'
+        - the network is not on UR Pro: `error.upgrade_required` with the
+          message "Residential-only exits are a UR Pro feature. Upgrade to
+          UR Pro to lock a proxy to residential exits." (with
+          `unique_exit`, the unique-exit message above)
+        - without `unique_exit`, no residential exit is available where the
+          proxy draws: `error.no_residential_supply` with the message "No
+          residential exit is available in this location right now. Try
+          another location, or try again later."
+        - `exit_location_ids` without `unique_exit`: "exit_location_ids
+          requires unique_exit."; with more than 64 ids, or an id that names
+          no location, a message saying so
+        - `unique_exit_replace` is not `auto`, `manual` or `strict`:
+          'unique_exit_replace must be "auto", "manual" or "strict".'
 
         A re-auth of an existing client (`client_id` set) ignores
         `proxy_config`.
@@ -2012,7 +2327,10 @@ paths:
         records use -- so a client can order the records it holds by "on my
         continent" before it has measured anything -- and the country of
         that address, whose spoof list the client fronts its extender dials
-        with when the country has one (connect/EXTENDER.md A10).
+        with when the country has one (connect/EXTENDER.md A10). With them,
+        the two points of the extender path weight (connect/EXTENDER.md E8):
+        where the operator places that address, and where the operator's
+        platform is.
 
         No credential. The answer is derived from the address this request
         arrived from, which the operator sees on every request anyway, and a
@@ -2653,6 +2971,12 @@ paths:
         shape as `/network/clients` otherwise: resident status, connections,
         provide status.
 
+        A WireGuard config with a shared secret is shown only in the answer
+        that makes it. Its `wg_config` here has the public fields and
+        `has_preshared_key`; `client_private_key` and `config` are empty and
+        `preshared_key` is absent. To download a config again, make a new
+        one with `/network/proxy/wg-config`.
+
         SOCKS and WireGuard are part of Pro. Each proxy's `pro_features` lists
         the Pro-only features it holds credentials for (`socks_proxy` for a
         SOCKS url, `wireguard_proxy` for a WireGuard config), and the list's
@@ -2685,8 +3009,12 @@ paths:
         other unique-exit proxy of the network holds, and not one the proxy
         left in the last 24 hours. The proxy keeps its URLs and credentials;
         its `exit.exit_id` and `exit.exit_since` change. A proxy in `manual`
-        replace mode (`unique_exit_replace`) waiting on a failed exit
-        (`exit.state` `replacing`) is moved with this call.
+        or `strict` replace mode (`unique_exit_replace`) waiting on a failed
+        exit (`exit.state` `replacing`) is moved with this call. The new exit
+        has the proxy's `exit_class`. The proxy follows within about 20
+        seconds, and until then the old exit can still carry its traffic. A
+        `strict` proxy then carries nothing until the new exit's first check
+        passes (`exit.state` `pending`).
 
         A proxy may rotate once a minute and 60 times a day; over that, the
         call answers 200 with `error.rate_limited`. Without another unique
@@ -2712,6 +3040,74 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/RotateProxyExitResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
+  /network/proxy/wg-config:
+    post:
+      tags: [Network]
+      summary: Make a proxy a new WireGuard config
+      description: |
+        Makes a WireGuard proxy a new config: a new key pair, a new tunnel
+        address and a shared secret (WireGuard's preshared key, 32 random
+        bytes). The answer is the only place the config is shown: we keep
+        neither its private key nor a readable copy of its secret, so save
+        `wg_config.config` as it is. It is the whole file:
+
+        ```
+        [Interface]
+        PrivateKey = <client_private_key>
+        Address = 10.66.12.34/32
+        DNS = 1.1.1.1
+
+        [Peer]
+        PublicKey = <proxy_public_key>
+        PresharedKey = <preshared_key>
+        Endpoint = <proxy_host>:<wg_proxy_port>
+        AllowedIPs = 0.0.0.0/0
+        PersistentKeepalive = 25
+        ```
+
+        To use it with wg-quick:
+
+        ```
+        sudo install -m 600 urnetwork.conf /etc/wireguard/urnetwork.conf
+        sudo wg-quick up urnetwork
+        ```
+
+        A client that leaves the `PresharedKey` line out never connects with
+        this config.
+
+        The config used until now keeps working for 30 days, or until the
+        next new config, whichever comes first. `revoke_previous` ends it at
+        once, for a lost device or a leaked file. A config without a shared
+        secret, from before they existed or from a create that did not ask
+        for one, is replaced the same way.
+
+        A proxy gets at most one new config a minute and 20 a day; over that,
+        the call answers 200 with `error.rate_limited`. When the proxy's host
+        cannot set a shared secret right now, it answers 200 with
+        `error.unavailable` and changes nothing. A config is never made
+        without the secret instead. A `client_id` that is not a WireGuard
+        proxy of the network answers 200 with `error.message` "Not a
+        WireGuard proxy of this network." The response is `Cache-Control:
+        no-store`.
+      operationId: networkProxyWgConfig
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProxyWgConfigArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProxyWgConfigResult"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
 
@@ -2931,6 +3327,11 @@ paths:
         and the tolerance can be tuned in the input.
         Note that a location or group will need to be mapped to an actual provider
         using `/network/find-providers2`.
+        With `require_modern_provider`, the list holds only the supply a
+        `/network/find-providers2` request with `require_modern_provider`
+        draws from (see `FindLocationsArgs`). An empty `query` then lists
+        the locations `/network/provider-locations` lists, without those
+        that have no modern provider.
       operationId: networkFindProviderLocations
       security: []
       requestBody:
@@ -2966,6 +3367,15 @@ paths:
         request may also select protocol `any`: every provider of both
         protocol labels in one pool. A request without `select` gets exactly
         the answer it got before the field.
+
+        A request with `exit_class` (UR Pro) is answered for the caller its
+        `Authorization` header names: `Bearer` with the network credential,
+        an API key or a client token. No other request reads a credential.
+        Without one, or for a network that is not on UR Pro, the answer is
+        200 with `error.upgrade_required`, the message "Residential-only
+        exits are a UR Pro feature. Upgrade to UR Pro to use exit_class.",
+        and no providers. A credential that does not verify is a 401, and an
+        `exit_class` other than `residential` is a 400 that says so.
       operationId: networkFindProviders2
       security: []
       requestBody:
@@ -4382,7 +4792,9 @@ paths:
         subscription that was never credited, and a data pack checkout older
         than 72 hours are `invalid` here; the webhooks and the reconcile still
         judge them. `expiry_time` is the end of the period the invoice pays
-        for.
+        for, and a Pro purchase's `credited`, `already_credited` or `pending`
+        answer names the invoice (`invoice_id`): the id its purchase events
+        send as `store_ref`.
 
         A trial's card is checked when it is attached, before the trial is
         credited: the yearly plan's 14-day trial, through the payment sheet or
@@ -4638,9 +5050,10 @@ paths:
           chain, or has not run for three minutes), `runtime_unsupported` (the
           chain runs a runtime whose Gamma calls or events are not as
           reviewed; billing pauses until it is reviewed),
-          `service_not_published`, `service_spender_mismatch`,
-          `billing_proxy_missing`, `fee_float_low`, `watcher_behind` or
-          `batch_in_review`.
+          `service_not_published`, `watcher_behind` or `batch_in_review`.
+          Since runtime 493 a deposit names no spender: its own hotkey,
+          which URnetwork holds for a hotkey it assigned, spends it, fee-free,
+          so the spender's checks are gone.
         - `mint_available`: minting works now. Otherwise
           `mint_unavailable_reason`: `gamma_disabled` (off network-wide),
           `subnet_gamma_disabled` (SN25 has not switched gamma on),
@@ -4658,6 +5071,15 @@ paths:
           (`renews`).
         - `auto_min_daily_cap_gamma`: the daily cap that lets every
           automatic charge (a renewal, a top-up, a seat upgrade) be spent.
+        - `daily_cap_gamma`: the daily spend cap a new deposit opens with
+          (the mint command names it): `auto_min_daily_cap_gamma` plus a
+          quarter, rounded up to a whole gamma. A spend larger than its
+          deposit's cap never passes; the headroom lets a raised price, or a
+          smaller second charge the same day, pass at once. A deposit opened
+          with a cap starts full; a changed cap keeps what it allows now, so
+          a higher cap refills faster, and removing it allows the whole
+          balance.
+        - `spender`: retired with runtime 493; always "".
 
         `disclaimer` is the wording every surface shows; `automatic_notice`
         says what is charged automatically. Unauthenticated.
@@ -4678,7 +5100,7 @@ paths:
                     mint_available: true
                     netuid: 25
                     service_hotkey: 5CyQFykVpfa9xgZVGgBsiNUpjbo1EihBTSkPvDC1FZbL1wxG
-                    spender: 5EUQU938kFzJsVBjn9ch5RNNG4191j7mSz5Djf5vghrmWgUC
+                    spender: ""
                     services_url: https://api.bringyour.com/pay/gamma/services.json
                     price_tier: standard
                     tao_usd: "217.808001475"
@@ -4718,6 +5140,7 @@ paths:
                         renews: false
                         indicative_tao: "0.003547"
                     auto_min_daily_cap_gamma: "40"
+                    daily_cap_gamma: "50"
                     disclaimer: Gamma can't be refunded or transferred. We charge only the price of what you buy. Unspent Gamma stays in your deposit and works only on SN25.
                     automatic_notice: "Unless you turn them off, we charge the same deposit automatically: plans paid with Gamma renew at the end of each term, a data pack (1 TiB unless you choose another) is added when your data runs out, and a free account that reaches its client limit is upgraded to Pro."
                     updated_at: "2026-11-11T12:00:00Z"
@@ -4733,7 +5156,7 @@ paths:
                     mint_unavailable_reason: price_stale
                     netuid: 25
                     service_hotkey: 5CyQFykVpfa9xgZVGgBsiNUpjbo1EihBTSkPvDC1FZbL1wxG
-                    spender: 5EUQU938kFzJsVBjn9ch5RNNG4191j7mSz5Djf5vghrmWgUC
+                    spender: ""
                     services_url: https://api.bringyour.com/pay/gamma/services.json
                     price_tier: standard
                     tao_usd: "217.808001475"
@@ -4773,6 +5196,7 @@ paths:
                         renews: false
                         indicative_tao: ""
                     auto_min_daily_cap_gamma: "40"
+                    daily_cap_gamma: "50"
                     disclaimer: Gamma can't be refunded or transferred. We charge only the price of what you buy. Unspent Gamma stays in your deposit and works only on SN25.
                     automatic_notice: "Unless you turn them off, we charge the same deposit automatically: plans paid with Gamma renew at the end of each term, a data pack (1 TiB unless you choose another) is added when your data runs out, and a free account that reaches its client limit is upgraded to Pro."
                     updated_at: "2026-11-10T19:30:00Z"
@@ -4801,20 +5225,27 @@ paths:
 
         ```bash
         btcli tx mint-gamma --netuid 25 --hotkey <deposit_hotkey> \
-          --amount-tao <TAO> --service-hotkey 5CyQFykVpfa9xgZVGgBsiNUpjbo1EihBTSkPvDC1FZbL1wxG --dry-run
+          --amount-tao <TAO> --daily-spend-cap-gamma 50 --dry-run
         ```
 
-        `--service-hotkey` names URnetwork's spender for a new deposit, and
-        refuses a deposit that names another. The mint is the only step
+        It needs btcli 11.3.5 or later (Bittensor runtime 493). A new
+        deposit opens with the daily spend cap `mint_daily_cap_gamma` names
+        (the command carries it); a mint into an existing deposit keeps that
+        deposit's cap, so the command leaves the flag out and
+        `mint_daily_cap_gamma` is "" (naming another cap fails the mint with
+        `GammaDepositDailySpendCapMismatch`). The mint is the only step
         outside this API, and the only signature: the bearer token is the only
         authentication, since whoever mints into this account's hotkey pays
         for this account. The same hotkey serves every later purchase; each
-        purchase has its own 32-byte `reference`, which our spend carries.
+        purchase has its own 32-byte `reference`, which names it here and in
+        its status (a spend on chain carries none).
 
         Once the deposit can pay (its spendable gamma covers the price), the
-        biller spends exactly `amount_gamma` with `spend_gamma` and credits
-        the purchase only when that spend is finalized. A spend the chain
-        skips (the gamma moved away, the cap, another spender) buys nothing,
+        biller spends exactly `amount_gamma` with `spend_gamma`, signed by
+        the deposit's own hotkey at URnetwork's service, and credits the
+        purchase only when that spend is finalized. While the deposit's cap
+        has not refilled enough the purchase waits (its status says for how
+        long); a spend the chain refuses (the gamma moved away) buys nothing,
         and is tried again only after the deposit changes. Poll
         /pay/gamma/status with `status_token`, a bearer secret for this one
         purchase (keep it out of urls and logs).
@@ -4920,14 +5351,15 @@ paths:
                     netuid: 25
                     deposit_hotkey: "<deposit_hotkey>"
                     service_hotkey: 5CyQFykVpfa9xgZVGgBsiNUpjbo1EihBTSkPvDC1FZbL1wxG
-                    spender: 5EUQU938kFzJsVBjn9ch5RNNG4191j7mSz5Djf5vghrmWgUC
+                    spender: ""
                     min_daily_cap_gamma: "40"
                     auto_min_daily_cap_gamma: "40"
+                    mint_daily_cap_gamma: "50"
                     min_mint_gamma: "0.1"
                     indicative_tao: "0.189165"
                     mint_available: true
-                    mint_dry_run_command: btcli tx mint-gamma --netuid 25 --hotkey <deposit_hotkey> --amount-tao 0.189165 --service-hotkey 5CyQFykVpfa9xgZVGgBsiNUpjbo1EihBTSkPvDC1FZbL1wxG --dry-run
-                    mint_command: btcli tx mint-gamma --netuid 25 --hotkey <deposit_hotkey> --amount-tao 0.189165 --service-hotkey 5CyQFykVpfa9xgZVGgBsiNUpjbo1EihBTSkPvDC1FZbL1wxG -w <your_coldkey>
+                    mint_dry_run_command: btcli tx mint-gamma --netuid 25 --hotkey <deposit_hotkey> --amount-tao 0.189165 --daily-spend-cap-gamma 50 --dry-run
+                    mint_command: btcli tx mint-gamma --netuid 25 --hotkey <deposit_hotkey> --amount-tao 0.189165 --daily-spend-cap-gamma 50 -w <your_coldkey>
                     disclaimer: Gamma can't be refunded or transferred. We charge only the price of what you buy. Unspent Gamma stays in your deposit and works only on SN25.
                     automatic_notice: "Unless you turn them off, we charge the same deposit automatically: plans paid with Gamma renew at the end of each term, a data pack (1 TiB unless you choose another) is added when your data runs out, and a free account that reaches its client limit is upgraded to Pro."
                     expires_at: "2026-11-12T12:00:00Z"
@@ -5008,12 +5440,13 @@ paths:
         - `seen`: the deposit holds gamma but cannot pay yet: less than the
           price (`remaining_gamma` is how much more to mint), a daily cap
           below the price (`daily_cap_too_low`; raise it to at least
-          `min_daily_cap_gamma`), another spender (`wrong_spender`; point it
-          back with `btcli gamma set-spender --netuid 25 --hotkey
-          <deposit_hotkey> --service-hotkey <service_hotkey>`), or our last
-          spend was skipped (`error.code` from the chain's reason:
-          `insufficient_gamma`, `daily_cap_exceeded`, `wrong_spender`,
-          `no_deposit`), tried again only after the deposit changes.
+          `min_daily_cap_gamma` with `btcli gamma set-cap`), a cap that has
+          not refilled enough yet (`daily_cap_exceeded`: the payment goes
+          through by itself once it has, and `error.message` says in how
+          long), or our last spend was refused (`error.code`:
+          `insufficient_gamma`, `daily_cap_exceeded`, `daily_cap_too_low`,
+          `no_deposit`, `invalid_amount`), tried again only after the deposit
+          changes.
         - `pending`: no gamma at the hotkey yet.
 
         Amounts are exact decimal strings of gamma (10^9 units per gamma), as
@@ -5250,6 +5683,95 @@ paths:
 
   # ----- store and processor notifications -----
 
+  /pay/gamma/claim/challenge:
+    post:
+      tags: [Other]
+      summary: Gamma Claim Challenge
+      description: |
+        Since Bittensor runtime 493 anyone holding an SN25 gamma deposit can
+        spend it straight at URnetwork's listed service from their own hotkey
+        (`btcli gamma spend --netuid 25 --service-hotkey <service_hotkey>
+        --amount-gamma <amount> -w <wallet> -H <hotkey>`, btcli 11.3.5 or
+        later), without this API: a direct payment. The chain keeps what each hotkey
+        has spent at the service, so the payment is never lost, but nothing
+        says which account it was for. Claim it for the caller's network:
+        this call returns the one line (`message`) to sign with the hotkey
+        that paid, and what that hotkey can claim now (`claimable_gamma`, and
+        the data it buys); /pay/gamma/claim takes the signature.
+
+        Sign with btcli 11.3.5 or later (`sign_command`):
+
+        ```bash
+        btcli wallet sign --use-hotkey --message "<message>" -w <your_wallet> -H <your_hotkey>
+        ```
+
+        The message names the network, the hotkey, URnetwork's service and
+        when it was issued, and expires 15 minutes later. Refusals return
+        `error`: `invalid_request` (not an SS58 address), `deposit_hotkey` (a
+        hotkey URnetwork assigned: its spends were URnetwork's own charges),
+        `nothing_to_claim`, `asset_unavailable` (Gamma is not selling now, or
+        the chain could not be read), `rate_limited`.
+      operationId: gammaClaimChallenge
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GammaClaimChallengeArgs"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GammaClaimChallengeResult"
+        "401":
+          description: Missing or invalid bearer token.
+  /pay/gamma/claim:
+    post:
+      tags: [Other]
+      summary: Gamma Claim
+      description: |
+        Claim a direct payment for the caller's network with the signed
+        challenge of /pay/gamma/claim/challenge. The claim takes the part of
+        the hotkey's total at URnetwork's service, read from the chain at the
+        finalized head, that no claim has taken yet: a payment from before
+        claims existed is in it too. With no `plan` it is credited as data,
+        at the gamma price of the 1 TiB data pack, rounded down to a whole
+        MiB (`data_bytes`); with `plan` (`monthly` or `yearly`) it buys that
+        Pro plan at the caller's price, when the claimable amount covers it,
+        and the rest stays claimable. Credit follows within a minute: poll
+        /pay/gamma/status with `intent_id` and `status_token`.
+
+        One hotkey's claims are serialized, so the same gamma is claimed
+        once; a second claim answers `nothing_to_claim`. Refusals return
+        `error` and claim nothing: `invalid_request` (not this account's
+        challenge for this hotkey and service), `claim_expired`,
+        `signature_invalid`, `deposit_hotkey`, `nothing_to_claim`,
+        `insufficient_gamma` (the plan costs more than is claimable),
+        `plan_unavailable`, `already_subscribed` (another Pro subscription
+        renews, or a Gamma plan charge is in flight), `asset_unavailable`,
+        `rate_limited`, `start_failed`.
+      operationId: gammaClaim
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GammaClaimArgs"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GammaClaimResult"
+        "401":
+          description: Missing or invalid bearer token.
   /pay/stripe:
     post:
       tags: [Other]
@@ -5942,7 +6464,8 @@ paths:
       tags: [Other]
       summary: Get Client Key
       description: |
-        Fetch the published Ed25519 public key for a client id.
+        Fetch the published Ed25519 public key for a client id, and the hash
+        of the post-quantum key published beside it, if any.
         Unauthenticated by design - the value is a public key meant to be
         fetchable by any peer. A client that has never published a key
         returns `{"public_key": null}` with HTTP 200.
@@ -8545,14 +9068,15 @@ paths:
                     netuid: 25
                     deposit_hotkey: "<deposit_hotkey>"
                     service_hotkey: 5CyQFykVpfa9xgZVGgBsiNUpjbo1EihBTSkPvDC1FZbL1wxG
-                    spender: 5EUQU938kFzJsVBjn9ch5RNNG4191j7mSz5Djf5vghrmWgUC
+                    spender: ""
                     min_daily_cap_gamma: "89.97"
                     auto_min_daily_cap_gamma: "89.97"
+                    mint_daily_cap_gamma: "113"
                     min_mint_gamma: "0.1"
                     indicative_tao: "0.423592"
                     mint_available: true
-                    mint_dry_run_command: btcli tx mint-gamma --netuid 25 --hotkey <deposit_hotkey> --amount-tao 0.423592 --service-hotkey 5CyQFykVpfa9xgZVGgBsiNUpjbo1EihBTSkPvDC1FZbL1wxG --dry-run
-                    mint_command: btcli tx mint-gamma --netuid 25 --hotkey <deposit_hotkey> --amount-tao 0.423592 --service-hotkey 5CyQFykVpfa9xgZVGgBsiNUpjbo1EihBTSkPvDC1FZbL1wxG -w <your_coldkey>
+                    mint_dry_run_command: btcli tx mint-gamma --netuid 25 --hotkey <deposit_hotkey> --amount-tao 0.423592 --daily-spend-cap-gamma 113 --dry-run
+                    mint_command: btcli tx mint-gamma --netuid 25 --hotkey <deposit_hotkey> --amount-tao 0.423592 --daily-spend-cap-gamma 113 -w <your_coldkey>
                     disclaimer: Gamma can't be refunded or transferred. We charge only the price of what you buy. Unspent Gamma stays in your deposit and works only on SN25.
                     automatic_notice: ""
                     expires_at: "2026-11-15T12:00:00Z"
@@ -9923,6 +10447,79 @@ paths:
               schema:
                 $ref: "#/components/schemas/SnValidateWalletResult"
 
+  /sn/wallet/disconnect-code:
+    post:
+      x-status: planned
+      tags: [Other]
+      summary: Send the code that confirms a payout wallet disconnect
+      description: |
+        Sends a confirmation code to the account's sign-in email addresses
+        (`sent_to`, masked). `POST /sn/wallet/disconnect` takes it before
+        `expires_at_millis`. A new code replaces the last one.
+
+        Only a wallet the network connected without a signed payout consent
+        can be disconnected: the side copy connected with
+        `POST /sn/wallet` and the providers' wallets set without a consent.
+        A signed network payout consent or hotkey delegation in force ends
+        only by a signed replacement (there is no unsigned revocation), so
+        while one is in force this answers `consent_in_force`; a provider's
+        own signed consent is never touched. Network credential only: the
+        network's sign-in token. A client token is refused with 403, and an
+        API key is answered `owner_only`. Refusals come back in the result
+        `error` as a 200 (`SnWalletDisconnectError`).
+      operationId: snWalletDisconnectCode
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SnWalletDisconnectCodeArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SnWalletDisconnectCodeResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
+  /sn/wallet/disconnect:
+    post:
+      x-status: planned
+      tags: [Other]
+      summary: Disconnect the network's payout wallet
+      description: |
+        With the code from `POST /sn/wallet/disconnect-code`, removes the
+        network's connected Bittensor wallet and the providers' wallets set
+        without a signed consent. The network then has no payout wallet:
+        its earnings can't be paid out until a wallet is connected and a
+        payout consent is signed again. Earnings already paid stay claimable
+        by the wallet they were paid to. The account's sign-in email
+        addresses get the payout wallet security notice. A wrong code counts
+        against it; too many end it (`code_expired`, request a new one).
+        Network credential only, as for `POST /sn/wallet/disconnect-code`.
+      operationId: snWalletDisconnect
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SnWalletDisconnectArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SnWalletDisconnectResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
   /sn/head:
     get:
       tags: [Other]
@@ -10257,6 +10854,54 @@ paths:
           description: Rate limited; `Retry-After` may be set.
         "5XX":
           description: A transient operator failure; the validator retries.
+
+  /sn/validator-class:
+    post:
+      x-internal: true
+      tags: [Other]
+      summary: Mint the validator's rate class token
+      description: |
+        A validator whose activation the operator's reserved upload admission
+        admits mints a short-lived SN25 validator rate class token here, and
+        sends it beside its bearer on each api request, in header
+        `X-UR-Validator-Class`. The operator's front charges a request whose
+        token names the client of its own verified bearer to the validator
+        rate class, in place of the per-client limit.
+
+        The bearer is the validator's API session, the client JWT it uploads
+        attempt artifacts with. Header `X-UR-Validator-Class-Intent` carries
+        the class consent (sn protocol `ValidatorClassIntent`): the
+        activation's VPK signs the activation hash, the VPK, the replica,
+        sha256 of this bearer and a `NotAfter` a few seconds ahead. The token
+        names the bearer's client and lives at most five minutes, never past
+        the admission's own expiry; a validator mints again before it ends.
+      operationId: snValidatorClass
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: X-UR-Validator-Class-Intent
+          in: header
+          required: true
+          description: The VPK-signed class consent, base64url.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The class token and its expiry.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SnValidatorClassResult"
+        "400":
+          description: The class consent header is missing or repeated.
+        "401":
+          description: Missing or invalid bearer token, or a token that names no client.
+        "403":
+          description: The admission does not admit this validator, or the consent does not verify for this bearer, replica or activation.
+        "429":
+          description: Rate limited; `Retry-After` may be set.
+        "503":
+          description: This instance's admission is not current or not running; the validator tries again.
 
   /sn/top:
     get:
@@ -11365,7 +12010,12 @@ paths:
         platforms: an event without one is rejected. Unknown event names, unknown prop keys,
         missing required props and ill-typed values are refused PER EVENT in
         `rejected` (the rest of the batch is stored); a rejection is final,
-        the client must not resend that event. No free text is stored except
+        the client must not resend that event. `connect.first` (once per
+        network) and `offer.screen.eligible` (once per network and surface)
+        are accepted and not stored again when the network already has them.
+        The server counts every event by platform, name, outcome and refusal
+        reason (`urnetwork_onboarding_client_events_total`); the answer does
+        not change with it. No free text is stored except
         `feedback.submitted.text`, which is redacted (emails, phone numbers,
         IP addresses) before storage.
 
@@ -11384,9 +12034,18 @@ paths:
               $ref: "#/components/schemas/ClientEventsSendArgs"
             examples:
               batch:
-                summary: An offer exposure and a purchase start
+                summary: A paywall view, an offer exposure and a purchase start
                 value:
                   events:
+                    - name: paywall.shown
+                      at: "2026-09-09T16:00:02Z"
+                      platform: android
+                      app_version: 2026.9.9
+                      locale: en-US
+                      session: 3f9c1a
+                      props:
+                        entry_point: onboarding_plan
+                        offer: true
                     - name: offer.screen.shown
                       at: "2026-09-09T16:00:03Z"
                       platform: android
@@ -11414,6 +12073,7 @@ paths:
                         trial: true
                         price: 29.99
                         currency: USD
+                        purchase_id: p_0123456789abcdef
       responses:
         "200":
           description: Per-event acceptance for the batch.
@@ -12680,6 +13340,143 @@ paths:
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
 
+  /abuse/report:
+    post:
+      x-internal: true
+      x-status: planned
+      tags: [Other]
+      summary: Report abuse of a URnetwork name
+      description: |
+        ur.io's abuse form: URLs, header blocks and a category. Each URL and
+        each header block is a report of its own. Of a URL only its host is
+        read; of a header block only its headers, by a header-only parse that
+        reads nothing past the block's blank line. A report naming a URnetwork
+        host, mail address or sender opens a case, or joins the case already
+        open on that name; one that names none is kept nowhere. The answer is
+        the same either way. Nothing of the reporter is kept: no address, no
+        free text, and the caller's network address only as a keyed hash that
+        counts its reports. A bearer is not read.
+
+        At most 16 URLs of at most 2048 bytes and 4 header blocks of at most
+        64 KiB. 429 with Retry-After past 30 reports an hour from one network
+        address. 503 with Retry-After while reports cannot be taken.
+      operationId: abuseReport
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AbuseReportArgs"
+      responses:
+        "200":
+          description: Received, whether or not the report named a URnetwork name.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AbuseReportResult"
+        "400":
+          description: A category not listed, no URL or header block, or too many or too long.
+        "413":
+          description: The body is too large.
+        "429":
+          description: Too many reports from this network address. Retry-After says when to try again.
+        "503":
+          description: Reports cannot be taken now.
+
+  /abuse/cases:
+    get:
+      x-internal: true
+      x-status: planned
+      tags: [Other]
+      summary: The network's abuse cases
+      description: |
+        The caller's network's abuse cases it was told of, newest first, at
+        most 100: each case's category, target, state, actions and appeal
+        link, and its newest appeal with the second reviewer's reasons once
+        decided. A case appears once an action was taken under it, as the
+        notice to the network's Owners and Admins went out. A case under a
+        sealing order shows nothing here. Read permission by the role gate.
+      operationId: abuseCases
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AbuseNetworkCasesResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
+  /abuse/appeal:
+    post:
+      x-internal: true
+      x-status: planned
+      tags: [Other]
+      summary: Appeal an abuse action
+      description: |
+        An Owner's or Admin's appeal of a case of the caller's network, with
+        the appellant's own reason, at most 2048 bytes. A second reviewer, not
+        the one who reviewed the action, decides it with reasons. One appeal
+        waits at a time: filing again while one waits answers that one. An
+        appeal may be filed for the months abuse.yml's appeal window gives,
+        never under six, after the case's newest notice; once decided, a case
+        takes another appeal only for an action taken after the decision.
+        Never a client token. An unknown case, another network's, and one
+        that shows nothing to the network all answer 404 alike.
+      operationId: abuseAppeal
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AbuseAppealArgs"
+      responses:
+        "200":
+          description: Filed, or the appeal already waiting.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AbuseAppealResult"
+        "400":
+          description: No reason, or one too long or not text.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "404":
+          description: Unknown case.
+        "409":
+          description: The appeal window has closed, or the case's appeal was decided.
+
+  /abuse/status:
+    get:
+      x-status: planned
+      x-internal: true
+      tags: [Other]
+      summary: The caller's network's abuse standing
+      description: |
+        The caller's own network's standing (probation, standard, trusted,
+        restricted or suspended), whether it is verified, and its actions that
+        stand: neither lifted nor past their own end, the newest 100, oldest
+        first. A case under a sealing order shows its standing alone. A
+        sidecar reads it with its own client token; a change reaches it as a
+        hint, which only prompts this read.
+      operationId: abuseStatus
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AbuseStatus"
+        "404":
+          description: The caller's network does not exist.
+
 components:
   parameters:
     ClientInfo:
@@ -13095,10 +13892,24 @@ components:
           description: |
             `assigned`: the proxy runs on its exit. `replacing`: the exit
             failed and the proxy waits for a new one (the replacement caps,
-            or `manual` replace mode until `/network/proxy/rotate-exit`).
-            `no_supply`: the exit failed and no other unique exit is
-            available in the location yet; the proxy is retried
-            automatically in `auto` mode.
+            or `manual` and `strict` replace modes until
+            `/network/proxy/rotate-exit`). `no_supply`: the exit failed and
+            no other unique exit is available in the location yet; the
+            proxy is retried automatically in `auto` mode. `pending`, for a
+            `strict` proxy only: its new exit, after a create or a rotate,
+            is not confirmed yet. The new exit carries nothing until it is;
+            after a rotate the old exit can still carry traffic for up to
+            about 20 seconds first.
+
+            A `strict` proxy reads `replacing`, with the failure as
+            `state_reason`, from the moment its exit is marked failing,
+            before the 120-second grace that `auto` waits. It goes back to
+            `assigned` on its own only once the reason has cleared and its
+            exit answers again from the address it was pinned to. The proxy
+            follows its state within about 20 seconds, so it can still carry
+            some traffic for a short time after it reads `replacing`. An
+            `auto` or `manual` proxy reads `assigned` until its exit is
+            replaced or held.
           type: string
           oneOf:
             - title: ProxyExitStateAssigned
@@ -13107,20 +13918,32 @@ components:
               const: replacing
             - title: ProxyExitStateNoSupply
               const: no_supply
+            - title: ProxyExitStatePending
+              const: pending
         state_reason:
           description: |
             With `replacing` or `no_supply`, why: `offline`,
-            `unreachable`, `verdict`, `collision`, `cap`, `manual`, or
-            `no_supply`.
+            `unreachable`, `verdict`, `collision`, `cap`, `manual`,
+            `no_supply`, `exit_class` (the exit no longer passes the
+            proxy's `exit_class`), or `ip_changed` (a `strict` proxy's exit
+            answered from another address). A `strict` proxy reports the
+            failure itself, never `manual`.
           type: string
         replace_mode:
-          description: The proxy's `unique_exit_replace`, `auto` or `manual`.
+          description: The proxy's `unique_exit_replace`, `auto`, `manual` or `strict`.
           type: string
           oneOf:
             - title: UniqueExitReplaceAuto
               const: auto
             - title: UniqueExitReplaceManual
               const: manual
+            - title: UniqueExitReplaceStrict
+              const: strict
+        exit_class:
+          description: |
+            The proxy's `exit_class`, `residential`; absent for a proxy
+            without one.
+          type: string
 
     RotateProxyExitArgs:
       type: object
@@ -13154,6 +13977,97 @@ components:
               type: boolean
             message:
               type: string
+
+    ProxyWgConfigArgs:
+      type: object
+      required:
+        - client_id
+      properties:
+        client_id:
+          description: udid. The WireGuard proxy's client id.
+          type: string
+        revoke_previous:
+          description: |
+            Optional, default false. End the config used until now at once,
+            instead of after 30 days.
+          type: boolean
+
+    ProxyWgConfigResult:
+      type: object
+      required: []
+      properties:
+        wg_config:
+          description: The new config. It is not shown again.
+          $ref: "#/components/schemas/WgConfig"
+        previous_expire_time:
+          description: |
+            datetime. When the config used until now stops working. Absent
+            when it already did.
+          type: string
+        error:
+          type: object
+          required:
+            - message
+          properties:
+            rate_limited:
+              description: |
+                The proxy got a new config in the last minute, or 20 today.
+              type: boolean
+            upgrade_required:
+              description: WireGuard is not in the network's plan.
+              type: boolean
+            unavailable:
+              description: |
+                A shared secret cannot be set for this proxy right now. The
+                config in use keeps working.
+              type: boolean
+            message:
+              type: string
+
+    WgConfig:
+      type: object
+      required:
+        - wg_proxy_port
+        - client_private_key
+        - client_public_key
+        - client_ipv4
+        - proxy_public_key
+        - config
+      properties:
+        wg_proxy_port:
+          type: integer
+        client_private_key:
+          description: |
+            Empty in `/network/proxies` for a config with a shared secret.
+          type: string
+        client_public_key:
+          type: string
+        client_ipv4:
+          type: string
+        proxy_public_key:
+          type: string
+        preshared_key:
+          description: |
+            The shared secret, the same value as the config's `PresharedKey`
+            line: 32 random bytes in base64. Present only in the answer that
+            makes a config with one. A client that sets the other fields by
+            hand must set this too.
+          type: string
+        has_preshared_key:
+          description: |
+            The config has a shared secret. Absent for one without.
+          type: boolean
+        previous_expire_time:
+          description: |
+            datetime, `/network/proxies` only. When the config before this
+            one stops working; absent when there is none.
+          type: string
+        config:
+          description: |
+            The WireGuard config file for this client, with its `PresharedKey`
+            line when it has a shared secret. Empty in `/network/proxies` for
+            a config with a shared secret.
+          type: string
 
     ProxyClient:
       type: object
@@ -13212,28 +14126,10 @@ components:
         https_proxy_port:
           type: integer
         wg_config:
-          type: [object, "null"]
-          required:
-            - wg_proxy_port
-            - client_private_key
-            - client_public_key
-            - client_ipv4
-            - proxy_public_key
-            - config
-          properties:
-            wg_proxy_port:
-              type: integer
-            client_private_key:
-              type: string
-            client_public_key:
-              type: string
-            client_ipv4:
-              type: string
-            proxy_public_key:
-              type: string
-            config:
-              description: The WireGuard config file for this client.
-              type: string
+          description: Null for a proxy without WireGuard.
+          oneOf:
+            - $ref: "#/components/schemas/WgConfig"
+            - type: "null"
 
     StatsResult:
       type: object
@@ -13334,6 +14230,7 @@ components:
           enum:
             - apple
             - google
+            - microsoft
         wallet_auth:
           $ref: "#/components/schemas/WalletAuthArgs"
         seedphrase:
@@ -13383,6 +14280,7 @@ components:
               - phone
               - apple
               - google
+              - microsoft
               - solana
               - bittensor
               - seedphrase
@@ -13397,6 +14295,7 @@ components:
                 - password
                 - apple
                 - google
+                - microsoft
             code:
               description: |
                 A stable code for a refusal that has one, so a client can pick
@@ -13659,6 +14558,7 @@ components:
           enum:
             - apple
             - google
+            - microsoft
         password:
           type: string
         network_name:
@@ -13713,6 +14613,59 @@ components:
           type: array
           items:
             type: string
+        acquisition:
+          $ref: "#/components/schemas/NetworkAcquisition"
+
+    NetworkAcquisition:
+      description: |
+        Optional. Where the sign-up came from, as the client saw it first:
+        ur.io's first page in the browser tab, or the Play install referrer.
+        First-party and coarse: an allowlist of the fields below, each
+        normalized by the server whatever the client sent. A `utm_*` value is
+        lowercased and its whitespace becomes `_`; it is kept only when it is
+        1 to 64 characters of `[a-z0-9._-]` that do not look like an id or
+        token (a UUID, or 16 or more letters and digits in a row with a digit
+        among them); otherwise the field is dropped. Unknown keys are dropped,
+        so a click id (`gclid`, `fbclid`, `msclkid`), a cookie, a visitor or
+        device id, an address or a user agent is never stored. A malformed
+        value never refuses the sign-up. The server keeps one row per network,
+        written once at its creation, and deletes it with the network. A
+        sign-up with nothing allowlisted stores nothing.
+      type: object
+      required: []
+      properties:
+        channel:
+          description: Where the client read the fields. Any other value is dropped.
+          type: string
+          enum:
+            - web
+            - play
+        utm_source:
+          type: string
+        utm_medium:
+          type: string
+        utm_campaign:
+          type: string
+        utm_content:
+          type: string
+        utm_term:
+          type: string
+        referrer_host:
+          description: |
+            The host of the page that linked to the first ur.io page, without
+            its scheme, port, path or query, and without a leading `www.`: a
+            bare host, or the field is dropped. Also dropped when it is an IP
+            address, has no public top-level domain (`localhost`, `.local`,
+            `.internal`, `.lan`, `.home`, `.corp`, ...), is ur.io's own, or is
+            longer than 128 characters.
+          type: string
+        landing_path:
+          description: |
+            The path of the first ur.io page, lowercase, without its query or
+            fragment: at most 4 segments of `[a-z0-9._~-]` and 128
+            characters. The path ends before the first segment outside that
+            set, and a segment that looks like an id or token becomes `-`.
+          type: string
 
     NetworkCreateResult:
       type: object
@@ -13952,6 +14905,16 @@ components:
               description: Optional. |
                 If enabled, a WireGuard configuration will be created for the proxy.
               type: boolean
+            wg_preshared_key:
+              description: |
+                Optional, with `enable_wg`. Give the WireGuard config a shared
+                secret (WireGuard's preshared key), which keeps recorded
+                traffic closed even if its key exchange is broken later.
+                Recommended: use `wg_config.config` as it is, since it holds
+                the secret. The config is then shown only in this answer. If
+                no proxy host can set a secret, the create is refused with
+                `wg_preshared_key_unavailable`. Default false.
+              type: boolean
             unique_exit:
               description: |
                 Optional, UR Pro. Pins the proxy to one provider whose exit IP
@@ -13970,21 +14933,81 @@ components:
             unique_exit_replace:
               description: |
                 Optional, with `unique_exit`. `auto`, the default, moves the
-                proxy to a new unique exit when its provider goes offline for
-                more than 120 seconds, stops answering, is excluded for a
-                failed verdict, or starts sharing an exit with another of the
-                network's unique-exit proxies (the last two at once), at most
-                6 times an hour per proxy and for a tenth of the network's
-                unique-exit proxies an hour. `manual` keeps the proxy on its
-                failing exit, `exit.state` `replacing`, until
-                `/network/proxy/rotate-exit` moves it: for sessions that must
-                not change IP on their own.
+                proxy to a new unique exit when its exit fails: its provider
+                goes offline, stops answering, fails a quality check
+                (`verdict`), or starts sharing an exit with another of the
+                network's unique-exit proxies. The move is not immediate. A
+                regular pass over every unique exit finds failures and makes
+                the moves, and one pass takes about 30 minutes today. A failed
+                quality check or a shared exit is moved at the first pass that
+                finds it. An exit that is offline or not answering is first
+                marked as failing. A later pass, at least 120 seconds after
+                that, moves it if it is still failing. If it has recovered,
+                the proxy keeps it. So a move usually comes within an hour of
+                the failure. Moves are limited to 6 an hour per proxy, and to
+                a tenth of the network's unique-exit proxies an hour. `manual`
+                keeps the proxy on its failing exit, `exit.state` `replacing`,
+                until `/network/proxy/rotate-exit` moves it: for sessions that
+                must not change IP on their own. `strict` is `manual` that also
+                stops traffic. Strict mode checks the exit's address with a
+                request through the proxy's own tunnel: every 15 to 20
+                seconds while the proxy carries traffic, and once a minute
+                after 10 minutes without traffic. When traffic starts again,
+                the next check comes within about 20 seconds. If a check
+                finds a new address or no answer, the proxy stops carrying
+                traffic. Until that check, traffic can leave from the new
+                address: up to about 20 seconds, or longer if the exit is
+                slow to answer. The proxy also stops while its exit is held
+                for another reason, such as a failed quality check or a
+                provider that no longer counts as residential. Those are
+                found by URnetwork's regular checks of every exit, which can
+                take much longer. While stopped, the proxy refuses new
+                connections, ends open ones, and checks every 15 to 20
+                seconds. It starts again on its own only once the reason it
+                stopped has cleared and a check finds the same address. Only
+                rotate-exit moves it to a new address. A new exit carries
+                nothing until its first check passes, and reads `exit.state`
+                `pending` until then. After rotate-exit the old exit can
+                still carry traffic until the proxy follows, within about 20
+                seconds.
               type: string
               oneOf:
                 - title: UniqueExitReplaceAuto
                   const: auto
                 - title: UniqueExitReplaceManual
                   const: manual
+                - title: UniqueExitReplaceStrict
+                  const: strict
+            exit_class:
+              description: |
+                Optional, UR Pro. `residential` limits every exit the proxy
+                picks to providers whose exit address, as seen by our egress
+                probe, and whose connection address both classify as a
+                consumer access ISP (home broadband or mobile) in our IP
+                classification, observed within the last 24 hours. The class
+                is checked whenever the proxy picks an exit, and a pinned
+                exit (`unique_exit`) that stops passing is moved (`auto`) or
+                held (`manual`, `strict`). A held `manual` exit keeps
+                carrying traffic until you rotate it. The proxy never picks
+                another kind of exit: without supply the create is refused,
+                and a running proxy without supply has no exit. Without
+                `unique_exit` the proxy still spreads its connections over
+                several residential exits, which can change during a
+                session. Absent allows any exit.
+              type: string
+              oneOf:
+                - title: ExitClassResidential
+                  const: residential
+            exit_location_ids:
+              description: |
+                Optional, with `unique_exit`. Up to 64 country, region or
+                city location ids; the exit is drawn from any of them in
+                place of `initial_device_state`'s location, for example the
+                US states of one coast. `initial_device_state` is still
+                required.
+              type: array
+              items:
+                type: string
             initial_device_state:
               description: |
                 Required when the call creates the client (`client_id`
@@ -14273,6 +15296,21 @@ components:
                 exit in the location that the network does not already hold.
                 Nothing was created, and neither the proxy cap nor the create
                 rate was spent: try another location, or best available.
+              type: boolean
+            no_residential_supply:
+              description: |
+                A residential-locked create (`proxy_config.exit_class`)
+                without `unique_exit` found no residential exit where the
+                proxy draws. Nothing was created, and neither the proxy cap
+                nor the create rate was spent: try another location, or
+                later.
+              type: boolean
+            wg_preshared_key_unavailable:
+              description: |
+                A create that needs a WireGuard shared secret
+                (`proxy_config.wg_preshared_key`) found no proxy host that can
+                set one right now. Nothing was created, and neither the proxy
+                cap nor the create rate was spent: try again later.
               type: boolean
             message:
               type: string
@@ -15940,6 +16978,19 @@ components:
             stable: `quality`, the default, or `speed`, as `rank_mode` of
             `FindProviders2Args` describes them.
           type: string
+        require_modern_provider:
+          description: |
+            List only modern supply, the providers a
+            `/network/find-providers2` request with `require_modern_provider`
+            draws from. A location the platform's latest score export found
+            no modern provider for is left out, and each listed location's
+            `provider_count` and `stable` count its modern providers only. A
+            location whose supply was exported before the platform counted
+            modern providers is listed as without the field. A client whose
+            connections require end-to-end encryption sets it, so it is never
+            offered a location it cannot connect to; unset keeps the
+            capability-blind list.
+          type: boolean
 
     FindLocationsResult:
       type: object
@@ -16130,13 +17181,20 @@ components:
         require_modern_provider:
           description: |
             Keep only modern providers, in every draw, providers named by
-            `client_id` included. A provider holding a Public key is modern
-            when the platform's capability probe measured it, within the last
-            seven days, negotiating end-to-end post-quantum encryption with
-            resizable transfer windows. A provider holding only a Network key,
-            which the probe cannot reach, is modern when its latest provide
-            with a Network key declared post-quantum encryption sessions. A
-            provider holding neither key is never modern. With
+            `client_id` included, except a named provider in the caller's own
+            network. A provider is modern when the platform's probe measured
+            it negotiating end-to-end post-quantum encryption with resizable
+            transfer windows: a positive post-quantum outcome within the last
+            eight hours, with window evidence from the last seven days (only
+            the evidence of the last seven days while the platform's
+            post-quantum signal is not ready). No provider is modern by its
+            own declaration, whatever provide keys it holds, and a provider
+            holding neither a Public nor a Network key is never modern. A
+            provider named by `client_id` that belongs to the caller's own
+            network, one of the caller's own devices, is answered without the
+            requirement: the probe cannot reach a device that provides only to
+            its network, and the client still requires a sealed end-to-end
+            session with it, so nothing is ever sent to it in plaintext. With
             `post_quantum_encryption` too, both filters apply. A client whose
             connections require end-to-end encryption sets it; unset keeps
             the capability-blind answer.
@@ -16152,6 +17210,23 @@ components:
             A target whose admitted providers the request's own exclusions
             removed is not widened.
           type: boolean
+        exit_class:
+          description: |
+            Optional, UR Pro. `residential` keeps only providers whose exit
+            address, as seen by the platform's egress probe within the last
+            24 hours, and whose connection address both classify as a
+            consumer access ISP, in every draw of the request: providers
+            named by `client_id`, and the Speed and Online providers a
+            short bucket borrows, included. The request is answered for the
+            caller of its `Authorization` header: a caller not on UR Pro, or
+            a request without a credential, gets `error.upgrade_required`
+            and no providers, and any other value is a 400. A
+            residential-locked hosted proxy's device has it set on every
+            request it makes.
+          type: string
+          oneOf:
+            - title: ExitClassResidential
+              const: residential
         select:
           description: |
             Selector mode. Absent or null is legacy mode: exactly the answer
@@ -16387,6 +17462,23 @@ components:
             The api answers it over http only; in-process callers never see
             it.
           type: boolean
+        error:
+          description: |
+            A refused request, answered with HTTP 200 and no providers, as
+            `/network/auth-client` answers its refusals. Today only
+            `exit_class` is refused this way, to a caller not on UR Pro or a
+            request without a credential. Absent otherwise.
+          type: object
+          required:
+            - message
+          properties:
+            upgrade_required:
+              description: |
+                The request asked for a UR Pro feature, and its caller is not
+                on UR Pro.
+              type: boolean
+            message:
+              type: string
 
     WalletBalanceResult:
       type: object
@@ -16540,6 +17632,19 @@ components:
         open_transfer_byte_count:
           type: integer
           description: Data tied up in pending contracts.
+        plan_label:
+          type: string
+          description: |
+            The plan's name now: `Free`, `Pro`, or `Pro (Founder)` for a Pro
+            network that keeps the hosted proxy cap of the Founder cutoff
+            (1000 active hosted proxies where new Pro holds 20). The wire
+            plan value stays `supporter`. Absent from an older server.
+        founder:
+          type: boolean
+          description: |
+            The network holds Pro (Founder) now. A client that names the plan
+            in its own language reads this rather than `plan_label`. Absent
+            when false.
         current_subscription:
           description: |
             ONE of the active subscriptions, or absent. Shipped clients read
@@ -16686,6 +17791,15 @@ components:
           type: string
         plan:
           type: string
+        plan_label:
+          type: string
+          description: |
+            The plan's name: `Pro`, or `Pro (Founder)` while the network
+            keeps the hosted proxy cap of the Founder cutoff. Absent from an
+            older server, which a client reads as `Pro`.
+        founder:
+          type: boolean
+          description: The network holds Pro (Founder). Absent when false.
 
     PriceTier:
       type: object
@@ -16874,6 +17988,83 @@ components:
         - final_screen
         - email_link
         - account
+
+    PaywallEntryPoint:
+      type: string
+      description: |
+        Where a paywall was opened from, the same set on every platform
+        (the sdk's `PaywallEntryPoint*`):
+        `onboarding_plan`: the onboarding's plan picker, its first step.
+        `onboarding_offer`: the onboarding's welcome-offer page, its last
+        step.
+        `get_pro`: a plan button the user chose with no other reason in view
+        (Get Pro, Upgrade, Change or Renew on an account, plan, settings or
+        connect surface).
+        `out_of_data`: the balance ran out or is running out (an out-of-data
+        or insufficient balance notice, a connect the balance refused, the
+        low data warning).
+        `feature_gate`: a Pro feature the network does not have; `feature`
+        names it.
+        `payment_failed`: a payment that did not go through (the past due
+        notice, or a refused purchase tried again).
+        `email_link`: a campaign email's offer link.
+        `other`: anything else.
+      enum:
+        - onboarding_plan
+        - onboarding_offer
+        - get_pro
+        - out_of_data
+        - feature_gate
+        - payment_failed
+        - email_link
+        - other
+
+    PaywallFeature:
+      type: string
+      description: |
+        The Pro feature a feature gate is about (the sdk's `PaywallFeature*`):
+        `client_limit`: the network's client limit (a device held at the
+        limit, or a proxy over it). `proxy_protocol`: a SOCKS or WireGuard
+        proxy. `unique_exit`: a proxy whose exit no other proxy of the
+        network uses.
+      enum:
+        - client_limit
+        - proxy_protocol
+        - unique_exit
+
+    PurchaseId:
+      type: string
+      pattern: "^p_[0-9a-f]{16}$"
+      description: |
+        The purchase attempt's id, made by the sdk (`PurchaseAttempt`): the
+        same on `purchase.started` and on the attempt's one terminal event
+        (`purchase.completed`, `.cancelled` or `.failed`). Absent from older
+        clients.
+
+    PurchaseStoreRef:
+      type: string
+      maxLength: 255
+      description: |
+        The store's own id of the purchase's record, on a terminal event, so
+        the event joins the server's ledgers. Its shape depends on `store`,
+        and any other shape is refused with the event:
+        `apple`: the StoreKit transaction id (`^[0-9]{1,20}$`), which is
+        `subscription_renewal.transaction_id` and
+        `apple_subscription_transaction.transaction_id`.
+        `play`: the lowercase hex sha-256 of the purchase token
+        (`^[0-9a-f]{64}$`); the token itself is never sent. It joins
+        `subscription_renewal.purchase_token` and
+        `play_purchase_binding.purchase_token` through the same hash.
+        `stripe`: a subscription (`sub_`), checkout session (`cs_`) or
+        invoice (`in_`) id (`^(sub|cs|in)_[A-Za-z0-9_]+$`). A value holding
+        `_secret` is refused: a client secret is never sent. The invoice the
+        card purchase report's answer names (`invoice_id`) is sent when there
+        is one: it is `stripe_invoice.invoice_id` and
+        `subscription_renewal.transaction_id`. Otherwise the id the purchase
+        was reported by.
+        A crypto purchase sends none and one is refused: the link between a
+        crypto payment and its account is kept 30 days only.
+        Absent from older clients.
 
     OfferDeclineControl:
       type: string
@@ -17085,6 +18276,7 @@ components:
         - $ref: "#/components/schemas/ClientEventOnboardingStepCompleted"
         - $ref: "#/components/schemas/ClientEventOnboardingStepSkipped"
         - $ref: "#/components/schemas/ClientEventOfferScreenShown"
+        - $ref: "#/components/schemas/ClientEventOfferScreenEligible"
         - $ref: "#/components/schemas/ClientEventOfferCardTapped"
         - $ref: "#/components/schemas/ClientEventOfferCtaTapped"
         - $ref: "#/components/schemas/ClientEventOfferDeclined"
@@ -17096,6 +18288,7 @@ components:
         - $ref: "#/components/schemas/ClientEventWidgetAdded"
         - $ref: "#/components/schemas/ClientEventFeedbackSubmitted"
         - $ref: "#/components/schemas/ClientEventSignupOptoutChanged"
+        - $ref: "#/components/schemas/ClientEventPaywallShown"
       discriminator:
         propertyName: name
         mapping:
@@ -17103,6 +18296,7 @@ components:
           onboarding.step.completed: "#/components/schemas/ClientEventOnboardingStepCompleted"
           onboarding.step.skipped: "#/components/schemas/ClientEventOnboardingStepSkipped"
           offer.screen.shown: "#/components/schemas/ClientEventOfferScreenShown"
+          offer.screen.eligible: "#/components/schemas/ClientEventOfferScreenEligible"
           offer.card.tapped: "#/components/schemas/ClientEventOfferCardTapped"
           offer.cta.tapped: "#/components/schemas/ClientEventOfferCtaTapped"
           offer.declined: "#/components/schemas/ClientEventOfferDeclined"
@@ -17114,6 +18308,7 @@ components:
           widget.added: "#/components/schemas/ClientEventWidgetAdded"
           feedback.submitted: "#/components/schemas/ClientEventFeedbackSubmitted"
           signup.optout_changed: "#/components/schemas/ClientEventSignupOptoutChanged"
+          paywall.shown: "#/components/schemas/ClientEventPaywallShown"
 
     ClientEventBase:
       type: object
@@ -17260,6 +18455,50 @@ components:
                 expires_in_s:
                   type: integer
 
+    ClientEventOfferScreenEligible:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: |
+            The onboarding's welcome offer decision, sent in every arm of the
+            in-app offer experiment where the flow decides whether to show the
+            offer (the sdk's WelcomeOfferShows), and only where the app can
+            show this account the offer at all. `shows` is the decision:
+            false for the in-app offer holdout, which records where it would
+            have seen the offer. The server stamps the experiment and variant
+            of the surface, as for `offer.screen.shown`, and keeps the first
+            decision per network and surface (a resend is accepted and not
+            stored again). The results rollup counts the networks that sent it
+            as the experiment's triggered exposure (`<experiment>@exposed`).
+          required:
+            - name
+            - props
+          properties:
+            name:
+              type: string
+              const: offer.screen.eligible
+            props:
+              type: object
+              additionalProperties: false
+              required: [surface, shows]
+              properties:
+                surface:
+                  type: string
+                  description: |
+                    The onboarding surface the decision is for: intro_step
+                    where the flow decides (the apps send it), final_screen for
+                    the final offer page alone.
+                  enum:
+                    - intro_step
+                    - final_screen
+                shows:
+                  type: boolean
+                  description: whether this client shows the welcome offer
+                experiment:
+                  $ref: "#/components/schemas/EventToken"
+                variant:
+                  $ref: "#/components/schemas/EventToken"
+
     ClientEventOfferCardTapped:
       allOf:
         - $ref: "#/components/schemas/ClientEventBase"
@@ -17328,7 +18567,10 @@ components:
       allOf:
         - $ref: "#/components/schemas/ClientEventBase"
         - type: object
-          description: A purchase started, completed or was cancelled.
+          description: |
+            A purchase started, completed or was cancelled. An attempt's
+            `purchase.started` and its one terminal event carry the same
+            `purchase_id`.
           required:
             - name
             - props
@@ -17355,6 +18597,8 @@ components:
                   $ref: "#/components/schemas/CurrencyCode"
                 error_class:
                   $ref: "#/components/schemas/EventToken"
+                purchase_id:
+                  $ref: "#/components/schemas/PurchaseId"
 
     ClientEventPurchaseCompleted:
       allOf:
@@ -17387,6 +18631,10 @@ components:
                   $ref: "#/components/schemas/CurrencyCode"
                 error_class:
                   $ref: "#/components/schemas/EventToken"
+                purchase_id:
+                  $ref: "#/components/schemas/PurchaseId"
+                store_ref:
+                  $ref: "#/components/schemas/PurchaseStoreRef"
 
     ClientEventPurchaseCancelled:
       allOf:
@@ -17419,6 +18667,8 @@ components:
                   $ref: "#/components/schemas/CurrencyCode"
                 error_class:
                   $ref: "#/components/schemas/EventToken"
+                purchase_id:
+                  $ref: "#/components/schemas/PurchaseId"
 
     ClientEventPurchaseFailed:
       allOf:
@@ -17451,6 +18701,10 @@ components:
                   $ref: "#/components/schemas/CurrencyCode"
                 error_class:
                   $ref: "#/components/schemas/EventToken"
+                purchase_id:
+                  $ref: "#/components/schemas/PurchaseId"
+                store_ref:
+                  $ref: "#/components/schemas/PurchaseStoreRef"
 
     ClientEventConnectFirst:
       allOf:
@@ -17537,6 +18791,36 @@ components:
               properties:
                 product_updates:
                   type: boolean
+
+    ClientEventPaywallShown:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: |
+            A surface that sells Pro was presented: one event per
+            presentation, on every platform, whether or not a welcome offer
+            is on it (`offer.screen.shown` is the welcome offer's own
+            exposure). `feature` goes with `entry_point` `feature_gate` only;
+            with another entry point the event is refused.
+          required:
+            - name
+            - props
+          properties:
+            name:
+              type: string
+              const: paywall.shown
+            props:
+              type: object
+              additionalProperties: false
+              required: [entry_point]
+              properties:
+                entry_point:
+                  $ref: "#/components/schemas/PaywallEntryPoint"
+                feature:
+                  $ref: "#/components/schemas/PaywallFeature"
+                offer:
+                  type: boolean
+                  description: the welcome offer is on the surface
 
     ClientEventsSendArgs:
       type: object
@@ -19139,6 +20423,7 @@ components:
           enum:
             - apple
             - google
+            - microsoft
         password:
           type: string
         wallet_auth:
@@ -19178,6 +20463,7 @@ components:
             - phone
             - apple
             - google
+            - microsoft
             - solana
             - bittensor
             - seedphrase
@@ -19192,6 +20478,122 @@ components:
           properties:
             message:
               type: string
+    AuthEmailChangeArgs:
+      type: object
+      required:
+        - new_email
+      properties:
+        new_email:
+          description: The email address to change the account's email sign-in to.
+          type: string
+    AuthEmailChangeError:
+      description: Why an email change step did not go through.
+      type: object
+      required:
+        - code
+        - message
+      properties:
+        code:
+          description: |
+            `owner_only`: only the network's own sign-in can change its email
+            (not an API key).
+            `no_email`: the account has no email sign-in; add one instead.
+            `email_unverified`: the current email sign-in is not verified yet.
+            `invalid_email`: `new_email` is not an email address.
+            `same_email`: `new_email` is the current email.
+            `email_in_use`: another account signs in with `new_email`.
+            `rate_limited`: too many requests or codes; see `retry_after_seconds`.
+            `send_failed`: a code could not be sent; ask again.
+            `no_change`: no email change is waiting (it expired, was
+            cancelled, completed, or never started).
+            `code_invalid`: a code is wrong; the request is still waiting.
+            `too_many_tries`: too many wrong codes; the request ended.
+            Clients show `message` for an unknown code.
+          type: string
+        message:
+          type: string
+        retry_after_seconds:
+          description: For `rate_limited`, seconds until it can be asked again.
+          type: integer
+    AuthEmailChangeResult:
+      type: object
+      properties:
+        current_email:
+          description: The current email, masked (`j…@example.com`), which was sent a code.
+          type: string
+        new_email:
+          description: The new email, normalized, which was sent a code.
+          type: string
+        expires_at_millis:
+          description: When the request ends unless both codes were confirmed, unix milliseconds.
+          type: integer
+          format: int64
+        error:
+          $ref: "#/components/schemas/AuthEmailChangeError"
+    AuthEmailChangeStatusResult:
+      type: object
+      required:
+        - pending
+      properties:
+        pending:
+          description: Whether an email change is waiting for its codes.
+          type: boolean
+        current_email:
+          description: The current email, masked.
+          type: string
+        new_email:
+          type: string
+        current_confirmed:
+          type: boolean
+        new_confirmed:
+          type: boolean
+        expires_at_millis:
+          type: integer
+          format: int64
+        error:
+          $ref: "#/components/schemas/AuthEmailChangeError"
+    AuthEmailChangeConfirmArgs:
+      type: object
+      properties:
+        current_code:
+          description: The code sent to the current email.
+          type: string
+        new_code:
+          description: The code sent to the new email.
+          type: string
+    AuthEmailChangeConfirmResult:
+      type: object
+      required:
+        - current_confirmed
+        - new_confirmed
+        - complete
+      properties:
+        current_confirmed:
+          type: boolean
+        new_confirmed:
+          type: boolean
+        complete:
+          description: Both addresses are confirmed and the account's email sign-in is now `email`.
+          type: boolean
+        email:
+          description: The account's email sign-in once complete.
+          type: string
+        other_sessions_signed_out:
+          description: |
+            The account's other sessions were signed out when the change
+            completed. False when the current sign-in has no session to keep;
+            Settings > Sessions signs them out then.
+          type: boolean
+        error:
+          $ref: "#/components/schemas/AuthEmailChangeError"
+    AuthEmailChangeCancelArgs:
+      type: object
+      properties: {}
+    AuthEmailChangeCancelResult:
+      type: object
+      properties:
+        error:
+          $ref: "#/components/schemas/AuthEmailChangeError"
     GenerateSeedphraseResult:
       type: object
       required:
@@ -20045,6 +21447,8 @@ components:
             `client_id`, whose answer is one client and never truncated, and
             for a refused query.
           type: integer
+        provided:
+          $ref: "#/components/schemas/ProviderStatusNetworkProvided"
         error:
           description: a refused query, which has no providers
           type: object
@@ -20078,6 +21482,8 @@ components:
         total_clients:
           description: as `GetProviderStatusResult.total_clients`
           type: integer
+        provided:
+          $ref: "#/components/schemas/ProviderStatusNetworkProvided"
         error:
           description: a refused query, which has no providers; as `GetProviderStatusResult.error`
           type: object
@@ -20149,6 +21555,73 @@ components:
           format: date-time
         appearances:
           $ref: "#/components/schemas/ProviderAppearanceHistogram"
+        provided:
+          $ref: "#/components/schemas/ProviderStatusProvided"
+
+    ProviderStatusProvided:
+      description: |
+        The data SN25 counted for the client in the newest settled epoch: the
+        usage bytes of its row in that epoch's settlement, which the epoch's
+        operator pool was split by. These are data, never an amount; the
+        amounts are in `GET /account/epochs`. Read fresh with the appearances.
+        Absent while the answering api process has not read a settled epoch
+        yet (the first answers after it starts), which the apps show as not
+        known yet.
+      type: object
+      required:
+        - epoch
+        - usage_byte_count
+        - payout
+      properties:
+        epoch:
+          description: the newest settled epoch, the one `GET /account/epochs` lists newest with an amount
+          type: integer
+        usage_byte_count:
+          description: the usage bytes of the client's row in that epoch, 0 without one
+          type: integer
+          format: int64
+        payout:
+          description: |
+            How the epoch treated the client's row: `paid`, counted in the
+            epoch's operator pool and paid to the row's coldkey; `head`,
+            excluded from the pool for the network's Top 200 seat, which earns
+            it; `unpaid`, the row had no payout wallet, so SN25 paid nothing for
+            it; `none`, the client has no row: it provided nothing the epoch
+            counted.
+          type: string
+          enum:
+            - paid
+            - head
+            - unpaid
+            - none
+
+    ProviderStatusNetworkProvided:
+      description: |
+        The network's data in the newest settled epoch, over all its top-level
+        clients, active or not, so a device removed since still counts, up to
+        10000 clients. Only in the network's answer, like `total_clients`:
+        absent with `client_id`, and while the answering api process has not
+        read a settled epoch yet.
+      type: object
+      required:
+        - epoch
+        - usage_byte_count
+        - unpaid_byte_count
+      properties:
+        epoch:
+          description: the newest settled epoch, as `ProviderStatusProvided.epoch`
+          type: integer
+        usage_byte_count:
+          description: the usage bytes of the network's rows in that epoch
+          type: integer
+          format: int64
+        unpaid_byte_count:
+          description: the usage bytes of the network's rows that had no payout wallet, the data SN25 paid nothing for
+          type: integer
+          format: int64
+        truncated:
+          description: the network has more clients than the totals read, so they are a lower bound
+          type: boolean
 
     ProviderStatusReasonCode:
       description: |
@@ -20394,6 +21867,8 @@ components:
           format: date-time
         appearances:
           $ref: "#/components/schemas/ProviderAppearanceHistogram"
+        provided:
+          $ref: "#/components/schemas/ProviderStatusProvided"
 
     ProviderRankingNumberCompact:
       description: |
@@ -21025,6 +22500,76 @@ components:
           properties:
             message:
               type: string
+
+    SnWalletDisconnectError:
+      description: Why a payout wallet disconnect step did not go through.
+      type: object
+      required:
+        - code
+        - message
+      properties:
+        code:
+          description: |
+            `owner_only`: only the network's own sign-in can disconnect its
+            payout wallet (not an API key).
+            `no_wallet`: the network has no wallet to disconnect.
+            `consent_in_force`: a signed payout consent or hotkey delegation
+            pays the network's earnings; only a signed replacement changes
+            it (Change wallet).
+            `email_required`: the account has no sign-in email to send the
+            confirmation code to; add an email sign-in first.
+            `rate_limited`: too many codes; see `retry_after_seconds`.
+            `send_failed`: the code could not be sent; ask again.
+            `code_invalid`: the code is wrong; it still works for its
+            remaining tries.
+            `code_expired`: no code is waiting (expired, used, or ended by
+            too many wrong tries); ask for a new one.
+            Clients show `message` for an unknown code.
+          type: string
+        message:
+          type: string
+        retry_after_seconds:
+          description: For `rate_limited`, seconds until a code can be asked again.
+          type: integer
+
+    SnWalletDisconnectCodeArgs:
+      type: object
+      properties: {}
+
+    SnWalletDisconnectCodeResult:
+      type: object
+      properties:
+        sent_to:
+          description: The masked sign-in email addresses the code was sent to.
+          type: array
+          items:
+            type: string
+        expires_at_millis:
+          description: When the code stops working, unix milliseconds.
+          type: integer
+          format: int64
+        error:
+          $ref: "#/components/schemas/SnWalletDisconnectError"
+
+    SnWalletDisconnectArgs:
+      type: object
+      required:
+        - code
+      properties:
+        code:
+          description: The code from `POST /sn/wallet/disconnect-code`.
+          type: string
+
+    SnWalletDisconnectResult:
+      type: object
+      required:
+        - disconnected
+      properties:
+        disconnected:
+          description: The network now has no connected payout wallet.
+          type: boolean
+        error:
+          $ref: "#/components/schemas/SnWalletDisconnectError"
 
     SnWalletMappingChallengeArgs:
       type: object
@@ -21953,6 +23498,19 @@ components:
         error:
           $ref: "#/components/schemas/SnFleetAutoError"
 
+    SnValidatorClassResult:
+      type: object
+      description: A validator rate class token (POST /sn/validator-class).
+      required: [token, expires_at]
+      properties:
+        token:
+          type: string
+          description: The class token, sent in header `X-UR-Validator-Class` beside the same client's bearer.
+        expires_at:
+          type: string
+          format: date-time
+          description: When the token ends, at most five minutes after it was minted.
+
     SnHeadSummary:
       type: object
       description: |
@@ -22678,6 +24236,27 @@ components:
             base64 encoded Ed25519 public key for the client id.
             null when the client has never published a key.
           type: [string, "null"]
+        post_quantum_key:
+          description: |
+            The post-quantum identity key the client published beside this
+            Ed25519 key, by its hash. Peers get the key itself from the
+            client and compare its hash with this one. Absent when the
+            client published none, or published it with an Ed25519 key that
+            is no longer current.
+          type: object
+          required:
+            - kind
+            - hash
+          properties:
+            kind:
+              description: The key's kind, `ml-dsa-87` (FIPS 204).
+              type: string
+            hash:
+              description: |
+                base64 encoded 32-byte SHA-256 of the tag
+                `urnetwork-client-post-quantum-key-hash-v1`, a zero byte,
+                the kind's number (1 for ML-DSA-87) and the public key.
+              type: string
 
     GetClientKeyHistoryResult:
       type: object
@@ -25396,6 +26975,19 @@ components:
             alpha-2 code like every location the api returns. Empty when the
             operator cannot place the caller.
           type: string
+        coordinates:
+          description: |
+            Where GeoLite2 places the caller's address, to 0.01 degree; the
+            point the extender path weight measures from (connect/EXTENDER.md
+            E8). Omitted when the operator places the address at no point.
+          $ref: "#/components/schemas/LocationCoordinates"
+        platform_coordinates:
+          description: |
+            Where the operator's platform is: the configured location of the
+            api host answering, to 0.01 degree; the point the extender path
+            weight measures to (connect/EXTENDER.md E8). Omitted when the host
+            has none.
+          $ref: "#/components/schemas/LocationCoordinates"
 
     ExtenderLatencyAttestation:
       type: object
@@ -26152,6 +27744,19 @@ components:
             checkout. Absent otherwise, and from older servers; a client that
             does not read it stops at `invalid`.
           $ref: "#/components/schemas/PurchaseError"
+        invoice_id:
+          description: |
+            The invoice a card purchase stands on, on a
+            /subscription/verify-stripe-checkout answer that is `credited`,
+            `already_credited` or `pending` for the caller's own network: the
+            id the server's invoice ledger and renewals key the credit on.
+            Send it as the purchase events' `store_ref`, so they join those
+            records. Absent on every other answer, from the other verify
+            endpoints and from older servers; the purchase is then named by
+            the checkout session or subscription it was reported by.
+          type: string
+          pattern: "^in_[A-Za-z0-9_]+$"
+          maxLength: 255
 
     # ----- x402 -----
 
@@ -28124,7 +29729,7 @@ components:
           type: boolean
         unavailable_reason:
           type: string
-          enum: [not_configured, chain_unreachable, runtime_unsupported, service_not_published, service_spender_mismatch, billing_proxy_missing, fee_float_low, watcher_behind, batch_in_review]
+          enum: [not_configured, chain_unreachable, runtime_unsupported, service_not_published, watcher_behind, batch_in_review]
         mint_available:
           type: boolean
         mint_unavailable_reason:
@@ -28136,7 +29741,7 @@ components:
           type: string
         spender:
           type: string
-          description: The SS58 account every URnetwork deposit names as its spender.
+          description: Retired with runtime 493 (a deposit names no spender; its own hotkey spends it); always "".
         services_url:
           type: string
         price_tier:
@@ -28162,6 +29767,9 @@ components:
         auto_min_daily_cap_gamma:
           type: string
           description: The daily cap every automatic charge needs.
+        daily_cap_gamma:
+          type: string
+          description: The daily spend cap a new deposit opens with (the mint command names it), auto_min_daily_cap_gamma plus a quarter, rounded up to a whole gamma.
         disclaimer:
           type: string
         automatic_notice:
@@ -28236,10 +29844,14 @@ components:
           type: string
         spender:
           type: string
+          description: Retired with runtime 493; always "".
         min_daily_cap_gamma:
           type: string
         auto_min_daily_cap_gamma:
           type: string
+        mint_daily_cap_gamma:
+          type: string
+          description: The daily spend cap the mint command opens a new deposit with; "" when the deposit exists, whose own cap the mint keeps.
         min_mint_gamma:
           type: string
         indicative_tao:
@@ -28265,6 +29877,185 @@ components:
         error:
           $ref: "#/components/schemas/GammaPaymentError"
 
+    AbuseReportArgs:
+      type: object
+      required: [category]
+      properties:
+        category:
+          description: The kind of abuse, as the form offers it.
+          type: string
+          enum: [phishing, malware, command_and_control, spam, copyright, exposed_panel, compromise, csam, threat_to_life, other]
+        urls:
+          description: Reported URLs or bare host names. Of each only its host is read.
+          type: array
+          items:
+            type: string
+        header_blocks:
+          description: Header blocks as pasted. Nothing past a block's blank line is read.
+          type: array
+          items:
+            type: string
+    AbuseReportResult:
+      type: object
+      required: [received]
+      properties:
+        received:
+          description: Always true, whether or not the report named a URnetwork name.
+          type: boolean
+    AbuseNetworkCasesResult:
+      type: object
+      required: [cases]
+      properties:
+        cases:
+          type: array
+          items:
+            $ref: "#/components/schemas/AbuseNetworkCase"
+    AbuseNetworkCase:
+      type: object
+      required: [case_id, category, target_kind, target, state, create_time_ms, close_time_ms, actions, appeal_url]
+      properties:
+        case_id:
+          type: string
+          format: uuid
+        category:
+          description: The kind of abuse, such as phishing or copyright.
+          type: string
+        target_kind:
+          description: "`host`, `sending_domain`, `label` or `network`."
+          type: string
+        target:
+          description: The unit the case names.
+          type: string
+        state:
+          description: "`open` or `closed`. A filed appeal reopens a closed case."
+          type: string
+        create_time_ms:
+          type: integer
+          format: int64
+        close_time_ms:
+          description: 0 while open.
+          type: integer
+          format: int64
+        actions:
+          description: The case's actions, oldest first. A lifted action shows its review state.
+          type: array
+          items:
+            $ref: "#/components/schemas/AbuseNetworkCaseAction"
+        appeal_url:
+          description: The case's appeal link, empty when none is configured.
+          type: string
+        appeal:
+          $ref: "#/components/schemas/AbuseNetworkCaseAppeal"
+    AbuseNetworkCaseAction:
+      type: object
+      required: [action_id, kind, target, review_state, create_time_ms, until_time_ms]
+      properties:
+        action_id:
+          type: string
+          format: uuid
+        kind:
+          description: What the action does, such as host_kill, label_kill, zone_suspend, mail_halt or network_suspend.
+          type: string
+        target:
+          description: The unit it acts on.
+          type: string
+        review_state:
+          description: "`pending` while a machine's action waits for review, which holds it meanwhile; then `upheld`, `lifted` or `lifted_wrong`."
+          type: string
+        create_time_ms:
+          type: integer
+          format: int64
+        until_time_ms:
+          description: When it ends by itself; 0 when only a lift ends it.
+          type: integer
+          format: int64
+    AbuseNetworkCaseAppeal:
+      type: object
+      required: [appeal_id, state, create_time_ms, decide_time_ms, decision_reason]
+      properties:
+        appeal_id:
+          type: string
+          format: uuid
+        state:
+          description: "`pending`, `granted` (the case's actions lifted) or `denied` (upheld)."
+          type: string
+        create_time_ms:
+          type: integer
+          format: int64
+        decide_time_ms:
+          description: 0 while pending.
+          type: integer
+          format: int64
+        decision_reason:
+          description: The second reviewer's reasons; empty while pending.
+          type: string
+    AbuseAppealArgs:
+      type: object
+      required: [case_id, reason]
+      properties:
+        case_id:
+          type: string
+          format: uuid
+        reason:
+          description: The appellant's own words, at most 2048 bytes.
+          type: string
+    AbuseAppealResult:
+      type: object
+      required: [appeal_id, case_id, state, create_time_ms]
+      properties:
+        appeal_id:
+          type: string
+          format: uuid
+        case_id:
+          type: string
+          format: uuid
+        state:
+          description: "`pending` until a second reviewer decides."
+          type: string
+        create_time_ms:
+          type: integer
+          format: int64
+    AbuseStatus:
+      type: object
+      required: [standing, verified, actions]
+      properties:
+        standing:
+          description: "`probation`, `standard`, `trusted`, `restricted` or `suspended`. A client reads one it does not know as refused."
+          type: string
+        verified:
+          description: The network is verified, by a payment method or its owner's verified phone or email. Public names and internet mail need it.
+          type: boolean
+        actions:
+          description: The actions that stand, oldest first. Empty for none, and for a case that shows the network nothing.
+          type: array
+          items:
+            $ref: "#/components/schemas/AbuseStatusAction"
+    AbuseStatusAction:
+      type: object
+      required: [action_id, case_id, category, kind, target, review_state, create_time_ms, until_time_ms]
+      properties:
+        action_id:
+          type: string
+          format: uuid
+        case_id:
+          description: The case an Owner or Admin appeals and reads in GET /abuse/cases.
+          type: string
+          format: uuid
+        category:
+          type: string
+        kind:
+          type: string
+        target:
+          type: string
+        review_state:
+          type: string
+        create_time_ms:
+          type: integer
+          format: int64
+        until_time_ms:
+          description: 0 when only a lift ends it.
+          type: integer
+          format: int64
     GammaPaymentStatusArgs:
       type: object
       required: [intent_id, status_token]
@@ -28411,6 +30202,90 @@ components:
           description: "`confirming`: its payment was sent to the chain, or landed and is being credited."
           enum: [confirming]
 
+    GammaClaimChallengeArgs:
+      type: object
+      required: [hotkey]
+      properties:
+        hotkey:
+          type: string
+          description: The SS58 address of the hotkey that paid URnetwork's service directly.
+
+    GammaClaimChallengeResult:
+      type: object
+      properties:
+        hotkey:
+          type: string
+        netuid:
+          type: integer
+        service_hotkey:
+          type: string
+        message:
+          type: string
+          description: The one line to sign with the hotkey, exactly. It names the network, the hotkey, URnetwork's service and when it was issued.
+        issued_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+          description: 15 minutes after issued_at.
+        sign_command:
+          type: string
+          description: How to sign it with btcli 11.3.5 or later; btcli prints the signature as bare hex (signed_message).
+        claimable_gamma:
+          type: string
+          description: What the hotkey spent at URnetwork's service that no claim has taken, at the finalized head, as an exact decimal string of gamma.
+        claimable_data_bytes:
+          type: integer
+          format: int64
+          description: The data claimable_gamma buys now.
+        error:
+          $ref: "#/components/schemas/GammaPaymentError"
+
+    GammaClaimArgs:
+      type: object
+      required: [hotkey, message, signature]
+      properties:
+        hotkey:
+          type: string
+        message:
+          type: string
+          description: The challenge, exactly as /pay/gamma/claim/challenge gave it.
+        signature:
+          type: string
+          description: The hotkey's signature of the message, in hex (with or without 0x); raw or <Bytes>-wrapped.
+        plan:
+          type: string
+          enum: ["", monthly, yearly]
+          description: '"" credits everything claimable as data; monthly or yearly buys that Pro plan at the caller''s price when the claimable amount covers it, and leaves the rest claimable.'
+
+    GammaClaimResult:
+      type: object
+      properties:
+        intent_id:
+          type: string
+        status_token:
+          type: string
+          description: A bearer secret for this claim's status (/pay/gamma/status).
+        hotkey:
+          type: string
+        plan:
+          type: string
+        amount_gamma:
+          type: string
+          description: What this claim took, in gamma.
+        data_bytes:
+          type: integer
+          format: int64
+          description: The data it credits; 0 for a plan.
+        remaining_gamma:
+          type: string
+          description: What stays claimable after it.
+        status:
+          $ref: "#/components/schemas/GammaPaymentStatusResult"
+        error:
+          $ref: "#/components/schemas/GammaPaymentError"
+
     GammaPaymentError:
       type: object
       description: |
@@ -28433,13 +30308,23 @@ components:
             network's Pro plan); and Gamma's own:
             `insufficient_gamma`: the deposit holds, or held when we spent,
             less gamma than the price.
-            `daily_cap_exceeded`: the deposit's daily spend cap did not allow
-            the price when we spent.
+            `daily_cap_exceeded`: the deposit's daily spend cap does not
+            allow the price yet; it refills over a day, and the payment goes
+            through by itself once it does (`message` says in how long).
             `daily_cap_too_low`: the deposit's daily spend cap is below the
             price, so no spend can pass; raise it to `min_daily_cap_gamma`.
-            `wrong_spender`: the deposit names another spender.
-            `no_deposit`: there was no deposit at the hotkey when we spent.
-            `invalid_amount`: the chain refused the amount.
+            `no_deposit`: there was no deposit at the hotkey when we went to
+            spend.
+            `invalid_amount`: the chain refused the amount or the spend.
+            /pay/gamma/claim and /pay/gamma/claim/challenge:
+            `deposit_hotkey`: the hotkey is one URnetwork assigned; what it
+            spent were URnetwork's own charges, so there is nothing to claim.
+            `nothing_to_claim`: the hotkey has spent nothing at URnetwork's
+            service that is not claimed already.
+            `signature_invalid`: the signature is not the hotkey's signature
+            of the challenge.
+            `claim_expired`: the challenge is older than 15 minutes; ask for
+            a new one.
             `deposit_coldkey_mismatch`: the hotkey's deposit, or the hotkey,
             belongs to another coldkey (the chain's `NonAssociatedColdKey`);
             ask again with `coldkey`.
@@ -28455,6 +30340,6 @@ components:
             `gift_note_has_link`, `gift_daily_limit`, and
             `payment_in_progress` (an earlier gift's Gamma payment is still
             being processed).
-          enum: [invalid_request, asset_unavailable, plan_unavailable, item_unavailable, offer_unavailable, guest_sign_in_required, invalid_email, rate_limited, start_failed, quote_expired, already_subscribed, insufficient_gamma, daily_cap_exceeded, daily_cap_too_low, wrong_spender, no_deposit, invalid_amount, deposit_coldkey_mismatch, mint_too_small, mint_liquidity_exceeded, mint_slippage, gift_sales_closed, invalid_quantity, invalid_recipients, invalid_send_on, message_too_long, gift_note_has_link, gift_daily_limit, payment_in_progress]
+          enum: [invalid_request, asset_unavailable, plan_unavailable, item_unavailable, offer_unavailable, guest_sign_in_required, invalid_email, rate_limited, start_failed, quote_expired, already_subscribed, insufficient_gamma, daily_cap_exceeded, daily_cap_too_low, no_deposit, invalid_amount, deposit_coldkey_mismatch, deposit_hotkey, nothing_to_claim, signature_invalid, claim_expired, mint_too_small, mint_liquidity_exceeded, mint_slippage, gift_sales_closed, invalid_quantity, invalid_recipients, invalid_send_on, message_too_long, gift_note_has_link, gift_daily_limit, payment_in_progress]
         message:
           type: string

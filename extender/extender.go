@@ -24,8 +24,8 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/net/idna"
 
-	quic "github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
+	quic "github.com/urnetwork/quic-go"
+	"github.com/urnetwork/quic-go/http3"
 
 	"google.golang.org/protobuf/proto"
 
@@ -1494,6 +1494,9 @@ func (self *ExtenderServer) serveQuicCarrier(
 	}
 	quicConfig := &quic.Config{
 		MaxIdleTimeout: self.settings.QuicIdleTimeout,
+		// the size every QUIC path carries: quic-go's own 1280 doesn't fit a
+		// path with IPv6's least MTU, and the certificate flight is this size
+		InitialPacketSize: connect.H3InitialPacketByteCount,
 		// accept the version 2 Initial a client past the filters sends first,
 		// and version 1 from an older client (A13)
 		Versions: self.settings.QuicVersionPolicy.Versions(),

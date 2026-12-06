@@ -44,6 +44,7 @@ import (
 // interface IPv4 address and the interface IPv6 /64, the observed width
 // defaults to /64, the rule is open before the first interface read, and a
 // refusal reports no abuse (owner decision, ip_security_local.go).
+// Also rechecks the numeric destination when a provider opens its egress socket.
 const SecurityPolicyRulesGeneration uint64 = 5
 
 // The rules generation a policy enforces:

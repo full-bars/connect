@@ -243,4 +243,162 @@ PATH="$run_dir:$PATH" me=urnet-tools operation=update install_path=/x system_uni
 [ -e "$home/user/urnetwork-update.timer" ] || fail "an update dropped the update timer"
 rm -f "$run_dir/systemctl" "$run_dir/sudo" "$run_dir/id"
 
+# the signed SHA256SUMS check: staged, so a release without one only warns
+awk '/^(pr_err|pr_info|file_sha256|sig_openssl|release_sig_check) \(\)$/ { on=1 } on { print } on && /^}$/ { on=0 }' \
+    "$here/Provider_Install_Linux.sh" > "$run_dir/sig.sh"
+sig_dir="$run_dir/sigtest"
+mkdir -p "$sig_dir/bin"
+echo "provider tarball" > "$sig_dir/urnetwork-provider-v1-linux-amd64.tar.gz"
+# $1 SUMS ('' none), $2 SIG ('' none); prints the status, reasons in $sig_dir/out
+sig_case ()
+{
+    PATH="$sig_dir/bin:$PATH" release_sig_key="${sig_key:-}" release_sig_required=0 \
+        sh -c ". '$run_dir/sig.sh'; release_sig_check '$sig_dir/urnetwork-provider-v1-linux-amd64.tar.gz' urnetwork-provider-v1-linux-amd64.tar.gz '$1' '$2'; echo \$?" 2> "$sig_dir/out"
+}
+[ "$(sig_case "" "")" = 2 ] || fail "a release without SHA256SUMS was not a warning"
+grep -q "warning: the release has no signed SHA256SUMS" "$sig_dir/out" || fail "no warning: $(cat "$sig_dir/out")"
+
+sig_ssl=""
+for c in "$(command -v openssl 2>/dev/null)" /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl; do
+    [ -n "$c" ] && [ -x "$c" ] && "$c" version 2>/dev/null | grep -q '^OpenSSL [3-9]' && "$c" pkeyutl -help 2>&1 | grep -q -- -rawin && { sig_ssl="$c"; break; }
+done
+if [ -z "$sig_ssl" ]; then
+    echo "SKIP signature tests: no OpenSSL 3 with Ed25519 here" >&2
+else
+    # the installer looks for openssl on PATH
+    ln -s "$sig_ssl" "$sig_dir/bin/openssl"
+    "$sig_ssl" genpkey -algorithm ed25519 -out "$sig_dir/key.pem" 2>/dev/null
+    "$sig_ssl" genpkey -algorithm ed25519 -out "$sig_dir/other.pem" 2>/dev/null
+    sig_key="$("$sig_ssl" pkey -in "$sig_dir/key.pem" -pubout -outform DER | tail -c 32 | base64)"
+    sum="$("$sig_ssl" dgst -sha256 "$sig_dir/urnetwork-provider-v1-linux-amd64.tar.gz" | awk '{ print $NF }')"
+    # $1 key, $2 sums content
+    sign_sums ()
+    {
+        printf '%s\n' "$2" > "$sig_dir/SHA256SUMS"
+        "$sig_ssl" pkeyutl -sign -inkey "$1" -rawin -in "$sig_dir/SHA256SUMS" | base64 > "$sig_dir/SHA256SUMS.sig"
+    }
+    other_line="2222222222222222222222222222222222222222222222222222222222222222  urnetwork-provider-v1-linux-arm64.tar.gz"
+    sign_sums "$sig_dir/key.pem" "$other_line
+$sum  urnetwork-provider-v1-linux-amd64.tar.gz"
+    [ "$(sig_case "$sig_dir/SHA256SUMS" "$sig_dir/SHA256SUMS.sig")" = 0 ] || fail "a good signature was refused: $(cat "$sig_dir/out")"
+    # one changed byte in SHA256SUMS after signing
+    sed 's/^2/3/' "$sig_dir/SHA256SUMS" > "$sig_dir/SHA256SUMS.t" && mv "$sig_dir/SHA256SUMS.t" "$sig_dir/SHA256SUMS"
+    [ "$(sig_case "$sig_dir/SHA256SUMS" "$sig_dir/SHA256SUMS.sig")" = 1 ] || fail "a changed SHA256SUMS was accepted"
+    grep -q "signature does not match" "$sig_dir/out" || fail "changed SHA256SUMS reason: $(cat "$sig_dir/out")"
+    sign_sums "$sig_dir/other.pem" "$sum  urnetwork-provider-v1-linux-amd64.tar.gz"
+    [ "$(sig_case "$sig_dir/SHA256SUMS" "$sig_dir/SHA256SUMS.sig")" = 1 ] || fail "another key's signature was accepted"
+    sign_sums "$sig_dir/key.pem" "1111111111111111111111111111111111111111111111111111111111111111  urnetwork-provider-v1-linux-amd64.tar.gz"
+    [ "$(sig_case "$sig_dir/SHA256SUMS" "$sig_dir/SHA256SUMS.sig")" = 1 ] || fail "a tarball with the wrong sha256 was accepted"
+    grep -q "signed SHA256SUMS says 1111" "$sig_dir/out" || fail "wrong sha256 reason: $(cat "$sig_dir/out")"
+    sign_sums "$sig_dir/key.pem" "$other_line"
+    [ "$(sig_case "$sig_dir/SHA256SUMS" "$sig_dir/SHA256SUMS.sig")" = 1 ] || fail "a SHA256SUMS without the tarball was accepted"
+    grep -q "has no sha256 for urnetwork-provider-v1-linux-amd64.tar.gz" "$sig_dir/out" || fail "missing line reason: $(cat "$sig_dir/out")"
+fi
+
+# The installed provider checks both signatures (provider check-release),
+# also where there is no OpenSSL 3; and the script replaces itself only with
+# the release's copy, only when the check passes.
+awk '/^(pr_err|pr_info|file_sha256|sig_openssl|sig_provider|release_sig_check|release_assets|download_quiet|network_fetch|valid_tools_script|script_tools_version|signed_tools_script|prepare_tools_script) \(\)$/ { on=1 } on { print } on && /^}$/ { on=0 }' \
+    "$here/Provider_Install_Linux.sh" > "$run_dir/tools.sh"
+pv_dir="$run_dir/provider"
+mkdir -p "$pv_dir/install/bin" "$pv_dir/bin" "$pv_dir/files" "$pv_dir/work"
+# a fake installed provider: check-release answers with the code in $pv_dir/code
+cat > "$pv_dir/install/bin/urnetwork" <<STUB
+#!/bin/sh
+echo "\$*" >> "$pv_dir/calls"
+[ "\$1" = check-release ] || exit 1
+[ "\$2" = --probe ] && { echo "check-release 1"; exit 0; }
+exit "\$(cat "$pv_dir/code")"
+STUB
+chmod +x "$pv_dir/install/bin/urnetwork"
+# a fake curl: https://dl.test/<name> serves $pv_dir/files/<name>
+cat > "$pv_dir/bin/curl" <<STUB
+#!/bin/sh
+f="$pv_dir/files/\${2##*/}"
+[ -f "\$f" ] || exit 22
+if [ "\${3:-}" = -o ]; then cp "\$f" "\$4"; else cat "\$f"; fi
+STUB
+chmod +x "$pv_dir/bin/curl"
+echo "provider tarball" > "$pv_dir/files/urnetwork-provider-2026.12.4-1-linux-amd64.tar.gz"
+echo "sums" > "$pv_dir/files/SHA256SUMS"
+echo "sig" > "$pv_dir/files/SHA256SUMS.sig"
+echo "sigs" > "$pv_dir/files/SHA256SUMS.sigs"
+
+# $1 the provider's answer; prints release_sig_check's status
+pv_case ()
+{
+    echo "$1" > "$pv_dir/code"
+    : > "$pv_dir/calls"
+    install_path="$pv_dir/install" release_sig_required=0 \
+        sh -c ". '$run_dir/tools.sh'; release_sig_check '$pv_dir/files/urnetwork-provider-2026.12.4-1-linux-amd64.tar.gz' urnetwork-provider-2026.12.4-1-linux-amd64.tar.gz '$pv_dir/files/SHA256SUMS' '$pv_dir/files/SHA256SUMS.sig' '$pv_dir/files/SHA256SUMS.sigs' 2026.12.4-1; echo \$?" 2> "$pv_dir/out"
+}
+[ "$(pv_case 0)" = 0 ] || fail "the installed provider's pass was not taken: $(cat "$pv_dir/out")"
+grep -q -- "--release=2026.12.4-1 .*--sigs=$pv_dir/files/SHA256SUMS.sigs" "$pv_dir/calls" || fail "check-release got: $(cat "$pv_dir/calls")"
+[ "$(pv_case 10)" = 1 ] || fail "the installed provider's refusal was not taken"
+grep -q "refused the download" "$pv_dir/out" || fail "refusal reason: $(cat "$pv_dir/out")"
+[ "$(pv_case 3)" = 2 ] || fail "an unsigned release was not a warning with the provider"
+grep -q "warning: the release has no signed SHA256SUMS" "$pv_dir/out" || fail "unsigned reason: $(cat "$pv_dir/out")"
+# an older provider that exits 0 for any command is not a checker
+cp "$pv_dir/install/bin/urnetwork" "$pv_dir/urnetwork.real"
+printf '#!/bin/sh\necho "\$*" >> "%s/calls"\nexit 0\n' "$pv_dir" > "$pv_dir/install/bin/urnetwork"
+[ "$(pv_case 0)" != 0 ] || fail "an older provider that exits 0 for anything was taken as a checker"
+cp "$pv_dir/urnetwork.real" "$pv_dir/install/bin/urnetwork"
+
+# the script's own update: $1 operation, $2 the provider's answer ('' no
+# provider), $3 whether the release has its copy, $4 script_url ('' default);
+# prints which urnet-tools was picked
+default_url="https://dl.test/Provider_Install_Linux.sh"
+printf '#!/bin/sh\n# urnet-tools -- URnetwork manager script\ntools_version=9\necho release copy\n' > "$pv_dir/release-copy.sh"
+printf '#!/bin/sh\n# urnet-tools -- URnetwork manager script\ntools_version=9\necho main copy\n' > "$pv_dir/files/Provider_Install_Linux.sh"
+printf '#!/bin/sh\n# urnet-tools -- URnetwork manager script\ntools_version=9\necho fork copy\n' > "$pv_dir/files/fork.sh"
+printf '#!/bin/sh\n# urnet-tools -- URnetwork manager script\n. "$FUNCS"\nprepare_tools_script\n' > "$pv_dir/self.sh"
+tools_case ()
+{
+    rm -f "$pv_dir/work/"* "$pv_dir/files/Provider_Install_Linux-2026.12.4-1.sh"
+    assets='{"name": "SHA256SUMS", "browser_download_url": "https://dl.test/SHA256SUMS"}, {"name": "SHA256SUMS.sig", "browser_download_url": "https://dl.test/SHA256SUMS.sig"}, {"name": "SHA256SUMS.sigs", "browser_download_url": "https://dl.test/SHA256SUMS.sigs"}'
+    if [ "$3" = yes ]; then
+        cp "$pv_dir/release-copy.sh" "$pv_dir/files/Provider_Install_Linux-2026.12.4-1.sh"
+        assets="$assets, {\"name\": \"Provider_Install_Linux-2026.12.4-1.sh\", \"browser_download_url\": \"https://dl.test/Provider_Install_Linux-2026.12.4-1.sh\"}"
+    fi
+    printf '{"tag_name": "v2026.12.4-1", "assets": [%s]}' "$assets" > "$pv_dir/release.json"
+    tc_install="$pv_dir/install"
+    if [ -z "$2" ]; then
+        tc_install="$pv_dir/none"
+    else
+        echo "$2" > "$pv_dir/code"
+    fi
+    # no SHA256SUMS.sig without a provider: nothing here can check it
+    [ -n "$2" ] || rm -f "$pv_dir/files/SHA256SUMS.sig"
+    PATH="$pv_dir/bin:$PATH" FUNCS="$run_dir/tools.sh" operation="$1" workdir="$pv_dir/work" \
+        script_url="${4:-$default_url}" default_script_url="$default_url" tools_version=3 \
+        version_to_install=v2026.12.4-1 release_json="$pv_dir/release.json" install_path="$tc_install" \
+        release_sig_required=0 release_sig_key=x \
+        sh "$pv_dir/self.sh" 2> "$pv_dir/out"
+    echo "sig" > "$pv_dir/files/SHA256SUMS.sig"
+    if [ ! -f "$pv_dir/work/tools.sh" ]; then
+        echo none
+    elif grep -q "echo release copy" "$pv_dir/work/tools.sh"; then
+        echo release
+    elif grep -q "echo main copy" "$pv_dir/work/tools.sh"; then
+        echo main
+    elif grep -q "echo fork copy" "$pv_dir/work/tools.sh"; then
+        echo fork
+    else
+        echo self
+    fi
+}
+[ "$(tools_case update 0 yes)" = release ] || fail "a checked release copy was not taken: $(cat "$pv_dir/out")"
+[ "$(tools_case update 10 yes)" = self ] || fail "a copy the check refused replaced the script"
+grep -q "Keeping this urnet-tools; the release's copy was refused" "$pv_dir/out" || fail "refused copy reason: $(cat "$pv_dir/out")"
+[ "$(tools_case update 3 yes)" = self ] || fail "an unsigned copy replaced the script although the provider can check"
+[ "$(tools_case update 0 no)" = self ] || fail "the script was replaced from main although the provider can check"
+grep -q "could not be checked" "$pv_dir/out" || fail "no copy reason: $(cat "$pv_dir/out")"
+# staged: nothing here can check yet, so once, unchecked, with a warning
+[ "$(tools_case update "" yes)" = release ] || fail "the staged update did not take the release copy: $(cat "$pv_dir/out")"
+grep -q "unchecked this once" "$pv_dir/out" || fail "no staged warning: $(cat "$pv_dir/out")"
+[ "$(tools_case update "" no)" = main ] || fail "the staged update without a release copy did not fall back: $(cat "$pv_dir/out")"
+# a URL set by hand is used as before, with a warning
+[ "$(tools_case update 0 yes https://dl.test/fork.sh)" = fork ] || fail "a hand-set URL was not used"
+grep -q "is not signed; using it as set" "$pv_dir/out" || fail "no hand-set warning: $(cat "$pv_dir/out")"
+
 echo "Provider_Install_Linux: OK"

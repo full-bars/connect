@@ -51,7 +51,7 @@ class SpecTest(unittest.TestCase):
         proxy_config = schemas["AuthNetworkClientArgs"]["properties"]["proxy_config"]
         self.assertEqual("boolean", proxy_config["properties"]["unique_exit"]["type"])
         self.assertEqual(
-            ["auto", "manual"],
+            ["auto", "manual", "strict"],
             [o["const"] for o in proxy_config["properties"]["unique_exit_replace"]["oneOf"]],
         )
         result = schemas["AuthNetworkClientResult"]["properties"]
@@ -64,11 +64,11 @@ class SpecTest(unittest.TestCase):
         self.assertEqual("#/components/schemas/ProxyExit", item["properties"]["exit"]["$ref"])
         exit = schemas["ProxyExit"]
         self.assertEqual(
-            {"exit_id", "country_code", "region", "city", "exit_since", "state", "state_reason", "replace_mode"},
+            {"exit_id", "country_code", "region", "city", "exit_since", "state", "state_reason", "replace_mode", "exit_class"},
             set(exit["properties"]),
         )
         self.assertEqual(
-            ["assigned", "replacing", "no_supply"],
+            ["assigned", "replacing", "no_supply", "pending"],
             [o["const"] for o in exit["properties"]["state"]["oneOf"]],
         )
         rotate = self.spec["paths"]["/network/proxy/rotate-exit"]["post"]
@@ -234,6 +234,161 @@ class SpecTest(unittest.TestCase):
         self.assertIn("leaves the code unused", description)
         self.assertIn("never refused here", description)
 
+    def test_hosted_proxy_residential_lock_and_strict_mode(self):
+        # server model/proxy_exit_class_model.go and the unique-exit strict
+        # mode: the values the server enforces, and nothing else
+        schemas = self.spec["components"]["schemas"]
+        proxy_config = schemas["AuthNetworkClientArgs"]["properties"]["proxy_config"]["properties"]
+
+        def consts(node):
+            return [option["const"] for option in node["oneOf"]]
+
+        self.assertEqual(["residential"], consts(proxy_config["exit_class"]))
+        self.assertEqual(["auto", "manual", "strict"], consts(proxy_config["unique_exit_replace"]))
+        self.assertEqual("array", proxy_config["exit_location_ids"]["type"])
+        exit_properties = schemas["ProxyExit"]["properties"]
+        self.assertEqual(["auto", "manual", "strict"], consts(exit_properties["replace_mode"]))
+        self.assertIn("exit_class", exit_properties)
+        reason = " ".join(exit_properties["state_reason"]["description"].split())
+        self.assertIn("`exit_class`", reason)
+        self.assertIn("`ip_changed`", reason)
+        # server model.proxyExitApiState: a strict exit reads pending before
+        # its first confirm, and replacing from the moment it is marked
+        # failing
+        self.assertEqual(["assigned", "replacing", "no_supply", "pending"], consts(exit_properties["state"]))
+        state = " ".join(exit_properties["state"]["description"].split())
+        self.assertIn("`pending`, for a `strict` proxy only", state)
+        self.assertIn("from the moment its exit is marked failing", state)
+        self.assertEqual(["residential"], consts(schemas["FindProviders2Args"]["properties"]["exit_class"]))
+        error = schemas["AuthNetworkClientResult"]["properties"]["error"]["properties"]
+        self.assertEqual("boolean", error["no_residential_supply"]["type"])
+        description = " ".join(self.spec["paths"]["/network/auth-client"]["post"]["description"].split())
+        self.assertIn("Residential-only exits are a UR Pro feature.", description)
+        self.assertIn('unique_exit_replace must be "auto", "manual" or "strict".', description)
+
+    def test_strict_mode_is_described_by_its_checks(self):
+        # server proxy/proxy_unique_exit.go: a strict proxy acts on its
+        # checks, so traffic can leave from a new address until a check finds
+        # it, and through the old exit until the proxy follows a rotate. The
+        # text said that it never sends traffic through another IP, and that
+        # it carries traffic only while its exit reads assigned.
+        #
+        # Since 2026-12-04 (owner: "Fix the wording, then check more often")
+        # the device checks at every poll while the proxy is in use, and once
+        # a minute after 10 minutes without traffic (model
+        # UniqueExitSettings: StrictConfirmInterval 15 s,
+        # StrictQuietConfirmInterval 60 s, StrictInUseWindow 10 minutes). A
+        # poll comes 15 s plus up to a quarter of that after the last one
+        # ends, and the first traffic of a quiet proxy makes the next poll
+        # check. A held exit reopens only when the reason it was held for has
+        # cleared (model strictProxyExitFailure).
+        schemas = self.spec["components"]["schemas"]
+        proxy_config = schemas["AuthNetworkClientArgs"]["properties"]["proxy_config"]["properties"]
+
+        def description(node):
+            return " ".join(node["description"].split())
+
+        replace = description(proxy_config["unique_exit_replace"])
+        # the owner's sentences of 2026-12-04, with the new intervals
+        self.assertIn(
+            "Strict mode checks the exit's address with a request through the "
+            "proxy's own tunnel: every 15 to 20 seconds while the proxy carries "
+            "traffic, and once a minute after 10 minutes without traffic. When "
+            "traffic starts again, the next check comes within about 20 "
+            "seconds. If a check finds a new address or no answer, the proxy "
+            "stops carrying traffic. Until that check, traffic can leave from "
+            "the new address: up to about 20 seconds, or longer if the exit is "
+            "slow to answer.",
+            replace,
+        )
+        self.assertIn(
+            "It starts again on its own only once the reason it stopped has "
+            "cleared and a check finds the same address. Only rotate-exit "
+            "moves it to a new address.",
+            replace,
+        )
+        self.assertIn("which can take much longer", replace)
+        self.assertIn(
+            "After rotate-exit the old exit can still carry traffic until the "
+            "proxy follows, within about 20 seconds.",
+            replace,
+        )
+        rotate = description(self.spec["paths"]["/network/proxy/rotate-exit"]["post"])
+        self.assertIn(
+            "The proxy follows within about 20 seconds, and until then the old "
+            "exit can still carry its traffic.",
+            rotate,
+        )
+        state = description(schemas["ProxyExit"]["properties"]["state"])
+        self.assertIn("after a rotate the old exit can still carry traffic for up to about 20 seconds", state)
+        self.assertIn("only once the reason has cleared and its exit answers again", state)
+        self.assertIn("The proxy follows its state within about 20 seconds", state)
+        exit_class = description(proxy_config["exit_class"])
+        self.assertIn("A held `manual` exit keeps carrying traffic until you rotate it.", exit_class)
+        for text in (replace, rotate, state, exit_class):
+            for claim in (
+                "never sends",
+                "only while",
+                "fails closed",
+                "never a fallback",
+                # the intervals before 2026-12-04
+                "about once a minute",
+                "within a minute or two",
+                "every minute",
+                "for a few seconds",
+            ):
+                self.assertNotIn(claim, text)
+
+    def test_auto_mode_says_when_the_sweep_moves_a_proxy(self):
+        # server model.SweepProxyExits: only the sweep moves an auto proxy. It
+        # runs every 30 s and walks part of the live exits each run, so one
+        # pass over all of them takes about 30 minutes on Main (median 32
+        # minutes on the day before 2026-12-04). A failed verdict or a
+        # collision is replaced at the first pass that finds it. An offline
+        # or unreachable exit is first marked failing, and a later pass
+        # replaces it once ReplacementGrace (120 s) has passed since the mark,
+        # if it is still failing; one that recovered is cleared. The text said
+        # a provider offline for more than 120 seconds was moved, and the last
+        # two reasons at once.
+        schemas = self.spec["components"]["schemas"]
+        proxy_config = schemas["AuthNetworkClientArgs"]["properties"]["proxy_config"]["properties"]
+        replace = " ".join(proxy_config["unique_exit_replace"]["description"].split())
+        self.assertIn("The move is not immediate.", replace)
+        self.assertIn(
+            "A regular pass over every unique exit finds failures and makes the "
+            "moves, and one pass takes about 30 minutes today.",
+            replace,
+        )
+        self.assertIn(
+            "A failed quality check or a shared exit is moved at the first pass "
+            "that finds it. An exit that is offline or not answering is first "
+            "marked as failing. A later pass, at least 120 seconds after that, "
+            "moves it if it is still failing. If it has recovered, the proxy "
+            "keeps it. So a move usually comes within an hour of the failure.",
+            replace,
+        )
+        for claim in ("offline for more than 120 seconds", "at once"):
+            self.assertNotIn(claim, replace)
+
+    def test_find_providers2_refuses_exit_class_as_auth_client_does(self):
+        # server api/handlers findProviders2WithExitClassGate and
+        # model.FindProviders2ExitClassRefusal: a caller not on UR Pro gets a
+        # 200 with error.upgrade_required and no providers, the shape
+        # auth-client refuses a Pro feature in, and only a request with
+        # exit_class reads the credential, so the route stays public
+        schemas = self.spec["components"]["schemas"]
+        error = schemas["FindProviders2Result"]["properties"]["error"]
+        self.assertEqual(["message"], error["required"])
+        self.assertEqual("boolean", error["properties"]["upgrade_required"]["type"])
+        self.assertEqual("string", error["properties"]["message"]["type"])
+        find = self.spec["paths"]["/network/find-providers2"]["post"]
+        self.assertEqual([], find["security"])
+        description = " ".join(find["description"].split())
+        self.assertIn("answered for the caller its `Authorization` header names", description)
+        self.assertIn("No other request reads a credential.", description)
+        self.assertIn("Residential-only exits are a UR Pro feature. Upgrade to UR Pro to use exit_class.", description)
+        self.assertIn("A credential that does not verify is a 401", description)
+
     def test_local_references_resolve(self):
         def visit(value):
             if isinstance(value, dict):
@@ -252,6 +407,95 @@ class SpecTest(unittest.TestCase):
                     visit(child)
 
         visit(self.spec)
+
+    def test_paywall_and_purchase_attempt_events_match_the_server(self):
+        # server model/onboarding_event_paywall_schema.go; the sdk's
+        # client_events_paywall.go and purchase_attempt.go
+        schemas = self.spec["components"]["schemas"]
+        client_event = schemas["ClientEvent"]
+        self.assertIn(
+            {"$ref": "#/components/schemas/ClientEventPaywallShown"},
+            client_event["oneOf"],
+        )
+        self.assertEqual(
+            "#/components/schemas/ClientEventPaywallShown",
+            client_event["discriminator"]["mapping"]["paywall.shown"],
+        )
+        paywall = schemas["ClientEventPaywallShown"]["allOf"][1]["properties"]
+        self.assertEqual("paywall.shown", paywall["name"]["const"])
+        self.assertEqual(["entry_point"], paywall["props"]["required"])
+        self.assertEqual(
+            ["entry_point", "feature", "offer"],
+            sorted(paywall["props"]["properties"]),
+        )
+        self.assertEqual(
+            [
+                "onboarding_plan",
+                "onboarding_offer",
+                "get_pro",
+                "out_of_data",
+                "feature_gate",
+                "payment_failed",
+                "email_link",
+                "other",
+            ],
+            schemas["PaywallEntryPoint"]["enum"],
+        )
+        self.assertEqual(
+            ["client_limit", "proxy_protocol", "unique_exit"],
+            schemas["PaywallFeature"]["enum"],
+        )
+        self.assertEqual("^p_[0-9a-f]{16}$", schemas["PurchaseId"]["pattern"])
+        self.assertEqual(255, schemas["PurchaseStoreRef"]["maxLength"])
+        for name, terminal in (
+            ("ClientEventPurchaseStarted", False),
+            ("ClientEventPurchaseCompleted", True),
+            ("ClientEventPurchaseCancelled", False),
+            ("ClientEventPurchaseFailed", True),
+        ):
+            with self.subTest(name=name):
+                props = schemas[name]["allOf"][1]["properties"]["props"]
+                self.assertEqual(["store"], props["required"])
+                self.assertEqual(
+                    "#/components/schemas/PurchaseId",
+                    props["properties"]["purchase_id"]["$ref"],
+                )
+                self.assertEqual(terminal, "store_ref" in props["properties"])
+
+    def test_card_purchase_report_names_its_invoice(self):
+        # server controller/subscription_verify_stripe_controller.go
+        # (stripeVerifyNamingInvoice); the sdk's PurchaseReportStoreId
+        result = self.spec["components"]["schemas"]["VerifyStorePurchaseResult"]
+        invoice_id = result["properties"]["invoice_id"]
+        self.assertEqual("string", invoice_id["type"])
+        self.assertEqual("^in_[A-Za-z0-9_]+$", invoice_id["pattern"])
+        self.assertEqual(255, invoice_id["maxLength"])
+        self.assertNotIn("invoice_id", result["required"])
+        store_ref = self.spec["components"]["schemas"]["PurchaseStoreRef"]
+        self.assertIn("invoice_id", store_ref["description"])
+
+    def test_client_events_take_the_welcome_offer_decision(self):
+        # server model/onboarding_event_schema.go and the sdk's
+        # client_events_exposure.go: the onboarding's welcome offer decision,
+        # sent in every arm with whether this client shows the offer
+        schemas = self.spec["components"]["schemas"]
+        event = schemas["ClientEvent"]
+        reference = "#/components/schemas/ClientEventOfferScreenEligible"
+        self.assertIn({"$ref": reference}, event["oneOf"])
+        self.assertEqual(reference, event["discriminator"]["mapping"]["offer.screen.eligible"])
+        variant = schemas["ClientEventOfferScreenEligible"]["allOf"][1]
+        self.assertEqual("offer.screen.eligible", variant["properties"]["name"]["const"])
+        props = variant["properties"]["props"]
+        self.assertFalse(props["additionalProperties"])
+        self.assertEqual(["surface", "shows"], props["required"])
+        self.assertEqual(
+            {"surface", "shows", "experiment", "variant"}, set(props["properties"])
+        )
+        self.assertEqual(["intro_step", "final_screen"], props["properties"]["surface"]["enum"])
+        self.assertEqual("boolean", props["properties"]["shows"]["type"])
+        description = " ".join(self.spec["paths"]["/client/events"]["post"]["description"].split())
+        self.assertIn("once per network and surface", description)
+        self.assertIn("urnetwork_onboarding_client_events_total", description)
 
 
 if __name__ == "__main__":

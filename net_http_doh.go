@@ -129,6 +129,11 @@ func DefaultDohSettings() *DohSettings {
 		// closed well inside it, so the server's next fan-out dials anew, and
 		// a server whose path recovers is soon tried first again
 		DohServerStallDemotion: 30 * time.Second,
+		// half of the tunnel resolver's 8s handshake timer (DnsUpgradeSettings.
+		// DohTlsTimeout): a named handshake through a working path has the
+		// server's hello in well under a second, so one that has not after
+		// 4s is a dropped name, and the nameless retry still has as long
+		NamedTlsTimeout: 4 * time.Second,
 		// a pooled connection whose path died is found within 45s while
 		// idle, at a ping every 30s
 		Http2ReadIdleTimeout: 30 * time.Second,
@@ -171,7 +176,8 @@ func dnsTargetCacheEntries(targetByteCount ByteCount, fallback int) int {
 // the remote doh servers are queried as RFC 8484 wire-format (application/dns-message) in a
 // staggered, weighted-random order (see dohClient.queryResult); the first server to return records
 // wins, and a built-in endpoint's policy-filtered response never does (see dohBuiltInEndpoints).
-// each must present an IP-SAN cert when addressed by IP; these do, serving wire-format on :443.
+// a server addressed by ip is dialed under the name its operator serves DoH under, and its
+// certificate verified against that name (DohTlsServerName); these all serve wire-format on :443.
 // https://developers.cloudflare.com/1.1.1.1/encryption/dns-over-https/
 //
 // The defaults are Cloudflare, at both of its addresses (1.1.1.1 and 1.0.0.1, which guards
@@ -180,8 +186,8 @@ func dnsTargetCacheEntries(targetByteCount ByteCount, fallback int) int {
 // 9.9.9.9, Quad9's malware filter, is not among them. The operators interleave, so a list
 // walked in order asks Quad9 second. DNS.SB (xTom GmbH, Düsseldorf) follows them at both of its
 // addresses (owner decision 2026-11-09): it is unfiltered, keeps no query logs, sends no ECS and
-// validates DNSSEC, and its ip-literal DoH certificate names its v4 and v6 addresses (research
-// 2026-11-08). A third operator also means fewer lookups whose two picks both fail on a French
+// validates DNSSEC (research 2026-11-08); it is dialed under its DoH name, whose certificate
+// outlives its address certificate by months (dohOperatorTlsNames). A third operator also means fewer lookups whose two picks both fail on a French
 // exit once Quad9 leaves France on 2026-11-24. None of these lists, nor the regional ones
 // (net_http_doh_regional.go), names Google Public DNS (owner decision 2026-11-08 for user
 // privacy, support inbox 8236) or OpenDNS (it refuses French clients and has left Portugal and
@@ -344,6 +350,16 @@ type DohSettings struct {
 	// fan-out that ends because another server answered demotes nothing.
 	// Zero or negative never demotes.
 	DohServerStallDemotion time.Duration
+	// How long, of TlsTimeout, the handshake under an operator's name may run
+	// before the dial of that server's address retries without a name
+	// (DohTlsServerName): a named handshake that has not had the server's
+	// hello by then ends, and the nameless retry, its tcp dial included, gets
+	// what is left of TlsTimeout, so the two together never outlast it. A
+	// censor that drops a named handshake, rather than resetting it, is met
+	// this way. Zero or negative, or not below TlsTimeout, gives the named
+	// handshake all of TlsTimeout, and only a reset, an end of stream or a
+	// refusal before the server's hello leads to the retry.
+	NamedTlsTimeout time.Duration
 	// The HTTP/2 health check of a DoH connection: with no frame received
 	// for Http2ReadIdleTimeout the client sends a PING, and closes the
 	// connection when no frame answers within Http2PingTimeout, failing its
@@ -452,6 +468,13 @@ type DohSettings struct {
 type DohRoute struct {
 	Local  netip.AddrPort
 	Remote netip.AddrPort
+	// Whether the connection is tls, and then the server name its handshake
+	// carried: the name its operator serves DoH under (DohTlsServerName), or
+	// the url's host name; empty for a connection made without a name, the
+	// nameless retry of a named handshake that ended before the server's
+	// hello, or a server addressed by an ip that no known operator serves.
+	Tls           bool
+	TlsServerName string
 }
 
 func (self *DohSettings) ResolverIp() string {
@@ -490,7 +513,10 @@ type DnsResolverSettings struct {
 	// upstream resolver and must not be dialed by DohCache.
 	DnsUpgradeMaskAddress string `json:"dns_upgrade_mask_address,omitempty"`
 	// DoH server URLs, queried as RFC 8484 wire-format (GET ?dns=<base64url DNS message>,
-	// Accept application/dns-message). Each must present an IP-SAN cert when addressed by IP.
+	// Accept application/dns-message). A url addressed by ip is dialed under the name
+	// its operator serves DoH under, and the certificate verified against that name
+	// (DohTlsServerName); an address no known operator serves, as a user may type,
+	// is verified against the address, which its certificate must then name.
 	RemoteDohUrlsIpv4 []string `json:"remote_doh_urls_ipv4,omitempty"`
 	RemoteDohUrlsIpv6 []string `json:"remote_doh_urls_ipv6,omitempty"`
 	LocalDohUrlsIpv4  []string `json:"local_doh_urls_ipv4,omitempty"`
@@ -533,10 +559,13 @@ func configureDohHttp2Transport(h2tr *http2.Transport, settings *DohSettings) {
 // uses the tun dialer (settings.DialContext); local DoH uses the host dialer.
 // sessionCache holds TLS session tickets so a re-dial resumes instead of paying a
 // full handshake; the owner passes a distinct cache per dial path (see NewDohCache).
-func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction, sessionCache tls.ClientSessionCache) *http.Client {
+// Every https dial makes its own tls handshake, under the name the server's
+// operator serves DoH under (DohTlsServerName): net/http would hand an ip
+// addressed server no name at all, and verify it against the address.
+func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction, sessionCache tls.ClientSessionCache, tlsNameCounts *dohTlsNameCounts) *http.Client {
 	tr := &http.Transport{
-		DialContext:         dialContext,
-		TLSHandshakeTimeout: settings.TlsTimeout,
+		// plain http urls only: every https dial is DialTLSContext's, below
+		DialContext: dialContext,
 		// Request cancellation releases httpSem, but net/http may keep its
 		// reusable dial alive. Bound dialing, handshaking and pooled sockets
 		// per resolver origin in this transport, including those detached dials.
@@ -576,6 +605,106 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 		panic(err)
 	}
 	configureDohHttp2Transport(h2tr, settings)
+	// The tcp dial, then the tls handshake under the server's name
+	// (DohTlsServerName), unless the caller's tls config names one itself.
+	// The config is cloned at each dial, after ConfigureTransports put h2 in
+	// its offer, and the transport takes h2 from the negotiated protocol of
+	// the *tls.Conn returned. The handshake is bounded by TlsTimeout, as the
+	// transport bounds its own (TLSHandshakeTimeout, which a DialTLSContext
+	// replaces); zero or negative leaves it to the dial's context.
+	//
+	// An address that a known operator serves is dialed under the operator's
+	// name first, for NamedTlsTimeout of TlsTimeout. When that handshake ends
+	// before the server's hello, with no certificate seen, the same address is
+	// dialed once more without a name, its certificate verified against the
+	// address, inside what is left of TlsTimeout (net_http_doh_tls_name.go).
+	log := loggerOrDefault(settings.Log)
+	tr.DialTLSContext = func(ctx context.Context, network string, address string) (net.Conn, error) {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			host = address
+		}
+		handshakeCtx := ctx
+		if 0 < settings.TlsTimeout {
+			var handshakeCancel context.CancelFunc
+			handshakeCtx, handshakeCancel = context.WithTimeout(ctx, settings.TlsTimeout)
+			defer handshakeCancel()
+		}
+		// one handshake over conn under serverName, and whether the server's
+		// first record was a ServerHello
+		handshake := func(attemptCtx context.Context, conn net.Conn, serverName string) (*tls.Conn, bool, error) {
+			config := tr.TLSClientConfig.Clone()
+			config.ServerName = serverName
+			watch := &dohServerHelloWatch{Conn: conn}
+			tlsConn := tls.Client(watch, config)
+			if err := tlsConn.HandshakeContext(attemptCtx); err != nil {
+				conn.Close()
+				return nil, watch.serverHello(), err
+			}
+			return tlsConn, true, nil
+		}
+
+		tlsServerName, operatorServed := DohTlsServerName(host)
+		callerServerName := tr.TLSClientConfig.ServerName
+		if callerServerName != "" || !operatorServed || tlsServerName == host {
+			// one handshake: under the caller's name, the url's host name, or
+			// by an address no known operator serves
+			serverName := callerServerName
+			if serverName == "" {
+				serverName = tlsServerName
+			}
+			conn, err := dialContext(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			tlsConn, _, err := handshake(handshakeCtx, conn, serverName)
+			if err != nil {
+				return nil, err
+			}
+			return tlsConn, nil
+		}
+
+		namedCtx := handshakeCtx
+		if 0 < settings.NamedTlsTimeout && (settings.TlsTimeout <= 0 || settings.NamedTlsTimeout < settings.TlsTimeout) {
+			var namedCancel context.CancelFunc
+			namedCtx, namedCancel = context.WithTimeout(handshakeCtx, settings.NamedTlsTimeout)
+			defer namedCancel()
+		}
+		conn, err := dialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		tlsConn, serverHello, namedErr := handshake(namedCtx, conn, tlsServerName)
+		if namedErr == nil {
+			tlsNameCounts.named.Add(1)
+			return tlsConn, nil
+		}
+		// the server answered under the name (a certificate that does not
+		// verify for the name above all), or no time is left: no retry
+		var certificateErr *tls.CertificateVerificationError
+		if serverHello || errors.As(namedErr, &certificateErr) || handshakeCtx.Err() != nil {
+			return nil, namedErr
+		}
+		tlsNameCounts.namelessRetries.Add(1)
+		retryErr := func() error {
+			// the retry's tcp dial is inside the handshake timer too
+			retryConn, err := dialContext(handshakeCtx, network, address)
+			if err != nil {
+				return err
+			}
+			// an address as the server name sends none, and verifies the
+			// certificate against the address
+			tlsConn, _, err = handshake(handshakeCtx, retryConn, host)
+			return err
+		}()
+		if retryErr != nil {
+			log.Infof("[doh]tls %s: the handshake under %s ended before the server's hello (%v), and the retry without a name failed (%v)", host, tlsServerName, namedErr, retryErr)
+			return nil, fmt.Errorf("without a server name, after the handshake under %s ended before the server's hello (%v): %w", tlsServerName, namedErr, retryErr)
+		}
+		tlsNameCounts.nameless.Add(1)
+		log.Infof("[doh]tls %s: the handshake under %s ended before the server's hello (%v); answered without a name", host, tlsServerName, namedErr)
+		return tlsConn, nil
+	}
 	httpClient := &http.Client{
 		Timeout:   settings.RequestTimeout,
 		Transport: tr,
@@ -624,6 +753,10 @@ type DohCache struct {
 	// can reuse the result; tracking both layers prevents such a late dial from
 	// installing an h2 connection after CloseIdleConnections already ran.
 	lifecycle *dohCacheLifecycle
+
+	// the named handshakes of both paths' dials, and their nameless retries
+	// (net_http_doh_tls_name.go)
+	tlsNameCounts *dohTlsNameCounts
 
 	// staleServeCount counts stale answers served under dohStaleServeBound (RFC 8767): each
 	// increment pairs with the per-serve log line in QueryResult. An atomic (not stateLock) so
@@ -710,6 +843,7 @@ type dohFlight struct {
 	blocked       bool
 	capped        bool
 	ttl           uint32
+	server        string
 	ownerCanceled bool
 }
 
@@ -723,6 +857,7 @@ func (self *dohFlight) result() dohLookupResult {
 		blocked:       self.blocked,
 		capped:        self.capped,
 		ttl:           self.ttl,
+		server:        self.server,
 	}
 }
 
@@ -735,6 +870,7 @@ func (self *dohFlight) setResult(result dohLookupResult) dohLookupResult {
 	self.blocked = result.blocked
 	self.capped = result.capped
 	self.ttl = result.ttl
+	self.server = result.server
 	return result
 }
 
@@ -762,6 +898,10 @@ type dohLookupResult struct {
 	// the record set in the cache (its TTL, floored by MinCacheTtl), 0 for
 	// no addresses
 	ttl uint32
+	// the DoH url whose response the fresh resolution took, empty for any
+	// other answer (a cache hit, a stale answer, plain dns) and a failure.
+	// For the mux's lookup log only (UpgradeMux.AddDnsLookupCallback).
+	server string
 }
 
 // The pinned addresses of DnsResolverSettings.DohServerHostAddrs by host, lower
@@ -1011,8 +1151,11 @@ func NewDohCache(settings *DohSettings) *DohCache {
 	// Within a path, resumption saves a handshake round trip on every re-dial.
 	// the remote dials take the owner's dial cap (DohSettings.DohDialCap)
 	remoteDialContext := dohCappedDialContext(settings.DohDialCap, settings.DialContext)
-	httpClient := httpClientWithDialer(settings, lifecycle.dialContext(dohPinnedDialContext(pinnedHostAddrs, onRemotePinned, wrapDohDial(settings.Log, dohRemoteDialPath(settings), remoteDialContext))), tls.NewLRUClientSessionCache(dohTlsSessionCacheCapacity))
-	localHttpClient := httpClientWithDialer(settings, lifecycle.dialContext(dohPinnedDialContext(pinnedHostAddrs, nil, wrapDohDial(settings.Log, dohPathHost, netDialer.DialContext))), tls.NewLRUClientSessionCache(dohTlsSessionCacheCapacity))
+	// one count of the named handshakes and their nameless retries for both
+	// paths (net_http_doh_tls_name.go)
+	tlsNameCounts := &dohTlsNameCounts{}
+	httpClient := httpClientWithDialer(settings, lifecycle.dialContext(dohPinnedDialContext(pinnedHostAddrs, onRemotePinned, wrapDohDial(settings.Log, dohRemoteDialPath(settings), remoteDialContext))), tls.NewLRUClientSessionCache(dohTlsSessionCacheCapacity), tlsNameCounts)
+	localHttpClient := httpClientWithDialer(settings, lifecycle.dialContext(dohPinnedDialContext(pinnedHostAddrs, nil, wrapDohDial(settings.Log, dohPathHost, netDialer.DialContext))), tls.NewLRUClientSessionCache(dohTlsSessionCacheCapacity), tlsNameCounts)
 	// one in-flight-request semaphore and one stats table shared across the remote + local clients,
 	// so the cap bounds the cache's total concurrent DoH requests
 	httpConcurrency := maxConcurrentHttpRequests(settings)
@@ -1070,6 +1213,7 @@ func NewDohCache(settings *DohSettings) *DohCache {
 		inflight:              map[DohKey]*dohFlight{},
 		resolveSem:            make(chan struct{}, maxResolutions),
 		lifecycle:             lifecycle,
+		tlsNameCounts:         tlsNameCounts,
 	}
 }
 
@@ -1874,7 +2018,7 @@ func (self *DohCache) forward(ctx context.Context, qType dnsmessage.Type, domain
 		return dohForwardResult{}
 	}
 	if response, ok := self.cachedForward(qType, domain, time.Now()); ok {
-		return dohForwardResult{response: response, usable: true}
+		return dohForwardResult{response: response, usable: true, cached: true}
 	}
 	now := time.Now()
 	capped := false
@@ -1930,6 +2074,8 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 	loneMiss := false
 	// a DoH miss carried a filtering block's extended dns error
 	blockedMiss := false
+	// the DoH url whose response the resolution took (dohLookupResult.server)
+	server := ""
 	minCacheTtl := self.settings.MinCacheTtl
 	var bootstrapHardExpiration time.Time
 
@@ -1979,6 +2125,9 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 			loneMiss = queryResult.LoneMiss
 			blockedMiss = queryResult.Blocked
 		}
+		if 0 < len(addrExpirations) || cacheMiss {
+			server = queryResult.Server
+		}
 		capped = queryResult.Capped
 	}
 
@@ -1993,6 +2142,9 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 			loneMiss = !cacheMiss && queryResult.LoneMiss
 			cacheMiss = true
 			blockedMiss = blockedMiss || queryResult.Blocked
+		}
+		if 0 < len(addrExpirations) || (server == "" && queryResult.Miss) {
+			server = queryResult.Server
 		}
 	}
 
@@ -2011,7 +2163,10 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 					found = true
 				}
 			}
-			if !found {
+			if found {
+				// plain dns answered, which names no DoH server
+				server = ""
+			} else {
 				cacheMiss = true
 				loneMiss = false
 			}
@@ -2036,7 +2191,10 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 					found = true
 				}
 			}
-			if !found {
+			if found {
+				// plain dns answered, which names no DoH server
+				server = ""
+			} else {
 				cacheMiss = true
 				loneMiss = false
 			}
@@ -2068,6 +2226,8 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 				}
 			}
 			if 0 < len(addrExpirations) {
+				// plain dns answered, which names no DoH server
+				server = ""
 				self.log.Infof("[doh]bootstrap plain dns fallback (%s)\n", q.Domain)
 			}
 		} else if log := self.log.V(2); log.Enabled() {
@@ -2113,6 +2273,9 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 		Time:            now,
 		AddrExpirations: addrExpirations,
 	}
+	if !authoritative {
+		server = ""
+	}
 	return dohLookupResult{
 		addrs:         answer.Addrs(),
 		authoritative: authoritative,
@@ -2120,6 +2283,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 		blocked:       blocked,
 		capped:        capped && !authoritative,
 		ttl:           answer.remainingTtl(now),
+		server:        server,
 	}
 }
 
@@ -2144,6 +2308,7 @@ func DohQueryTxt(ctx context.Context, settings *DohSettings, name string) []stri
 			wrapDohDial(settings.Log, dohRemoteDialPath(settings), settings.DialContext),
 		)),
 		tls.NewLRUClientSessionCache(dohTlsSessionCacheCapacity),
+		&dohTlsNameCounts{},
 	)
 	leadDohUrls := dohLeadUrls(settings)
 	c := &dohClient{
@@ -2185,6 +2350,7 @@ func DohQuery(ctx context.Context, ipVersion int, recordType string, settings *D
 			wrapDohDial(settings.Log, dohRemoteDialPath(settings), settings.DialContext),
 		)),
 		tls.NewLRUClientSessionCache(dohTlsSessionCacheCapacity),
+		&dohTlsNameCounts{},
 	)
 	result := dohQueryWithClient(
 		ctx,
@@ -2327,7 +2493,9 @@ type dohQueryResult struct {
 	// The fan-out reached its cap (DohSettings.DohRequestCap) with neither
 	// records nor a miss: the servers it waited on are stalled.
 	Capped bool
-	// The DoH url that answered, for one server's result.
+	// The DoH url that answered: for one server's result that server, and
+	// for a fan-out's the server whose records won the race, or the first
+	// that reported its Miss.
 	Server string
 	Route  *DohRoute
 }
@@ -2982,6 +3150,10 @@ func (self *dohClient) queryResult(
 				stalls.record(self.stats)
 			}
 			miss := mergedResult.Miss && ctx.Err() == nil
+			missServer := ""
+			if miss {
+				missServer = mergedResult.Server
+			}
 			return &dohQueryResult{
 				AddrTtls: mergedResult.AddrTtls,
 				Txts:     mergedResult.Txts,
@@ -2993,6 +3165,7 @@ func (self *dohClient) queryResult(
 				// our own cap ended an unanswered fan-out
 				Capped: capApplied && !miss && ctx.Err() == nil &&
 					len(mergedResult.AddrTtls) == 0 && len(mergedResult.Txts) == 0,
+				Server: missServer,
 			}
 		case result := <-receiveResults:
 			stalls.completed(result.Server)
@@ -3008,6 +3181,10 @@ func (self *dohClient) queryResult(
 			}
 			if result.Miss {
 				mergedResult.Miss = true
+				// the first source of the miss names it
+				if mergedResult.Server == "" {
+					mergedResult.Server = result.Server
+				}
 				missSources[missSource(result.Server)] = true
 				if !dohEndpointGuarded(result.Server) {
 					builtInMisses = false
@@ -3028,11 +3205,16 @@ func (self *dohClient) queryResult(
 					AddrTtls: mergedResult.AddrTtls,
 					Txts:     mergedResult.Txts,
 					Route:    mergedResult.Route,
+					// the server whose records won the race
+					Server: result.Server,
 				}
 			}
 		}
 	}
 	mergedResult.Miss = len(mergedResult.AddrTtls) == 0 && len(mergedResult.Txts) == 0 && mergedResult.Miss
+	if !mergedResult.Miss {
+		mergedResult.Server = ""
+	}
 	mergedResult.Blocked = mergedResult.Miss && blockedMiss
 	mergedResult.LoneMiss = mergedResult.Miss && len(missSources) == 1 && builtInMisses
 	return mergedResult
@@ -3126,7 +3308,14 @@ func dohRouteForConn(conn net.Conn) *DohRoute {
 	if !localOk || !remoteOk {
 		return nil
 	}
-	return &DohRoute{Local: local, Remote: remote}
+	route := &DohRoute{Local: local, Remote: remote}
+	// a client's state names the server name its hello carried, none for an
+	// address
+	if tlsConn, ok := conn.(*tls.Conn); ok {
+		route.Tls = true
+		route.TlsServerName = tlsConn.ConnectionState().ServerName
+	}
+	return route
 }
 
 // queryWireRawDetailedWithRoute is the route-observing form used for parsed
@@ -3169,7 +3358,8 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 	// (ADBLOCK3RD B7)
 	logUrl := DohUrlForLog(dohUrl)
 
-	request, err := http.NewRequestWithContext(ctx, "GET", requestUrl, nil)
+	// not under the trace of the request whose dial looks the name up
+	request, err := http.NewRequestWithContext(untracedContext(ctx), "GET", requestUrl, nil)
 	if err != nil {
 		var urlError *url.Error
 		if errors.As(err, &urlError) {
@@ -3221,6 +3411,8 @@ type dohForwardResult struct {
 	capped bool
 	// the DoH url that answered, for a usable response
 	server string
+	// the response is a fresh one the cache kept (DohCache.cachedForward)
+	cached bool
 }
 
 // forwardRaw resolves qType for domain across dohUrls (lead servers, then best

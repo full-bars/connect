@@ -23,7 +23,7 @@
 // Each data set carries a version, its generation time in unix seconds, which
 // orders it against network updates (ip_blocker_update.go). With -update-out
 // the run also writes the same data set as the unsigned payload of a network
-// update file; the nightly's publish step signs and publishes it (README.md,
+// update file; the block-list release signs and publishes it (README.md,
 // "Network updates"). For the same inputs, pepper and version, both outputs
 // are byte for byte the same.
 //
@@ -412,8 +412,8 @@ func main() {
 	}
 }
 
-// One data set in the packed form the runtime searches: the
-// bytes of the ip_blocker_block.go constants and of a network update payload.
+// One data set in the packed form the runtime searches: the bytes of the
+// ip_blocker_block.go constants and of a network update payload.
 type packedTables struct {
 	hostBuckets []byte
 	hostData    []byte
@@ -443,8 +443,8 @@ func packTables(keys []uint64, ranges []iprange, ranges6 []ip6range) packedTable
 	}
 }
 
-// Encodes the same data set the emitted source holds as the
-// unsigned payload of a network update file (connect ip_blocker_update.go).
+// Encodes the same data set the emitted source holds as the unsigned payload
+// of a network update file (connect ip_blocker_update.go).
 func updatePayload(version int64, pepper string, keys []uint64, ranges []iprange, ranges6 []ip6range) ([]byte, error) {
 	packed := packTables(keys, ranges, ranges6)
 	return connect.EncodeBlockerUpdatePayload(&connect.BlockerUpdateTables{
@@ -457,8 +457,8 @@ func updatePayload(version int64, pepper string, keys []uint64, ranges []iprange
 	})
 }
 
-// Replaces the payload through a temporary file, so the
-// publish step never reads a partial one.
+// Replaces the payload through a temporary file, so the publish step never
+// reads a partial one.
 func writeUpdatePayload(path string, version int64, pepper string, keys []uint64, ranges []iprange, ranges6 []ip6range) error {
 	payload, err := updatePayload(version, pepper, keys, ranges, ranges6)
 	if err != nil {

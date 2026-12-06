@@ -2,12 +2,13 @@
 // signing key, and makes that key (connect blocker/README.md, "Network
 // updates").
 //
-// The nightly's publish step signs the payload the generator wrote
-// (go run ./blocker -update-out ...):
+// A payload the generator wrote (go run ./blocker -update-out ...) is signed
+// by hand with:
 //
 //	go run ./blocker/sign -key <private key file> -in <payload> -out <signed file>
 //
-// The owner makes the key pair once, on the build host:
+// The block-list release signs the same way in its own code. A key pair is
+// made once with:
 //
 //	go run ./blocker/sign -generate-key <private key file>
 //
@@ -61,8 +62,8 @@ func main() {
 	}
 }
 
-// Writes a new private key to a new file only its owner can read,
-// and prints the public key line to commit.
+// Writes a new private key to a new file only its owner can read, and prints
+// the public key line to commit.
 func generate(path string, stdout io.Writer) error {
 	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -103,8 +104,8 @@ func writePublicKeyLine(stdout io.Writer, publicKey ed25519.PublicKey) error {
 	return err
 }
 
-// Signs the payload and checks the signed file as the apps will: it must
-// parse and verify under the key's public half. When the apps trust keys
+// Signs the payload and checks the signed file as the apps will: it must parse
+// and verify under the key's public half. When the apps trust keys
 // (trustedKeys, the production key compiled into connect), the signing key
 // must be one of them; a file no app would accept is never written.
 func sign(keyFile string, in string, out string, trustedKeys []ed25519.PublicKey, stdout io.Writer) error {
@@ -148,8 +149,7 @@ func sign(keyFile string, in string, out string, trustedKeys []ed25519.PublicKey
 	return err
 }
 
-// Reads an Ed25519 PKCS#8 PEM key from a file that only its
-// owner can read.
+// Reads an Ed25519 PKCS#8 PEM key from a file that only its owner can read.
 func readPrivateKey(keyFile string) (ed25519.PrivateKey, error) {
 	if keyFile == "" {
 		return nil, errors.New("-key is required")

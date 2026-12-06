@@ -102,7 +102,15 @@ func DefaultConnectSettings() *ConnectSettings {
 		ControlFamilyFirstHandshakeTimeout: 8 * time.Second,
 		ControlFamilyRetryReserve:          5 * time.Second,
 
+		AbortedDialRedialCount:   1,
+		AbortedDialRedialTimeout: 2 * time.Second,
+
 		QuicVersionPolicy: QuicVersionPolicyPreferV2,
+
+		ExtenderDnsRaceStagger:      1 * time.Second,
+		ExtenderDnsRaceStallTimeout: 2 * time.Second,
+
+		DialPreferenceTimeout: 1 * time.Second,
 
 		TlsConfig:                 tlsConfig,
 		TlsClientHelloFingerprint: TlsClientHelloFingerprintChrome,
@@ -177,10 +185,43 @@ type ConnectSettings struct {
 	// <= 0 disables the bound.
 	ControlFamilyRetryReserve time.Duration
 
+	// How many times a control dial, the tls dial of an api request or of a
+	// platform transport, that this host aborted ("software caused connection
+	// abort", ECONNABORTED) is dialed again (control_dial_abort.go). A phone
+	// aborts the app's sockets as its vpn is established or torn down; the
+	// abort says nothing about the destination, and the dial used to fail its
+	// request outright. One: a second abort in a row is the dial's answer.
+	// Non-positive dials nothing again.
+	AbortedDialRedialCount int
+	// How long a control dial this host aborted waits before it is dialed
+	// again, so the redial goes out once the vpn is up, over the routing it
+	// left. Two seconds: in the field each abort came within two seconds of
+	// the vpn's establish. Non-positive dials again at once.
+	AbortedDialRedialTimeout time.Duration
+
 	// The QUIC versions the extender udp and dns carriers and the alt api
 	// dialers offer (A13, net_quic_version.go). The zero value and an unknown
 	// value offer version 2 first with version 1 behind it.
 	QuicVersionPolicy QuicVersionPolicy
+
+	// ExtenderDnsRaceStagger is the delay between the ports one dial of an
+	// extender's dns carrier races, 53 and 4053 in the order the extender's
+	// record gives (EXTENDER.md L2, net_extender_dns_ports.go): the next port
+	// launches one stagger after the last launch, beside the attempts out,
+	// when the memory budget admits its claim. One second, as alt's whodis
+	// races take (quic_dial_race.go): a dns carried handshake and the
+	// extender's answer take about 0.2 to 1 s, so a healthy dial on the first
+	// port is done before the next port is tried. A port the budget refuses
+	// at the stagger never ends an attempt that is hearing from the extender.
+	// Non-positive launches every port the budget admits at once.
+	ExtenderDnsRaceStagger time.Duration
+	// ExtenderDnsRaceStallTimeout is how long an attempt of that race may hear
+	// nothing from the extender before it gives up its claim to a port the
+	// budget refused. Two seconds: a healthy attempt hears the extender within
+	// a round trip of its ClientHello and then every few paced responses, so
+	// only a blackholed port stays silent that long. Non-positive never ends
+	// an attempt for its silence: a refused port waits for an attempt to fail.
+	ExtenderDnsRaceStallTimeout time.Duration
 
 	// WebRtcExtenderCarrier, when set, is the dial side of the peer-to-peer
 	// webrtc extender carrier (EXTENDER.md S, net_extender_webrtc.go): it
@@ -202,10 +243,27 @@ type ConnectSettings struct {
 	// and alt dialers, DoH and the streaming post keep their own hellos.
 	TlsClientHelloFingerprint string
 
+	// Holds the dials to its hosts, the platform's own servers, to a hybrid key
+	// exchange (net_key_exchange.go). Nil, the default, holds none: the owner of
+	// a network space sets it for the names of a platform that has the hybrid.
+	KeyExchangePolicy *KeyExchangePolicy
+
 	ProxySettings *ProxySettings
 	Resolver      *net.Resolver
 
 	DialContextSettings *DialContextSettings
+
+	// When set, names addresses that a stream dial of a host tries before it
+	// resolves the name (net_dial_preference.go): a process that runs beside
+	// a platform service prefers its own host's address of it. Nil, which
+	// every app is, resolves every name.
+	DialPreference DialPreference
+	// How long a preferred address may take to connect before the dial
+	// resolves the name. One second by default: a preferred address is on the
+	// dialing host, where a connect takes well under a millisecond, so only
+	// one that drops the dial reaches it. Non-positive leaves the dial's own
+	// bounds.
+	DialPreferenceTimeout time.Duration
 
 	// DialNetworkHook, when set, is called at the top of DialContext with the
 	// network string this dial will actually use -- AFTER controlDialNetwork
@@ -295,7 +353,7 @@ func (self *ConnectSettings) DialContext(ctx context.Context, network string, ad
 	if moveOverride != nil {
 		noteMoveDialOverrideUsed(ctx)
 		conn, err = moveOverride.dialTargets(ctx, network, addr, dialContext)
-	} else {
+	} else if conn = self.dialPreferred(ctx, network, addr, dialContext); conn == nil {
 		conn, err = dialContext(ctx, network, addr)
 	}
 	if log := loggerOrDefault(self.Log).V(2); log.Enabled() {
