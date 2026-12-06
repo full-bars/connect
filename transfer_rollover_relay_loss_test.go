@@ -193,8 +193,12 @@ func exerciseRolloverRelayLoss(t *testing.T, loss rolloverRelayLoss, messageCoun
 			at   time.Time
 		}
 		var workers sync.WaitGroup
+		// Each relay's queue. Teardown drains them after the workers stop, so a
+		// frame still in transit is returned to the message pool.
+		var lines []chan delayed
 		relay := func(in <-chan []byte, out chan<- []byte, forward bool) {
 			line := make(chan delayed, 8192)
+			lines = append(lines, line)
 			workers.Add(2)
 			go func() {
 				defer workers.Done()
@@ -282,6 +286,11 @@ func exerciseRolloverRelayLoss(t *testing.T, loss rolloverRelayLoss, messageCoun
 		defer func() {
 			cancel()
 			workers.Wait()
+			for _, line := range lines {
+				for len(line) != 0 {
+					MessagePoolReturn((<-line).wire)
+				}
+			}
 			owner, release := context.WithTimeout(context.Background(), 5*time.Second)
 			defer release()
 			for _, client := range []*Client{sender, receiver} {
