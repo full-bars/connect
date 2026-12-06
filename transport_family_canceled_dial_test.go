@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"testing"
+
+	quic "github.com/urnetwork/quic-go"
 )
 
 // A canceled dial is local (a racing transport, a closing window), not evidence
@@ -20,8 +23,11 @@ func TestIsCanceledDial(t *testing.T) {
 		{"nil", nil, false},
 		{"context canceled", context.Canceled, true},
 		{"wrapped context canceled", fmt.Errorf("dial: %w", context.Canceled), true},
-		{"runtime poller spelling", errors.New("h3 through proxy 48.44.151.46:6831: dial tcp 48.44.151.46:6831: operation was canceled"), true},
-		{"british spelling", errors.New("connection cancelled"), true},
+		{"wrapped runtime poller cancel", fmt.Errorf("h3 through proxy: %w", &net.OpError{Op: "dial", Net: "tcp", Err: context.Canceled}), true},
+		// Text is not evidence. A peer can put "canceled" in its own reset or close text.
+		{"flat text spelling stays backend evidence", errors.New("connection cancelled"), false},
+		{"remote stream reset stays backend evidence", &quic.StreamError{StreamID: 0, ErrorCode: 1, Remote: true}, false},
+		{"remote application close stays backend evidence", &quic.ApplicationError{Remote: true, ErrorCode: 1, ErrorMessage: "request canceled"}, false},
 		{"timeout stays backend evidence", errors.New("Timeout."), false},
 		{"refused stays backend evidence", errors.New("dial tcp 1.2.3.4:443: connect: connection refused"), false},
 		{"dns stays backend evidence", errors.New("dial tcp: lookup connect.example: no such host"), false},

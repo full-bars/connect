@@ -1084,14 +1084,7 @@ func (self *PlatformTransport) withinNoRouteHoldGrace() bool {
 // differently by layer (context gives "context canceled", the runtime poller
 // gives "operation was canceled"), so the typed check is not enough on its own.
 func isCanceledDial(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, context.Canceled) {
-		return true
-	}
-	message := strings.ToLower(err.Error())
-	return strings.Contains(message, "canceled") || strings.Contains(message, "cancelled")
+	return err != nil && errors.Is(err, context.Canceled)
 }
 
 // dialRetryAfter is the wait after a failed dial before the loop tries again.
