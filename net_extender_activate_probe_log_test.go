@@ -92,7 +92,7 @@ func TestExtenderActivatorLogsTheProbeStepsOfARefusal(t *testing.T) {
 				"🌉 [extender]activate v4 probe stopped at forward on port 443: timeout after 500ms with 500ms of the budget left when it started\n",
 			},
 			expectedUpstream: []string{
-				"[extender]activate v4 probe = tcp:443 ok after 9.5s (10s left), forward:443 timeout after 500ms (500ms left)\n",
+				"🌉 [extender]activate v4 probe = tcp:443 ok after 9.5s (10s left), forward:443 timeout after 500ms (500ms left)\n",
 			},
 		},
 		{
@@ -123,7 +123,7 @@ func TestExtenderActivatorLogsTheProbeStepsOfARefusal(t *testing.T) {
 			if strings.Join(probeForkLines, "") != strings.Join(c.expectedFork, "") {
 				t.Fatalf("fork probe lines = %q, expected %q", probeForkLines, c.expectedFork)
 			}
-			probeUpstreamLines := log.linesWithPrefix("[extender]activate v4 probe = ")
+			probeUpstreamLines := log.linesWithPrefix("🌉 [extender]activate v4 probe = ")
 			if strings.Join(probeUpstreamLines, "") != strings.Join(c.expectedUpstream, "") {
 				t.Fatalf("upstream probe lines = %q, expected %q", probeUpstreamLines, c.expectedUpstream)
 			}
@@ -149,7 +149,7 @@ func TestExtenderActivatorLogsTheCarriersAnActivationLeftOut(t *testing.T) {
 				"🌉⚠️ [extender] IPv4 is active, but the platform left out udp 443 (quic) after its probes. Check the host firewall and any cloud security group; the next renewal will retry. Probe details: quic:443 after 6.4s (6.4s left): no answer\n",
 			},
 			expectedUpstream: []string{
-				"[extender]activate v4 left out = quic:443 after 6.4s (6.4s left): no answer\n",
+				"🌉 [extender]activate v4 left out = quic:443 after 6.4s (6.4s left): no answer\n",
 			},
 		},
 		{
@@ -160,7 +160,7 @@ func TestExtenderActivatorLogsTheCarriersAnActivationLeftOut(t *testing.T) {
 			},
 			expected: []string{"🌉⚠️ [extender] IPv4 is active, but the platform left out udp 443 (quic), udp 4053 (dns) after its probes. Check the host firewall and any cloud security group; the next renewal will retry. Probe details: quic:443 after 0s (0s left): no answer; dns:4053 after 0s (0s left): no answer\n"},
 			expectedUpstream: []string{
-				"[extender]activate v4 left out = quic:443 after 0s (0s left): no answer; dns:4053 after 0s (0s left): no answer\n",
+				"🌉 [extender]activate v4 left out = quic:443 after 0s (0s left): no answer; dns:4053 after 0s (0s left): no answer\n",
 			},
 		},
 		{
@@ -182,7 +182,7 @@ func TestExtenderActivatorLogsTheCarriersAnActivationLeftOut(t *testing.T) {
 			},
 			expected: []string{"🌉⚠️ [extender] IPv4 is active, but the platform left out udp 53 (dns) after its probes. Check the host firewall and any cloud security group; the next renewal will retry. Probe details: dns:53 after 0s (0s left): failed example.org\n"},
 			expectedUpstream: []string{
-				"[extender]activate v4 left out = dns:53 after 0s (0s left): failed\nhttps://example.org/path?token=secret\n",
+				"🌉 [extender]activate v4 left out = dns:53 after 0s (0s left): failed\nhttps://example.org/path?token=secret\n",
 			},
 		},
 	} {
@@ -207,7 +207,7 @@ func TestExtenderActivatorLogsTheCarriersAnActivationLeftOut(t *testing.T) {
 				t.Fatalf("left out fork lines = %q, expected %q", leftOutForkLines, c.expected)
 			}
 			if c.expectedUpstream != nil {
-				leftOutUpstreamLines := log.linesWithPrefix("[extender]activate v4 left out = ")
+				leftOutUpstreamLines := log.linesWithPrefix("🌉 [extender]activate v4 left out = ")
 				if strings.Join(leftOutUpstreamLines, "") != strings.Join(c.expectedUpstream, "") {
 					t.Fatalf("left out upstream lines = %q, expected %q", leftOutUpstreamLines, c.expectedUpstream)
 				}
@@ -296,8 +296,8 @@ func TestExtenderActivatorLogsCarrierTimingPresenceFromJson(t *testing.T) {
 		if family := fixture.activator.Status().Family(4); family == nil || !family.Activated || family.LastRefused || family.LastError != "" {
 			t.Fatalf("%s: activation status = %+v, expected a success", c.name, family)
 		}
-		expectedLines = append(expectedLines, "[extender]activate v4 left out = quic:443"+c.timingText+": context deadline exceeded\n")
-		lines := log.linesWithPrefix("[extender]activate v4 left out = ")
+		expectedLines = append(expectedLines, "🌉 [extender]activate v4 left out = quic:443"+c.timingText+": context deadline exceeded\n")
+		lines := log.linesWithPrefix("🌉 [extender]activate v4 left out = ")
 		if strings.Join(lines, "") != strings.Join(expectedLines, "") {
 			t.Fatalf("%s: left out lines = %q, expected %q", c.name, lines, expectedLines)
 		}
@@ -371,4 +371,3 @@ func TestExtenderActivateCarrierRefusalKeepsGoValuesAndJson(t *testing.T) {
 		}
 	}
 }
-

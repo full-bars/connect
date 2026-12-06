@@ -2208,7 +2208,7 @@ func (self *ExtenderActivator) activateUrl(
 		// spent nothing, so the same post goes again at once without the
 		// carrier, and no later post names it
 		self.webRtcUnknown.Store(true)
-		self.log.Infof("[extender]activate v%d: the operator predates the webrtc carrier, posting without it\n", ipVersion)
+		self.log.Infof("🌉 [extender]activate v%d: the operator predates the webrtc carrier, posting without it\n", ipVersion)
 		withoutWebRtc := extenderActivateWithoutWebRtc(carriers)
 		if message := extenderActivateCarrierFailure(withoutWebRtc); message != "" {
 			self.recordCarrierHeld(ipVersion, now, message)
@@ -2238,7 +2238,7 @@ func (self *ExtenderActivator) activateUrl(
 		// Silent from an operator that predates probe_steps.
 		self.logProbeSteps(ipVersion, result.ProbeSteps)
 		if 0 < len(result.ProbeSteps) {
-			self.log.Infof("[extender]activate v%d probe = %s\n", ipVersion, extenderActivateProbeStepsText(result.ProbeSteps))
+			self.log.Infof("🌉 [extender]activate v%d probe = %s\n", ipVersion, extenderActivateProbeStepsText(result.ProbeSteps))
 		}
 		self.recordFailure(ipVersion, now, message, true, duration)
 		if self.settings.OnRefused != nil {
@@ -2291,7 +2291,7 @@ func (self *ExtenderActivator) activateUrl(
 		self.log.Infof("🌉⚠️ [extender] %s is active, but the platform left out %s after its probes. Check the host firewall and any cloud security group; the next renewal will retry. Probe details: %s\n", extenderFamilyName(ipVersion), strings.Join(leftOut, ", "), activationLogText(text, jwt, apiUrl))
 		// an optional carrier the probe left out is not published, and the
 		// activation passing says nothing of it (C2a, connect#230)
-		self.log.Infof("[extender]activate v%d left out = %s\n", ipVersion, text)
+		self.log.Infof("🌉 [extender]activate v%d left out = %s\n", ipVersion, text)
 	}
 	if self.settings.OnActivated != nil {
 		self.settings.OnActivated(ipVersion, result)

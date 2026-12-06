@@ -1428,7 +1428,7 @@ func (self *ExtenderDirectory) RecordFailure(ip netip.Addr, connectMode Extender
 	}
 	if connectMode == ExtenderConnectModeWebRtc && self.addressServesSocketCarrierWithLock(address) {
 		if self.log.V(2).Enabled() {
-			self.log.Infof("[extender]failure %s %s held against no socket carrier\n", ip, connectMode)
+			self.log.Infof("🌉 [extender]failure %s %s held against no socket carrier\n", ip, connectMode)
 		}
 		return
 	}
@@ -1660,7 +1660,7 @@ func (self *ExtenderDirectory) SetLocationHint(
 		self.changedWithLock()
 	}()
 	if platformChanged {
-		self.log.Infof("[extender]platform location (operator)\n")
+		self.log.Infof("🌉 [extender]platform location (operator)\n")
 	}
 	return changed
 }
@@ -3679,7 +3679,7 @@ func (self *ExtenderDirectory) load() {
 		}
 		storePlatformHint := &extenderDirectoryStorePlatformHint{}
 		if err := json.Unmarshal(state.PlatformHint, storePlatformHint); err != nil {
-			self.log.Infof("[extender]directory platform load err = %s\n", err)
+			self.log.Infof("🌉 [extender]directory platform load err = %s\n", err)
 			return
 		}
 		if storePlatformHint.Version != extenderDirectoryStorePlatformHintVersion {
