@@ -624,9 +624,11 @@ func (self *dmcaDetector) flowTracked() {
 // so tests can drive it deterministically.
 func (self *dmcaDetector) scanOnce() {
 	dmcaIdleScanRunsTotal.Add(1)
-	scanStart := time.Now()
-	self.evictIdle(scanStart)
-	dmcaIdleScanLastNanos.Store(int64(time.Since(scanStart)))
+	// the eviction reads the settings clock, the same one touches and the
+	// run loop use; the duration metric stays on the wall clock
+	wallStart := time.Now()
+	self.evictIdle(self.now())
+	dmcaIdleScanLastNanos.Store(int64(time.Since(wallStart)))
 }
 
 // evictIdle drops every flow whose last activity is older than FlowTtl.
