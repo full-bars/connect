@@ -164,6 +164,14 @@ func TestDnsClientServesNextResponseAfterRefusal(t *testing.T) {
 	defer client.Close()
 	server := network.listen(dnsCarrierTestAddr("192.0.2.2", 53))
 	defer server.Close()
+	empty := dnsmessage.Message{Header: dnsmessage.Header{Response: true}}
+	short, err := empty.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = server.WriteTo(short, conn.addr); err != nil {
+		t.Fatal(err)
+	}
 
 	decoyHeader := dnsCarrierTestHeader(99, 1, 0)
 	decoyPayload := append(append([]byte(nil), decoyHeader[:]...), []byte("refused response")...)
@@ -211,7 +219,6 @@ func TestDnsClientServesNextResponseAfterRefusal(t *testing.T) {
 	if _, err = server.WriteTo(wireCrlf, conn.addr); err != nil {
 		t.Fatal(err)
 	}
-
 	h := dnsCarrierTestHeader(12, 1, 0)
 	body := []byte("next client response")
 	_, wire, err := encodeDnsResponse(7, h, h, body, [1024]byte{}, tld, true)

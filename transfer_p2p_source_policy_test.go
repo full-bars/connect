@@ -124,66 +124,11 @@ func expectNoDelivery(t *testing.T, delivered chan string) {
 	}
 }
 
-// A third party frame on a bound lane reaches the receive path in count mode,
-// decodes and is counted as decoded. This is what a legitimate multihop frame
-// looks like at its final destination.
-func TestP2PSourceMismatchDecodedInCountMode(t *testing.T) {
-	setSourcePolicy(t, "count", true)
-	peer := NewId()
-	client, route := newSourcePolicyClient(t, TransportTypeP2p, peer, 2)
-	delivered := deliverContent(client)
-	third := NewId()
-	client.ContractManager().AddNoContractPeer(third)
-
-	route <- forgeBarrierFrame(t, third, client.ClientId(), "relayed")
-
-	expectDelivery(t, delivered, "relayed")
-	waitP2PSourceStats(t, client, func(stats ClientReceiveStatsSnapshot) bool {
-		return stats.SourceMismatchDecodedCount == 1
-	}, "one decoded mismatch")
-	if stats := client.ReceiveStats(); stats.SourceMismatchCount != 1 ||
-		stats.SourceMismatchRejectedCount != 0 ||
-		stats.SourceMismatchDroppedCount != 0 {
-		t.Fatalf("unexpected stats: %+v", stats)
-	}
-}
-
-// A third party frame on a bound lane that cannot be decrypted is counted as
-// rejected. A frame cannot hold a session it has no key for, so this is the
-// spoofing signal.
-func TestP2PSourceMismatchRejectedInCountMode(t *testing.T) {
-	setSourcePolicy(t, "count", true)
-	peer := NewId()
-	client, route := newSourcePolicyClient(t, TransportTypeP2p, peer, 2)
-	third := NewId()
-	sessionRole := protocol.SequenceRole_SequenceRoleClient
-	sealed, err := proto.Marshal(&protocol.TransferFrame{
-		TransferPath:           TransferPath{SourceId: third, DestinationId: client.ClientId()}.ToProtobuf(),
-		EncryptedTransferFrame: make([]byte, 32),
-		SessionRole:            &sessionRole,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	route <- sealed
-
-	waitP2PSourceStats(t, client, func(stats ClientReceiveStatsSnapshot) bool {
-		return stats.SourceMismatchRejectedCount == 1
-	}, "one rejected mismatch")
-	if stats := client.ReceiveStats(); stats.SourceMismatchDecodedCount != 0 || stats.SourceMismatchCount != 1 {
-		t.Fatalf("unexpected stats: %+v", stats)
-	}
-}
-
-// A mismatched frame addressed to another destination is handed to a forward
-// callback and leaves this client. This client neither decoded nor dropped it,
-// so it records no mismatch outcome: the frame was not evidence about traffic
-// this client accepted. With no callback the frame is discarded and counted
-// dropped.
+// Under the strict rule, a mismatched source on a bound P2P lane is dropped
+// before destination routing or forwarding, whether or not a forward callback
+// is installed.
 func TestP2PSourceMismatchAddressedElsewhere(t *testing.T) {
-	t.Run("forwarded by callback", func(t *testing.T) {
-		setSourcePolicy(t, "count", true)
+	t.Run("dropped even with forward callback", func(t *testing.T) {
 		peer := NewId()
 		client, route := newSourcePolicyClient(t, TransportTypeP2p, peer, 2)
 		forwarded := make(chan TransferPath, 2)
@@ -195,26 +140,17 @@ func TestP2PSourceMismatchAddressedElsewhere(t *testing.T) {
 
 		route <- forgeBarrierFrame(t, third, destination, "transit")
 
+		waitP2PSourceStats(t, client, func(stats ClientReceiveStatsSnapshot) bool {
+			return stats.ForgedSourceDropCount == 1
+		}, "one forged drop")
 		select {
 		case path := <-forwarded:
-			if path.SourceId != third || path.DestinationId != destination {
-				t.Fatalf("forwarded %v -> %v", path.SourceId, path.DestinationId)
-			}
-		case <-time.After(10 * time.Second):
-			t.Fatal("frame not forwarded")
-		}
-		// give the receive loop a moment to reach the policy check
-		time.Sleep(100 * time.Millisecond)
-		if stats := client.ReceiveStats(); stats.SourceMismatchCount != 0 ||
-			stats.SourceMismatchDecodedCount != 0 ||
-			stats.SourceMismatchRejectedCount != 0 ||
-			stats.SourceMismatchDroppedCount != 0 {
-			t.Fatalf("forwarded frame recorded an outcome it did not have: %+v", stats)
+			t.Fatalf("unexpectedly forwarded %v -> %v", path.SourceId, path.DestinationId)
+		case <-time.After(250 * time.Millisecond):
 		}
 	})
 
-	t.Run("discarded without a callback", func(t *testing.T) {
-		setSourcePolicy(t, "count", true)
+	t.Run("dropped without forward callback", func(t *testing.T) {
 		peer := NewId()
 		client, route := newSourcePolicyClient(t, TransportTypeP2p, peer, 2)
 		third := NewId()
@@ -222,15 +158,14 @@ func TestP2PSourceMismatchAddressedElsewhere(t *testing.T) {
 		route <- forgeBarrierFrame(t, third, NewId(), "transit")
 
 		waitP2PSourceStats(t, client, func(stats ClientReceiveStatsSnapshot) bool {
-			return stats.SourceMismatchDroppedCount == 1
-		}, "one dropped mismatch")
+			return stats.ForgedSourceDropCount == 1
+		}, "one forged drop")
 	})
 }
 
-// Drop mode is the strict rule: the mismatching frame does not reach the
-// receive path and is counted as dropped.
+// Under the strict rule, a mismatching frame on a bound P2P lane does not
+// reach the receive path and is counted in ForgedSourceDropCount.
 func TestP2PSourceMismatchDroppedInDropMode(t *testing.T) {
-	setSourcePolicy(t, "drop", true)
 	peer := NewId()
 	client, route := newSourcePolicyClient(t, TransportTypeP2p, peer, 2)
 	delivered := deliverContent(client)
@@ -240,89 +175,9 @@ func TestP2PSourceMismatchDroppedInDropMode(t *testing.T) {
 	route <- forgeBarrierFrame(t, third, client.ClientId(), "dropped")
 
 	waitP2PSourceStats(t, client, func(stats ClientReceiveStatsSnapshot) bool {
-		return stats.SourceMismatchDroppedCount == 1
-	}, "one dropped mismatch")
+		return stats.ForgedSourceDropCount == 1
+	}, "one forged drop")
 	expectNoDelivery(t, delivered)
-	if stats := client.ReceiveStats(); stats.SourceMismatchCount != 1 || stats.SourceMismatchDecodedCount != 0 {
-		t.Fatalf("unexpected stats: %+v", stats)
-	}
-}
-
-// Off mode delivers the frame and counts nothing.
-func TestP2PSourceBindingOffCountsNothing(t *testing.T) {
-	setSourcePolicy(t, "off", true)
-	peer := NewId()
-	client, route := newSourcePolicyClient(t, TransportTypeP2p, peer, 2)
-	delivered := deliverContent(client)
-	third := NewId()
-	client.ContractManager().AddNoContractPeer(third)
-
-	route <- forgeBarrierFrame(t, third, client.ClientId(), "unmeasured")
-
-	expectDelivery(t, delivered, "unmeasured")
-	if stats := client.ReceiveStats(); stats.SourceMismatchCount != 0 {
-		t.Fatalf("mismatches counted while off: %+v", stats)
-	}
-}
-
-// The enforced half counts a platform-named frame and a self-named frame
-// under their own kinds, and drops both in every binding mode.
-func TestP2PForgedSourceDropsByKind(t *testing.T) {
-	for _, mode := range []string{"off", "count", "drop"} {
-		t.Run(mode, func(t *testing.T) {
-			setSourcePolicy(t, mode, true)
-			peer := NewId()
-			client, route := newSourcePolicyClient(t, TransportTypeP2p, peer, 4)
-			delivered := deliverContent(client)
-
-			route <- forgeBarrierFrame(t, ControlId, client.ClientId(), "platform")
-			route <- forgeBarrierFrame(t, client.ClientId(), client.ClientId(), "self")
-
-			waitP2PSourceStats(t, client, func(stats ClientReceiveStatsSnapshot) bool {
-				return stats.ForgedSourceDropCount == 2
-			}, "two forged drops")
-			if stats := client.ReceiveStats(); stats.ForgedSourcePlatformDropCount != 1 ||
-				stats.ForgedSourceSelfDropCount != 1 {
-				t.Fatalf("unexpected kinds: %+v", stats)
-			}
-			expectNoDelivery(t, delivered)
-		})
-	}
-}
-
-// The kill switch turns off the enforced half only. A platform-named frame is
-// then delivered, and the measured half keeps counting.
-func TestP2PForgedSourceDropKillSwitch(t *testing.T) {
-	setSourcePolicy(t, "count", false)
-	peer := NewId()
-	client, route := newSourcePolicyClient(t, TransportTypeP2p, peer, 4)
-	delivered := deliverContent(client)
-	third := NewId()
-	client.ContractManager().AddNoContractPeer(third)
-
-	route <- forgeBarrierFrame(t, ControlId, client.ClientId(), "platform")
-	route <- forgeBarrierFrame(t, third, client.ClientId(), "relayed")
-
-	seen := map[string]bool{}
-	for len(seen) < 2 {
-		select {
-		case got := <-delivered:
-			seen[got] = true
-		case <-time.After(10 * time.Second):
-			t.Fatalf("delivered: %v", seen)
-		}
-	}
-	if !seen["platform"] || !seen["relayed"] {
-		t.Fatalf("delivered: %v", seen)
-	}
-	// both frames name a source other than the bound peer, so the measured
-	// half counts both, independent of the enforced switch
-	waitP2PSourceStats(t, client, func(stats ClientReceiveStatsSnapshot) bool {
-		return stats.SourceMismatchDecodedCount == 2
-	}, "the measured half still counts")
-	if stats := client.ReceiveStats(); stats.ForgedSourceDropCount != 0 {
-		t.Fatalf("drops counted with the switch off: %+v", stats)
-	}
 }
 
 // A relayed transport has no bound peer and carries any source, so neither
@@ -342,16 +197,9 @@ func TestP2PRelayedTransportHasNoBinding(t *testing.T) {
 	}
 }
 
-// The mode this binary starts in is set by the library, and with no setting
-// applied a bound lane drops what is not its peer, while the forged names are
-// dropped and counted by kind. Nothing else is delivered.
+// By default a bound P2P lane drops frames naming the platform, this client,
+// or any third party, and delivers only its bound peer.
 func TestP2pSourceBindingDropsByDefault(t *testing.T) {
-	restore := P2PSourceBinding()
-	SetP2PForgedSourceDrop(true)
-	t.Cleanup(func() {
-		_ = SetP2PSourceBinding(restore)
-		SetP2PForgedSourceDrop(true)
-	})
 	peer := NewId()
 	client, route := newSourcePolicyClient(t, TransportTypeP2p, peer, 4)
 	client.ContractManager().AddNoContractPeer(peer)
@@ -367,14 +215,8 @@ func TestP2pSourceBindingDropsByDefault(t *testing.T) {
 	expectDelivery(t, delivered, "peer")
 	expectNoDelivery(t, delivered)
 	waitP2PSourceStats(t, client, func(stats ClientReceiveStatsSnapshot) bool {
-		return stats.ForgedSourceDropCount == 2 && stats.SourceMismatchDroppedCount == 1
-	}, "two forged drops and one dropped mismatch")
-	if stats := client.ReceiveStats(); stats.ForgedSourcePlatformDropCount != 1 ||
-		stats.ForgedSourceSelfDropCount != 1 ||
-		stats.SourceMismatchDecodedCount != 0 ||
-		stats.SourceMismatchRejectedCount != 0 {
-		t.Fatalf("unexpected stats: %+v", stats)
-	}
+		return stats.ForgedSourceDropCount == 3
+	}, "three forged drops")
 }
 
 // An unbound lane accepts any source, so neither rule applies. This covers a
@@ -390,6 +232,15 @@ func TestUnboundAndRelayedSourcesRemainAccepted(t *testing.T) {
 
 			route <- forgeBarrierFrame(t, third, client.ClientId(), "unbound")
 
+			if transportType == TransportTypeP2p {
+				// The strict rule drops a plaintext frame from a third party on an
+				// unbound P2P lane and counts it as forged.
+				expectNoDelivery(t, delivered)
+				waitP2PSourceStats(t, client, func(stats ClientReceiveStatsSnapshot) bool {
+					return stats.ForgedSourceDropCount == 1
+				}, "unbound p2p forged drop")
+				return
+			}
 			expectDelivery(t, delivered, "unbound")
 			if stats := client.ReceiveStats(); stats.SourceMismatchCount != 0 || stats.ForgedSourceDropCount != 0 {
 				t.Fatalf("unbound lane counted: %+v", stats)
