@@ -162,11 +162,14 @@ func testRequiredSessionCertificateRekey(t *testing.T, committed bool) {
 			config.Certificates = []tls.Certificate{{Certificate: [][]byte{leaf.Bytes}, PrivateKey: key}}
 		}
 		var rotate atomic.Bool
-		serverConfig.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		// GetCertificate, not GetConfigForClient: a required session refuses a
+		// config callback (requiredPostQuantumTLSConfig). The static chain stays
+		// in place for the manager, and only the presented leaf changes.
+		serverConfig.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 			if rotate.Load() {
-				return replacementConfig, nil
+				return &replacementConfig.Certificates[0], nil
 			}
-			return nil, nil
+			return &serverConfig.Certificates[0], nil
 		}
 
 		contractIndex := 0
