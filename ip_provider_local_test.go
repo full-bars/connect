@@ -423,7 +423,7 @@ func TestProviderRefusesEveryInterfaceKind(t *testing.T) {
 	}
 	// a neighbour on the wireguard interface's /24 and on a point-to-point
 	// /32 is public: only the interface address itself is local
-	for i, destination := range []string{"203.0.113.200", "198.51.100.78", "2a01:4f8:c17:2001::1"} {
+	for i, destination := range []string{"203.0.113.200", "198.51.100.78", "2a01:4f8:c17:2100::1"} {
 		version := 6
 		if net.ParseIP(destination).To4() != nil {
 			version = 4
