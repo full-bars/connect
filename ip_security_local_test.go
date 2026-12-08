@@ -155,11 +155,9 @@ func (self *testProviderLocalClock) next(t *testing.T) testProviderLocalWait {
 }
 
 func testProviderLocalNetworksSettings() *providerLocalNetworksSettings {
-	return &providerLocalNetworksSettings{
-		RefreshInterval:         time.Minute,
-		NetworkChangeDelay:      time.Second,
-		MaxObservedAddressCount: 16,
-	}
+	settings := defaultProviderLocalNetworksSettings()
+	settings.RefreshInterval = time.Minute
+	return settings
 }
 
 // newTestProviderLocalNetworks is a snapshot over an injected read and clock.
@@ -214,74 +212,92 @@ func assertProviderLocal(t *testing.T, guard *providerLocalGuard, literal string
 	}
 }
 
-// What counts as local: each public IPv4 interface address alone, each public
-// IPv6 interface address with its /64 only, whatever prefix the interface
-// reports, the IPv4-mapped form of a local IPv4 address, and nothing from a
-// non-public interface address or from a neighbour outside the /64.
+// Check both sides of the default interface prefix boundaries.
 func TestProviderLocalSnapshotCoversHostAndLinks(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	read := newTestProviderLocalRead(t,
-		// slaac on the provider's /64
-		"2a01:4f8:c17:1234::10/64",
-		// a dhcpv6 /128 in another /64
-		"2a02:8070:aa00:1::7/128",
-		// a public ipv4 address on a /29
 		"198.51.100.20/29",
-		// a public ipv4 address on a /32 (a vps)
-		"203.0.113.10/32",
-		// an interface prefix much wider than a /64, as reported
+		"93.184.216.34/28",
+		"93.184.220.34/27",
+		"203.0.113.10/16",
+		"2a01:4f8:c17:1234::10/64",
+		"2a02:8070:aa00:1::7/128",
 		"2a03:2000::5/40",
-		// non-public: a lan, cgnat, a ula, link-local, tailscale
+		"2a04:2000::5/0",
+		"2a05:2000:aa00::1/48",
+		"2a06:2000:aa00::1/47",
+		"2a07:2000:aa00:1::1/52",
+		"203.0.114.10/32",
 		"192.168.1.20/24",
 		"100.101.102.103/10",
 		"fd7a:115c:a1e0::5/48",
 		"fe80::1/64",
 	)
 	networks, _ := newTestProviderLocalNetworks(t, read)
-	guard := testProviderLocalGuard(ctx, networks, 64)
+	guard := newProviderLocalGuard(ctx, DefaultProviderLocalSecurityPolicySettings(), networks)
 
 	for _, c := range []struct {
 		literal string
 		want    providerLocalVerdict
 	}{
-		// the host's own ipv6 and the rest of its /64
-		{"2a01:4f8:c17:1234::10", providerLocalYes},
-		{"2a01:4f8:c17:1234::1", providerLocalYes},
-		{"2a01:4f8:c17:1234::beef", providerLocalYes},
-		{"2a01:4f8:c17:1234:ffff:ffff:ffff:ffff", providerLocalYes},
-		// the next /64 is not local, even inside the same /56
-		{"2a01:4f8:c17:1235::1", providerLocalNo},
-		{"2a01:4f8:c17:12ab::5", providerLocalNo},
-		{"2a01:4f8:c17:11ff:ffff:ffff:ffff:ffff", providerLocalNo},
-		// the dhcpv6 /128 still covers its /64 and nothing wider
-		{"2a02:8070:aa00:1::7", providerLocalYes},
-		{"2a02:8070:aa00:1:ffff:ffff:ffff:ffff", providerLocalYes},
-		{"2a02:8070:aa00:ff::1", providerLocalNo},
-		{"2a02:8070:aa01::1", providerLocalNo},
-		// the /40 interface prefix narrows to the address's own /64
-		{"2a03:2000::5", providerLocalYes},
-		{"2a03:2000::ffff", providerLocalYes},
-		{"2a03:2000:0:1::1", providerLocalNo},
-		{"2a03:2000:ff:ffff::1", providerLocalNo},
-		{"2a03:2001::1", providerLocalNo},
-		// each ipv4 address is itself, whatever the mask says
+		// a /29 is local whole
 		{"198.51.100.20", providerLocalYes},
-		{"198.51.100.16", providerLocalNo},
-		{"198.51.100.19", providerLocalNo},
-		{"198.51.100.21", providerLocalNo},
-		{"198.51.100.23", providerLocalNo},
+		{"198.51.100.16", providerLocalYes},
+		{"198.51.100.23", providerLocalYes},
+		{"198.51.100.15", providerLocalNo},
+		{"198.51.100.24", providerLocalNo},
+		// a /28 is the widest whole prefix
+		{"93.184.216.32", providerLocalYes},
+		{"93.184.216.47", providerLocalYes},
+		{"93.184.216.31", providerLocalNo},
+		{"93.184.216.48", providerLocalNo},
+		// a /27 and a /16 add the address only
+		{"93.184.220.34", providerLocalYes},
+		{"93.184.220.33", providerLocalNo},
+		{"93.184.220.35", providerLocalNo},
 		{"203.0.113.10", providerLocalYes},
-		{"203.0.113.9", providerLocalNo},
 		{"203.0.113.11", providerLocalNo},
-		// the mapped form of a local ipv4 address is local too
+		{"203.0.112.255", providerLocalNo},
 		{"::ffff:203.0.113.10", providerLocalYes},
-		{"::ffff:198.51.100.20", providerLocalYes},
-		{"::ffff:203.0.113.11", providerLocalNo},
-		// ordinary public destinations
+		// a /64 interface address covers the /56 around it
+		{"2a01:4f8:c17:1234::10", providerLocalYes},
+		{"2a01:4f8:c17:12ab::5", providerLocalYes},
+		{"2a01:4f8:c17:12ff:ffff:ffff:ffff:ffff", providerLocalYes},
+		{"2a01:4f8:c17:1300::1", providerLocalNo},
+		{"2a01:4f8:c17:11ff::1", providerLocalNo},
+		// a /128 covers the /56 as well
+		{"2a02:8070:aa00:1::7", providerLocalYes},
+		{"2a02:8070:aa00:ff::1", providerLocalYes},
+		{"2a02:8070:aa00:100::1", providerLocalNo},
+		// a /40 interface prefix is wider than /48 and adds only the /56
+		{"2a03:2000::5", providerLocalYes},
+		{"2a03:2000:0:ff::1", providerLocalYes},
+		{"2a03:2000:0:100::1", providerLocalNo},
+		{"2a03:2000:ff:ffff::1", providerLocalNo},
+		// a /0 interface prefix adds only the /56, not the world
+		{"2a04:2000::5", providerLocalYes},
+		{"2a04:2000:0:ff::1", providerLocalYes},
+		{"2a04:2000:0:100::1", providerLocalNo},
+		{"2a04:9999::1", providerLocalNo},
 		{"2001:4860:4860::8888", providerLocalNo},
 		{"8.8.8.8", providerLocalNo},
+		// a /48 interface prefix is kept as reported
+		{"2a05:2000:aa00:ffff::1", providerLocalYes},
+		{"2a05:2000:aa01::1", providerLocalNo},
+		// a /47 is wider than the cap and adds only the /56
+		{"2a06:2000:aa00:ff::1", providerLocalYes},
+		{"2a06:2000:aa00:100::1", providerLocalNo},
+		{"2a06:2000:aa01::1", providerLocalNo},
+		// a /52 is within the cap and local as reported
+		{"2a07:2000:aa00:fff::1", providerLocalYes},
+		{"2a07:2000:aa00:1000::1", providerLocalNo},
+		{"203.0.114.10", providerLocalYes},
+		{"::ffff:198.51.100.23", providerLocalYes},
+		{"203.0.114.11", providerLocalNo},
+		{"192.168.1.20", providerLocalNo},
+		{"fd7a:115c:a1e0::5", providerLocalNo},
 	} {
 		assertProviderLocal(t, guard, c.literal, c.want)
 	}
@@ -290,24 +306,25 @@ func TestProviderLocalSnapshotCoversHostAndLinks(t *testing.T) {
 	if snapshot == nil {
 		t.Fatal("no snapshot after the first guard")
 	}
-	// the non-public interface addresses contribute nothing
-	if len(snapshot.ipv4Ranges) != 2 || len(snapshot.ipv6InterfaceSubnets) != 3 || len(snapshot.ipv6ObservedSubnets) != 0 {
-		t.Fatalf("snapshot = %+v, want two ipv4 addresses and three ipv6 /64s", snapshot)
+	if len(snapshot.ipv4Ranges) != 5 || len(snapshot.ipv6Subnets) != 5 || len(snapshot.ipv6Prefixes) != 2 {
+		t.Fatalf("snapshot = %+v, want five IPv4 ranges, five IPv6 anchors and two wider prefixes", snapshot)
 	}
 
-	// a configured width narrower than a /64 does not widen an interface
-	// address: only the observed addresses take the width
-	guard56 := testProviderLocalGuard(ctx, networks, 56)
-	assertProviderLocal(t, guard56, "2a01:4f8:c17:1234::beef", providerLocalYes)
-	assertProviderLocal(t, guard56, "2a01:4f8:c17:12ab::5", providerLocalNo)
+	guard64 := testProviderLocalGuard(ctx, networks, 64)
+	assertProviderLocal(t, guard64, "2a01:4f8:c17:1234::99", providerLocalYes)
+	assertProviderLocal(t, guard64, "2a01:4f8:c17:12ab::5", providerLocalNo)
+	assertProviderLocal(t, guard64, "2a03:2000:0:1::1", providerLocalNo)
+	assertProviderLocal(t, guard64, "2a05:2000:aa00:ffff::1", providerLocalYes)
+
 	guard32 := testProviderLocalGuard(ctx, networks, 32)
-	assertProviderLocal(t, guard32, "2a03:2000:ff:ffff::1", providerLocalNo)
+	assertProviderLocal(t, guard32, "2a03:2000:ff:ffff::1", providerLocalYes)
+	assertProviderLocal(t, guard32, "2a03:2001::1", providerLocalNo)
 }
 
-// The width setting: the default is /64, and values outside 1 to 64 mean 64.
+// The width setting: the default is /56, and values outside 1 to 64 mean 64.
 func TestProviderLocalIpv6PrefixBitsSetting(t *testing.T) {
-	if bits := DefaultProviderLocalSecurityPolicySettings().Ipv6PrefixBits; bits != 64 {
-		t.Fatalf("default Ipv6PrefixBits = %d, want 64", bits)
+	if bits := DefaultProviderLocalSecurityPolicySettings().Ipv6PrefixBits; bits != 56 {
+		t.Fatalf("default Ipv6PrefixBits = %d, want 56", bits)
 	}
 	for _, c := range []struct {
 		setting int
@@ -329,34 +346,34 @@ func TestProviderLocalIpv6PrefixBitsSetting(t *testing.T) {
 	}
 }
 
-// How an interface address is read: the address alone. The mask is dropped,
-// whatever form it arrives in, because the rule uses the address itself for
-// IPv4 and its /64 for IPv6.
-func TestProviderLocalAddressIgnoresTheMask(t *testing.T) {
+// Read the reported prefix in either mask representation and keep the host
+// width when the platform supplies no usable mask.
+func TestProviderLocalAddressReadsTheMask(t *testing.T) {
 	for _, c := range []struct {
 		name    string
 		address net.Addr
 		addr    string
+		bits    int
 	}{
-		{"ipv4 /24", &net.IPNet{IP: net.ParseIP("198.51.100.20").To4(), Mask: net.CIDRMask(24, 32)}, "198.51.100.20"},
-		{"ipv4 in 16 bytes, mask in 16 bytes", &net.IPNet{IP: net.ParseIP("198.51.100.20"), Mask: net.CIDRMask(120, 128)}, "198.51.100.20"},
-		{"ipv4 without a mask", &net.IPAddr{IP: net.ParseIP("198.51.100.20")}, "198.51.100.20"},
-		{"ipv4 with an empty mask", &net.IPNet{IP: net.ParseIP("198.51.100.20").To4()}, "198.51.100.20"},
-		{"ipv4 non-canonical mask", &net.IPNet{IP: net.ParseIP("198.51.100.20").To4(), Mask: net.IPv4Mask(255, 255, 0, 255)}, "198.51.100.20"},
-		{"ipv4 /0", &net.IPNet{IP: net.ParseIP("198.51.100.20").To4(), Mask: net.CIDRMask(0, 32)}, "198.51.100.20"},
-		{"ipv6 /64", &net.IPNet{IP: net.ParseIP("2a01:4f8:c17:1234::10"), Mask: net.CIDRMask(64, 128)}, "2a01:4f8:c17:1234::10"},
-		{"ipv6 /56", &net.IPNet{IP: net.ParseIP("2a01:4f8:c17:1234::10"), Mask: net.CIDRMask(56, 128)}, "2a01:4f8:c17:1234::10"},
-		{"ipv6 /128", &net.IPNet{IP: net.ParseIP("2a01:4f8:c17:1234::10"), Mask: net.CIDRMask(128, 128)}, "2a01:4f8:c17:1234::10"},
-		{"ipv6 without a mask", &net.IPAddr{IP: net.ParseIP("2a01:4f8:c17:1234::10")}, "2a01:4f8:c17:1234::10"},
-		{"ipv6 with a v4-sized mask", &net.IPNet{IP: net.ParseIP("2a01:4f8:c17:1234::10"), Mask: net.CIDRMask(24, 32)}, "2a01:4f8:c17:1234::10"},
+		{"ipv4 /24", &net.IPNet{IP: net.ParseIP("198.51.100.20").To4(), Mask: net.CIDRMask(24, 32)}, "198.51.100.20", 24},
+		{"ipv4 in 16 bytes, mask in 16 bytes", &net.IPNet{IP: net.ParseIP("198.51.100.20"), Mask: net.CIDRMask(120, 128)}, "198.51.100.20", 24},
+		{"ipv4 without a mask", &net.IPAddr{IP: net.ParseIP("198.51.100.20")}, "198.51.100.20", 32},
+		{"ipv4 with an empty mask", &net.IPNet{IP: net.ParseIP("198.51.100.20").To4()}, "198.51.100.20", 32},
+		{"ipv4 non-canonical mask", &net.IPNet{IP: net.ParseIP("198.51.100.20").To4(), Mask: net.IPv4Mask(255, 255, 0, 255)}, "198.51.100.20", 16},
+		{"ipv4 /0", &net.IPNet{IP: net.ParseIP("198.51.100.20").To4(), Mask: net.CIDRMask(0, 32)}, "198.51.100.20", 0},
+		{"ipv6 /64", &net.IPNet{IP: net.ParseIP("2a01:4f8:c17:1234::10"), Mask: net.CIDRMask(64, 128)}, "2a01:4f8:c17:1234::10", 64},
+		{"ipv6 /56", &net.IPNet{IP: net.ParseIP("2a01:4f8:c17:1234::10"), Mask: net.CIDRMask(56, 128)}, "2a01:4f8:c17:1234::10", 56},
+		{"ipv6 /128", &net.IPNet{IP: net.ParseIP("2a01:4f8:c17:1234::10"), Mask: net.CIDRMask(128, 128)}, "2a01:4f8:c17:1234::10", 128},
+		{"ipv6 without a mask", &net.IPAddr{IP: net.ParseIP("2a01:4f8:c17:1234::10")}, "2a01:4f8:c17:1234::10", 128},
+		{"ipv6 with a v4-sized mask", &net.IPNet{IP: net.ParseIP("2a01:4f8:c17:1234::10"), Mask: net.CIDRMask(24, 32)}, "2a01:4f8:c17:1234::10", 128},
 	} {
 		address, ok := providerLocalAddressOf(c.address)
 		if !ok {
 			t.Errorf("%s: not read", c.name)
 			continue
 		}
-		if address.addr != netip.MustParseAddr(c.addr) {
-			t.Errorf("%s: read %s, want %s", c.name, address.addr, c.addr)
+		if address.addr != netip.MustParseAddr(c.addr) || address.bits != c.bits {
+			t.Errorf("%s: read %s/%d, want %s/%d", c.name, address.addr, address.bits, c.addr, c.bits)
 		}
 	}
 	for _, address := range []net.Addr{
@@ -510,8 +527,8 @@ func TestProviderLocalAllowsBeforeTheFirstRead(t *testing.T) {
 	if r, _ := policy.InspectIngress(protocol.ProvideMode_Public, testEgressPath(4, "203.0.113.10"), nil); r != SecurityPolicyResultDrop {
 		t.Fatalf("an observed ipv4 address before the first read: %s, want drop", r)
 	}
-	if r, _ := policy.InspectIngress(protocol.ProvideMode_Public, testEgressPath(6, "2a01:4f8:c17:5678::1"), nil); r != SecurityPolicyResultDrop {
-		t.Fatalf("an observed ipv6 /64 before the first read: %s, want drop", r)
+	if r, _ := policy.InspectIngress(protocol.ProvideMode_Public, testEgressPath(6, "2a01:4f8:c17:56ff::1"), nil); r != SecurityPolicyResultDrop {
+		t.Fatalf("an observed ipv6 /56 before the first read: %s, want drop", r)
 	}
 	if count := stats.Reasons(false)[SecurityPolicyReasonProviderLocalUnknown][newSecurityDestinationPort(public)]; count != 0 {
 		t.Fatalf("provider-local-unknown count = %d, want none; reasons = %v", count, stats.Reasons(false))
@@ -619,11 +636,11 @@ func TestProviderLocalObservedAddresses(t *testing.T) {
 	networks.setObservedAddresses(nil)
 	assertProviderLocal(t, guard, "198.51.100.100", providerLocalNo)
 
-	// the configured width widens an observed address and nothing else
+	// The default covers the observed /56.
 	networks.setObservedAddresses([]netip.Addr{netip.MustParseAddr("2a01:4f8:c17:5678::99")})
-	guard56 := testProviderLocalGuard(ctx, networks, 56)
-	assertProviderLocal(t, guard56, "2a01:4f8:c17:56ff::1", providerLocalYes)
-	assertProviderLocal(t, guard56, "2a01:4f8:c17:5700::1", providerLocalNo)
+	defaultGuard := newProviderLocalGuard(ctx, DefaultProviderLocalSecurityPolicySettings(), networks)
+	assertProviderLocal(t, defaultGuard, "2a01:4f8:c17:56ff::1", providerLocalYes)
+	assertProviderLocal(t, defaultGuard, "2a01:4f8:c17:5700::1", providerLocalNo)
 	networks.setObservedAddresses(nil)
 }
 
@@ -794,8 +811,8 @@ func TestProviderConstructionPathsInstallProviderLocalGuard(t *testing.T) {
 		if guard.networks != processProviderLocalNetworks {
 			t.Errorf("%s: the guard does not read the process-wide snapshot", name)
 		}
-		if guard.ipv6PrefixBits != 64 {
-			t.Errorf("%s: ipv6 width %d, want the default 64", name, guard.ipv6PrefixBits)
+		if guard.ipv6PrefixBits != 56 {
+			t.Errorf("%s: ipv6 width %d, want the default 56", name, guard.ipv6PrefixBits)
 		}
 	}
 	for name, policy := range map[string]SecurityPolicy{
@@ -821,7 +838,7 @@ func TestClientPolicyAllowsProviderLocalDestinations(t *testing.T) {
 	client := DefaultSecurityPolicy(ctx)
 
 	sourcePort := 41000
-	for _, literal := range []string{"2a01:4f8:c17:1234::10", "2a01:4f8:c17:1234::1", "203.0.113.10", "::ffff:203.0.113.10"} {
+	for _, literal := range []string{"2a01:4f8:c17:1234::10", "2a01:4f8:c17:1234::1", "2a01:4f8:c17:12ab::5", "203.0.113.10", "::ffff:203.0.113.10"} {
 		for _, service := range []struct {
 			protocol IpProtocol
 			port     int
@@ -849,11 +866,11 @@ func TestClientPolicyAllowsProviderLocalDestinations(t *testing.T) {
 			}
 		}
 	}
-	// the next /64, which the old /56 rule made local, is public from both roles
-	neighbour := testEgressPath(6, "2a01:4f8:c17:12ab::5")
+	// The next /56 is outside the provider-local range.
+	neighbour := testEgressPath(6, "2a01:4f8:c17:1300::1")
 	neighbour.DestinationPort = 8080
 	if r, _ := provider.InspectIngress(protocol.ProvideMode_Public, neighbour, nil); r != SecurityPolicyResultAllow {
-		t.Errorf("provider to the next /64: %s, want allow", r)
+		t.Errorf("provider to the next /56: %s, want allow", r)
 	}
 }
 
