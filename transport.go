@@ -3818,6 +3818,12 @@ func (self *PlatformTransport) runH3(
 			streamWriter.SetWriteDeadline(time.Time{})
 			stream.SetReadDeadline(time.Time{})
 
+			// a cancel that came after the auth reply was read has closed the
+			// connection, or is closing it: the attempt fails instead of
+			// publishing a closed connection
+			if !stopCancelClose() {
+				return nil, attemptCtx.Err()
+			}
 			success = true
 			return &ConnStream{
 				conn:              conn,
