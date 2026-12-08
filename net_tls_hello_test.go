@@ -932,9 +932,44 @@ func TestChromeTlsConnReleasesHandshakeKeys(t *testing.T) {
 	}
 }
 
+func TestTlsClientHelloFingerprintResolvesStoredAndEnvironmentValues(t *testing.T) {
+	for _, c := range []struct {
+		name        string
+		aliases     []string
+		envOverride string
+	}{
+		{TlsClientHelloFingerprintChrome, []string{"chrome", "on", "1", "true", "yes", " Chrome "}, "go"},
+		{TlsClientHelloFingerprintGo, []string{"go", "off", "0", "false", "no", " GO "}, "chrome"},
+	} {
+		for _, alias := range c.aliases {
+			t.Setenv("URNETWORK_TLS_HELLO", alias)
+			if got := DefaultClientStrategySettings().ConnectSettings.TlsClientHelloFingerprint; got != c.name {
+				t.Errorf("environment %q selected %q, want %q", alias, got, c.name)
+			}
+			if got := ResolveTlsClientHelloFingerprint("unknown"); got != c.name {
+				t.Errorf("unrecognized stored value with environment %q selected %q, want %q", alias, got, c.name)
+			}
+			t.Setenv("URNETWORK_TLS_HELLO", c.envOverride)
+			if got := ResolveTlsClientHelloFingerprint(alias); got != c.name {
+				t.Errorf("stored %q selected %q, want %q", alias, got, c.name)
+			}
+			if got := chromeClientHelloSelected(alias); got != (c.name == TlsClientHelloFingerprintChrome) {
+				t.Errorf("explicit %q selected Chrome = %t", alias, got)
+			}
+		}
+	}
+	for _, value := range []string{"", "unknown"} {
+		t.Setenv("URNETWORK_TLS_HELLO", value)
+		if got := DefaultConnectSettings().TlsClientHelloFingerprint; got != TlsClientHelloFingerprintChrome {
+			t.Errorf("environment %q selected %q, want Chrome", value, got)
+		}
+	}
+}
+
 // The Chrome hello goes only where it carries the configuration exactly and
 // the consumer can read what it negotiates; everywhere else Go's hello stays.
 func TestChromeClientHelloAppliesOnlyWhereItCarriesTheConfig(t *testing.T) {
+	t.Setenv("URNETWORK_TLS_HELLO", "")
 	defaultTlsConfig, err := DefaultTlsConfig()
 	if err != nil {
 		t.Fatal(err)

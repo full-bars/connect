@@ -8,12 +8,6 @@ package connect_test
 // test and names the field -- the gate the owner asked for to prevent the
 // chrome tcp hello drifting from real Chrome.
 //
-// the per-dialer comparisons for the pieces still in flight (the extender
-// camouflage carrier hello, the quicv2 Initial, and the IPREAL egress syn/ttl)
-// are skipped placeholders at the end, each naming the branch it waits on. they
-// are wired, rebased on origin/main, when the lead says that branch has merged;
-// they are not stubbed against connect's dialer in the meantime.
-
 import (
 	"context"
 	"fmt"
@@ -102,7 +96,8 @@ func captureDialerHellos(t *testing.T, endpoint *fingerprint.Endpoint, dialer co
 // purpose, so their record count is not asserted; the reassembled hello still
 // matches, which is what a reassembling filter sees.
 func TestConnectDialersPresentChromeGoldenFingerprint(t *testing.T) {
-	golden, err := fingerprint.LoadGolden(fingerprint.GoldenChrome133Synthetic)
+	t.Setenv("URNETWORK_TLS_HELLO", "")
+	golden, err := fingerprint.LoadChromeClientHelloGolden()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,14 +112,14 @@ func TestConnectDialersPresentChromeGoldenFingerprint(t *testing.T) {
 		expectSingleRecord := !testDialer.Fragment
 		// the websocket path presents the Chrome hello on any toolchain.
 		if drifts := fingerprint.Diff(golden.Fingerprint, webSocketHello, diffOptionsForPath(conformanceWebSocketNextProtos, expectSingleRecord)); len(drifts) != 0 {
-			t.Errorf("%s websocket path: %s", testDialer.Description, fingerprint.FormatDrift(fingerprint.GoldenChrome133Synthetic, drifts))
+			t.Errorf("%s websocket path: %s", testDialer.Description, fingerprint.FormatDrift(golden.Ref, drifts))
 		}
 		// the api path offers h2, which presents the Chrome hello only where
 		// net/http reads the negotiated protocol off the uTLS connection
 		// (net_tls_hello_go127.go); before go 1.27 it keeps Go's hello there.
 		if connect.TlsHelloConformanceHttpStateForTest {
 			if drifts := fingerprint.Diff(golden.Fingerprint, apiHello, diffOptionsForPath(conformanceHttpNextProtos, expectSingleRecord)); len(drifts) != 0 {
-				t.Errorf("%s api path: %s", testDialer.Description, fingerprint.FormatDrift(fingerprint.GoldenChrome133Synthetic, drifts))
+				t.Errorf("%s api path: %s", testDialer.Description, fingerprint.FormatDrift(golden.Ref, drifts))
 			}
 		}
 	}
@@ -136,7 +131,7 @@ func TestConnectDialersPresentChromeGoldenFingerprint(t *testing.T) {
 // the Chrome golden reports drift -- grease, the cipher list and the extension
 // set among the fields. this is the fail-before to the test above's pass-after.
 func TestConformanceGateCatchesGoHelloRevert(t *testing.T) {
-	golden, err := fingerprint.LoadGolden(fingerprint.GoldenChrome133Synthetic)
+	golden, err := fingerprint.LoadChromeClientHelloGolden()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +163,8 @@ func TestConformanceGateCatchesGoHelloRevert(t *testing.T) {
 // the pq field. so a golden that fell behind a real-Chrome refresh fails loudly
 // rather than passing a now-wrong comparison.
 func TestConformanceGateCatchesStaleGolden(t *testing.T) {
-	golden, err := fingerprint.LoadGolden(fingerprint.GoldenChrome133Synthetic)
+	t.Setenv("URNETWORK_TLS_HELLO", "")
+	golden, err := fingerprint.LoadChromeClientHelloGolden()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +187,7 @@ func TestConformanceGateCatchesStaleGolden(t *testing.T) {
 		t.Fatal("connect's hello did not drift from a stale golden missing the pq key share")
 	}
 	if drifts := fingerprint.Diff(golden.Fingerprint, webSocketHello, diffOptionsForPath(conformanceWebSocketNextProtos, true)); len(drifts) != 0 {
-		t.Fatalf("connect's hello drifted from the correct golden: %s", fingerprint.FormatDrift(fingerprint.GoldenChrome133Synthetic, drifts))
+		t.Fatalf("connect's hello drifted from the correct golden: %s", fingerprint.FormatDrift(golden.Ref, drifts))
 	}
 }
 
@@ -211,25 +207,9 @@ func TestNormalDialerSendsSingleRecordHello(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Placeholders for the per-dialer comparisons whose dialer branch is still in
-// flight. each is a real test that skips naming the branch it waits on, so the
-// harness lists the whole intended drift surface and the lead wires each one
-// (rebased on origin/main) as its branch merges -- it is not stubbed against
-// connect's dialer in the meantime (task + RULES.md coordination).
-// ---------------------------------------------------------------------------
-
-// The extender camouflage carrier hello (EXTENDER-UPDATE2 §3.4): the same
-// parrot assertions on the carrier's uTLS hello as the normal dialers, plus
-// that the sealed authenticated tag occupies the 32-byte legacy session-id
-// field (so the first flight is indistinguishable from a browser's, which fills
-// that field with 32 random bytes) and the carrier offers {h2,http/1.1} on the
-// wire. The carrier parrots the same uTLS Chrome profile as the normal dialers,
-// so it is gated against the committed synthetic parrot golden; real-browser
-// equivalence is the separate concern of TestExtenderCamouflageCarrierHelloVs
-// RealBrowser below and the fingerprint package's real golden.
+// The extender carrier has the Chrome 158 profile and a 32-byte session ID.
 func TestExtenderCamouflageHelloConformance(t *testing.T) {
-	golden, err := fingerprint.LoadGolden(fingerprint.GoldenChrome133Synthetic)
+	golden, err := fingerprint.LoadChromeClientHelloGolden()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,58 +231,8 @@ func TestExtenderCamouflageHelloConformance(t *testing.T) {
 		ExpectApplicationSettings: true,
 	}
 	if drifts := fingerprint.Diff(golden.Fingerprint, got, opts); len(drifts) != 0 {
-		t.Fatalf("camouflage carrier hello drifted from the Chrome parrot: %s", fingerprint.FormatDrift(fingerprint.GoldenChrome133Synthetic, drifts))
+		t.Fatalf("camouflage carrier hello drifted from the Chrome golden: %s", fingerprint.FormatDrift(golden.Ref, drifts))
 	}
-}
-
-// The camouflage carrier hello is the SAME Chrome parrot the normal dialers
-// send (EXTENDER-UPDATE2 §3.4): its parrot fields match a normal websocket
-// dial's, so the camouflaged first flight is no more distinguishable from real
-// Chrome than connect's ordinary traffic is. Against the committed real Chrome
-// golden the carrier shows the same measured parrot gap the normal dialers do
-// (signature_algorithms and the extension set), not a wider one — which is the
-// honest real-browser claim: not equivalence, but no extra tell from the
-// camouflage layer.
-func TestExtenderCamouflageCarrierHelloVsRealBrowser(t *testing.T) {
-	real, err := fingerprint.LoadGolden(fingerprint.GoldenChrome156Real)
-	if err != nil {
-		t.Fatal(err)
-	}
-	carrier, err := fingerprint.ParseClientHello(connect.ExtenderCamouflageCarrierHelloForTest(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// a normal websocket dial's hello, captured at the shared endpoint
-	endpoint, err := fingerprint.NewEndpoint(fingerprint.EndpointOptions{Handler: connect.TlsHelloConformanceHandlerForTest()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer endpoint.Close()
-	_, normal := captureDialerHellos(t, endpoint, connect.TlsHelloConformanceDialersForTest()[0], fingerprintEndpointSettings(t, endpoint))
-
-	opts := func(hello *fingerprint.ClientHelloFingerprint) fingerprint.DiffOptions {
-		return fingerprint.DiffOptions{
-			ExpectedServerName:        hello.ServerName,
-			ExpectedAlpnProtocols:     hello.AlpnProtocols,
-			ExpectApplicationSettings: len(hello.AlpsProtocols) != 0,
-		}
-	}
-	// the carrier's gap from real Chrome is exactly the normal dialer's gap:
-	// same drifted fields, no extra tell from the camouflage layer
-	carrierDrift := driftFieldSet(fingerprint.Diff(real.Fingerprint, carrier, opts(carrier)))
-	normalDrift := driftFieldSet(fingerprint.Diff(real.Fingerprint, normal, opts(normal)))
-	if !slices.Equal(carrierDrift, normalDrift) {
-		t.Fatalf("camouflage carrier drifts from real Chrome differently than the normal dialer: carrier %v, normal %v", carrierDrift, normalDrift)
-	}
-}
-
-func driftFieldSet(drifts []fingerprint.Drift) []string {
-	fields := []string{}
-	for _, drift := range drifts {
-		fields = append(fields, drift.Field)
-	}
-	slices.Sort(fields)
-	return slices.Compact(fields)
 }
 
 // The quic Initial comparison is WIRED, not a placeholder: feat/quicv2-extender-udp

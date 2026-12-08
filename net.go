@@ -105,7 +105,7 @@ func DefaultConnectSettings() *ConnectSettings {
 		QuicVersionPolicy: QuicVersionPolicyPreferV2,
 
 		TlsConfig:                 tlsConfig,
-		TlsClientHelloFingerprint: TlsClientHelloFingerprintChrome,
+		TlsClientHelloFingerprint: ResolveTlsClientHelloFingerprint(""),
 	}
 }
 
@@ -192,14 +192,11 @@ type ConnectSettings struct {
 
 	TlsConfig *tls.Config
 
-	// The tls client hello of the normal and resilient dialers
-	// (net_tls_hello.go). Empty or `TlsClientHelloFingerprintChrome`, the
-	// default, is a current Chrome hello through uTLS.
-	// `TlsClientHelloFingerprintGo`, or any other value, restores Go's own
-	// crypto/tls hello: the kill switch, should the Chrome hello be refused
-	// somewhere. Either way a dial keeps its server name, certificate
-	// verification, application protocols and timeouts. The extender, VLESS
-	// and alt dialers, DoH and the streaming post keep their own hellos.
+	// The TLS ClientHello of the normal and resilient dialers. "chrome"
+	// selects Chrome through uTLS and "go" selects crypto/tls. An empty
+	// value follows URNETWORK_TLS_HELLO, with Chrome as the default.
+	// The dial keeps its server name, certificate verification, application
+	// protocols and timeouts with either hello.
 	TlsClientHelloFingerprint string
 
 	ProxySettings *ProxySettings

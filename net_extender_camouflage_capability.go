@@ -81,12 +81,7 @@ type ExtenderTcpCamouflageReadinessResult struct {
 // presents. Shared by the dial (extenderCamouflageApplies) and the capability,
 // so a client never claims a capability its dial would not exercise.
 func extenderCamouflageFingerprintAllows(fingerprint string) bool {
-	switch fingerprint {
-	case "", TlsClientHelloFingerprintChrome:
-		return true
-	default:
-		return false
-	}
+	return chromeClientHelloSelected(fingerprint)
 }
 
 // ExtenderTcpCamouflageReadiness decides whether a client in countryCode may
