@@ -48,8 +48,8 @@ var (
 	testChromeKeyShareGroups    = []uint16{0x11ec, 0x001d}
 	testChromeSupportedVersions = []uint16{0x0304, 0x0303}
 	// sorted: alpn (16) goes only with an offered protocol, alps (17613)
-	// only with an offered h2
-	testChromeExtensionTypes = []uint16{0, 5, 10, 11, 13, 16, 18, 23, 27, 35, 43, 45, 51, 17613, 65037, 65281}
+	// only with an offered h2, 51764 (0xca34) is the trust anchors extension
+	testChromeExtensionTypes = []uint16{0, 5, 10, 11, 13, 16, 18, 23, 27, 35, 43, 45, 51, 17613, 51764, 65037, 65281}
 )
 
 const (
