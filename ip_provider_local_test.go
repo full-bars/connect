@@ -182,9 +182,9 @@ func providerLocalEntryFlow(protocol IpProtocol, destination string, port int) *
 }
 
 // A consumer's frame to the provider's own global IPv6 address, its router
-// or the rest of its /64 never reaches the exit LocalUserNat, over tcp or udp,
+// or the rest of its /56 never reaches the exit LocalUserNat, over tcp or udp,
 // and is counted as a provider-local drop; an ordinary public destination of
-// the same family still egresses, and so does the next /64.
+// the same family still egresses, and so does the next /56.
 func TestRemoteUserNatProviderRefusesProviderHostAtClientReceive(t *testing.T) {
 	rig := newProviderLocalEntryRig(t, "2a01:4f8:c17:1234::10/64", "203.0.113.10/32")
 	source := SourceId(NewId())
@@ -195,6 +195,7 @@ func TestRemoteUserNatProviderRefusesProviderHostAtClientReceive(t *testing.T) {
 		providerLocalEntryFlow(IpProtocolTcp, "2a01:4f8:c17:1234::1", 80),
 		providerLocalEntryFlow(IpProtocolTcp, "2a01:4f8:c17:1234:ffff:ffff:ffff:ffff", 2375),
 		providerLocalEntryFlow(IpProtocolUdp, "2a01:4f8:c17:1234::1", 53),
+		providerLocalEntryFlow(IpProtocolTcp, "2a01:4f8:c17:12ab::5", 443),
 		providerLocalEntryFlow(IpProtocolTcp, "203.0.113.10", 8080),
 	}
 	for i, flow := range blocked {
@@ -212,14 +213,14 @@ func TestRemoteUserNatProviderRefusesProviderHostAtClientReceive(t *testing.T) {
 		t.Fatalf("an ordinary public destination did not reach the exit: admitted %v", rig.admitted)
 	}
 	rig.awaitDial(t, "[2001:20::7]:443")
-	// the next /64 was local under the old /56 and is public now
-	neighbour := providerLocalEntryFlow(IpProtocolTcp, "2a01:4f8:c17:12ab::5", 443)
+	// The next /56 is outside the provider-local range.
+	neighbour := providerLocalEntryFlow(IpProtocolTcp, "2a01:4f8:c17:1300::1", 443)
 	neighbour.SourcePort = 44001
 	rig.receive(t, source, neighbour)
-	if !rig.admittedTo("2a01:4f8:c17:12ab::5") {
-		t.Fatalf("the next /64 did not reach the exit: admitted %v", rig.admitted)
+	if !rig.admittedTo("2a01:4f8:c17:1300::1") {
+		t.Fatalf("the next /56 did not reach the exit: admitted %v", rig.admitted)
 	}
-	rig.awaitDial(t, "[2a01:4f8:c17:12ab::5]:443")
+	rig.awaitDial(t, "[2a01:4f8:c17:1300::1]:443")
 	if len(rig.admitted) != 2 {
 		t.Fatalf("admitted %d packets, want only the two public ones: %v", len(rig.admitted), rig.admitted)
 	}

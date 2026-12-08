@@ -256,6 +256,7 @@ var securityPolicyRulesPins = map[uint64]string{
 	3: "6dbeba6f777c7ec4d3567a06f344295945a11dbef6260a0ef0a048c59edf1ee0",
 	4: "c800071a98af8523400e22c9b0212d353ecb21589a97873bab2baff4bfd3dd32",
 	5: "1c07fdfc874db2abaf4ff477d144179d3a6fc9820abf7bc39ff3711630335a7a",
+	6: "e77d4d255d9c1fdc7dfb8c34ec5266222909597a7668378d2db7bc88e7ef5e97",
 }
 
 // A change to the default settings or a hand-maintained exception table must

@@ -44,7 +44,11 @@ import (
 // interface IPv4 address and the interface IPv6 /64, the observed width
 // defaults to /64, the rule is open before the first interface read, and a
 // refusal reports no abuse (owner decision, ip_security_local.go).
-const SecurityPolicyRulesGeneration uint64 = 5
+//
+// Generation 6 (2026-12-08): the provider-local rules admit shared IPv4
+// segments at /27 and wider, keep IPv4 interface prefixes from /28 to /32,
+// and cover IPv6 at /56 by default with interface prefixes down to /48.
+const SecurityPolicyRulesGeneration uint64 = 6
 
 // The rules generation a policy enforces:
 // SecurityPolicyRulesGeneration for the built-in policy in either direction,
