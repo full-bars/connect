@@ -33,13 +33,19 @@ func (self *testQuicMtuEndpoint) ReadFrom(b []byte) (int, net.Addr, error) {
 		if err != nil || n <= self.maxByteCount {
 			return n, addr, err
 		}
-		self.lostFromCount.Add(1)
+		// only a long header datagram (Initial or Handshake) is part of the
+		// handshake, a probe the server sends after it has a short header
+		if 0 != n && 0 != b[0]&0x80 {
+			self.lostFromCount.Add(1)
+		}
 	}
 }
 
 func (self *testQuicMtuEndpoint) WriteTo(b []byte, addr net.Addr) (int, error) {
 	if self.maxByteCount < len(b) {
-		self.lostToCount.Add(1)
+		if 0 != len(b) && 0 != b[0]&0x80 {
+			self.lostToCount.Add(1)
+		}
 		return len(b), nil
 	}
 	return self.PacketConn.WriteTo(b, addr)
