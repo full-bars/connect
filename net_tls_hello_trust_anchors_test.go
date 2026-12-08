@@ -1,4 +1,4 @@
-package connect
+package connect_test
 
 import (
 	"bytes"
@@ -9,6 +9,7 @@ import (
 
 	utls "github.com/refraction-networking/utls"
 
+	"github.com/urnetwork/connect"
 	"github.com/urnetwork/connect/fingerprint"
 )
 
@@ -22,11 +23,12 @@ func TestChromeHelloCarriesTheTrustAnchorsExtension(t *testing.T) {
 		t.Fatal("the golden has an invalid trust anchors payload")
 	}
 
-	for _, protocols := range [][]string{clientHttpNextProtos, clientWebSocketNextProtos, nil} {
-		spec, err := chromeClientHelloSpec(protocols)
-		if err != nil {
-			t.Fatal(err)
-		}
+	specs, err := connect.ChromeClientHelloSpecsForTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range specs {
+		spec, protocols := item.Spec, item.Protocols
 		var payload []byte
 		for i, extension := range spec.Extensions {
 			generic, ok := extension.(*utls.GenericExtension)
