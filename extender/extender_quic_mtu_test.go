@@ -14,6 +14,9 @@ import (
 	"github.com/urnetwork/connect"
 )
 
+// The smallest datagram payload QUIC requires every path to carry is 1200
+// bytes (RFC 9000), fixed here so the test does not follow the setting it
+// checks.
 // A client endpoint on a path that carries no datagram larger than
 // maxByteCount, either way, as one with IPv6's least MTU does.
 type testQuicMtuEndpoint struct {
@@ -55,7 +58,7 @@ func TestExtenderQuicHandshakeFitsTheSmallestMtu(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	endpoint := &testQuicMtuEndpoint{PacketConn: packetConn, maxByteCount: connect.H3InitialPacketByteCount}
+	endpoint := &testQuicMtuEndpoint{PacketConn: packetConn, maxByteCount: 1200}
 	transport := &quic.Transport{Conn: endpoint}
 	t.Cleanup(func() {
 		transport.Close()
