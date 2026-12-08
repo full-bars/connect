@@ -258,6 +258,11 @@ func TestPacketTranslationServerRetriesATemporaryRead(t *testing.T) {
 	if string(packetData[:n]) != "after the failures" {
 		t.Fatalf("read %q", packetData[:n])
 	}
+	// the decoder starts the next read after it queues the packet, which the
+	// combine worker may deliver first
+	for wait := 0; fixture.conn.readAttempts.Load() < failures+2 && wait < 200; wait++ {
+		time.Sleep(10 * time.Millisecond)
+	}
 	if attempts := fixture.conn.readAttempts.Load(); attempts != failures+2 {
 		// the failures, the read of the datagram and the one now blocked
 		t.Fatalf("read attempts = %d, expected %d", attempts, failures+2)
