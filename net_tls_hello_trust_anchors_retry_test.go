@@ -113,11 +113,11 @@ func TestHandshakerSendsAndSuppressesTheTrustAnchors(t *testing.T) {
 		if suppress {
 			ctx = context.WithValue(ctx, trustAnchorContextKey{}, true)
 		}
-		handshaker := newClientTlsHandshaker(TlsClientHelloFingerprintChrome)
 		config := newClientTlsConfig(&tls.Config{}, clientHttpNextProtos)
 		config = config.Clone()
 		config.ServerName = "example.com"
-		if !handshaker.chrome(config) {
+		handshaker := newClientTlsHandshaker(TlsClientHelloFingerprintChrome, config)
+		if !handshaker.chrome {
 			t.Fatal("the Chrome hello does not apply to the test configuration")
 		}
 		if _, err := handshaker.handshake(ctx, client, config); err == nil {
