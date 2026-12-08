@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/urnetwork/connect"
@@ -247,4 +248,47 @@ func TestExtenderCamouflageHelloConformance(t *testing.T) {
 // check needing root, not a hermetic go test (fingerprint/README.md).
 func TestEgressSynTtlConformance(t *testing.T) {
 	t.Skip("waits on the IPREAL egress implementation; syn/ttl is a Layer-B, root-only kernel capture, not a hermetic go test (fingerprint/README.md)")
+}
+
+func TestConnectDialersReadTlsClientHelloGatePerDial(t *testing.T) {
+	connect.ResetTlsClientHelloGate()
+	t.Cleanup(connect.ResetTlsClientHelloGate)
+	golden, err := fingerprint.LoadChromeClientHelloGolden()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if golden.Ref.ChromeVersion != strconv.Itoa(connect.ChromeClientHelloReferenceVersion) {
+		t.Fatalf("reference version = %d, golden = %s", connect.ChromeClientHelloReferenceVersion, golden.Ref.ChromeVersion)
+	}
+	for _, fixture := range connect.TlsHelloConformanceDialersForTest() {
+		t.Run(fixture.Description, func(t *testing.T) {
+			endpoint, err := fingerprint.NewEndpoint(fingerprint.EndpointOptions{Handler: connect.TlsHelloConformanceHandlerForTest()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer endpoint.Close()
+			settings := fingerprintEndpointSettings(t, endpoint)
+			settings.TlsClientHelloFingerprint = connect.TlsClientHelloFingerprintGo
+			dial := fixture.WebSocketDials(settings)
+			for _, chrome := range []bool{false, true, false} {
+				connect.SetTlsClientHelloChrome(chrome)
+				dial(t, fingerprintEndpointAuthority(endpoint))
+				captures := endpoint.CapturedClientHellos()
+				capture := captures[len(captures)-1]
+				hello, err := fingerprint.ParseClientHello(capture.Message)
+				if err != nil {
+					t.Fatal(err)
+				}
+				hello.RecordCount = capture.RecordCount
+				options := diffOptionsForPath(conformanceWebSocketNextProtos, !fixture.Fragment)
+				drifts := fingerprint.Diff(golden.Fingerprint, hello, options)
+				if chrome && len(drifts) != 0 {
+					t.Fatal(fingerprint.FormatDrift(golden.Ref, drifts))
+				}
+				if !chrome && !slices.ContainsFunc(drifts, func(drift fingerprint.Drift) bool { return drift.Field == "cipher_suites" }) {
+					t.Fatalf("Go hello did not differ in cipher suites: %v", drifts)
+				}
+			}
+		})
+	}
 }

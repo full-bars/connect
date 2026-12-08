@@ -430,6 +430,8 @@ func newNormalDialTlsContext(
 		// was handed on its own error paths -- dialControlTlsWithFamilyFallback
 		// owns that connection, because it has to read the family off it before
 		// it goes away.
+		// Keep the same hello across address family and certificate retries.
+		chrome := tlsHandshaker.chromeForDial()
 		handshake := func(ctx context.Context, conn net.Conn) (net.Conn, error) {
 			netDialer := settings.NetDialer()
 			if netDialer.Timeout != 0 {
@@ -458,7 +460,7 @@ func newNormalDialTlsContext(
 			}
 			tlsCtx, tlsCancel := context.WithTimeout(ctx, settings.TlsTimeout)
 			defer tlsCancel()
-			tlsConn, err := tlsHandshaker.handshake(tlsCtx, ownedConn, config)
+			tlsConn, err := tlsHandshaker.handshakeWithHello(tlsCtx, ownedConn, config, chrome)
 			noteTlsHandshake(tlsPathNormal, host, tlsStateOf(tlsConn), err)
 			return tlsConn, err
 		}

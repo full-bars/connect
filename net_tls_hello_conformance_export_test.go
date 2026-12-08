@@ -44,6 +44,14 @@ func (self TlsHelloConformanceDialerForTest) Capture(t *testing.T, settings *Cli
 	testTlsHelloWebSocket(t, dialer, authority)
 }
 
+// WebSocketDials returns a fixture that reuses one configured dialer.
+func (self TlsHelloConformanceDialerForTest) WebSocketDials(settings *ClientStrategySettings) func(*testing.T, string) {
+	dialer := self.dialer.clientDialer(settings)
+	return func(t *testing.T, authority string) {
+		testTlsHelloWebSocket(t, dialer, authority)
+	}
+}
+
 // Use the same request handler as the private dialer fixture.
 func TlsHelloConformanceHandlerForTest() http.Handler {
 	return testTlsHelloHandler()

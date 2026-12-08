@@ -143,9 +143,10 @@ func chromeGreaseValue() uint16 {
 
 // Whether a dial path can carry the Chrome hello and read its negotiated ALPN.
 func chromeClientHelloApplies(fingerprint string, config *tls.Config, readsTlsConnectionState bool) bool {
-	if !chromeClientHelloSelected(fingerprint) {
-		return false
-	}
+	return chromeClientHelloSelected(fingerprint) && chromeClientHelloCompatible(config, readsTlsConnectionState)
+}
+
+func chromeClientHelloCompatible(config *tls.Config, readsTlsConnectionState bool) bool {
 	if len(config.Certificates) != 0 || config.GetClientCertificate != nil {
 		return false
 	}
@@ -352,7 +353,9 @@ func (self *chromeSessionCache) Put(sessionKey string, session *utls.ClientSessi
 // one set of application protocols. Built once per path from the path's
 // configuration (`newClientTlsConfig`); safe for concurrent use.
 type clientTlsHandshaker struct {
-	chrome bool
+	chrome           bool
+	chromeCompatible bool
+	chromeCacheOnce  sync.Once
 	// the Chrome hello's tickets; nil for Go's hello, whose tickets live in the
 	// path's crypto/tls configuration
 	chromeSessionCache *chromeSessionCache
@@ -366,20 +369,31 @@ type clientTlsHandshaker struct {
 // and Go's hello everywhere else.
 func newClientTlsHandshaker(fingerprint string, config *tls.Config) *clientTlsHandshaker {
 	handshaker := &clientTlsHandshaker{
-		chrome: chromeClientHelloApplies(fingerprint, config, httpTransportReadsTlsConnectionState),
+		chromeCompatible: chromeClientHelloCompatible(config, httpTransportReadsTlsConnectionState),
 	}
+	handshaker.chrome = handshaker.chromeCompatible && chromeClientHelloSelected(fingerprint)
 	if handshaker.chrome {
-		handshaker.chromeSessionCache = newChromeSessionCache()
-		handshaker.chainCache = processTlsVerifiedChainCache
+		handshaker.initChromeCaches()
 	}
 	return handshaker
+}
+
+func (self *clientTlsHandshaker) initChromeCaches() {
+	self.chromeCacheOnce.Do(func() {
+		self.chromeSessionCache = newChromeSessionCache()
+		self.chainCache = processTlsVerifiedChainCache
+	})
+}
+
+func (self *clientTlsHandshaker) chromeForDial() bool {
+	return self.chromeCompatible && tlsHelloChromeFor(tlsHelloGate.Load(), self.chrome)
 }
 
 // Runs the handshake over conn. config is the dial's own clone of the path's
 // configuration, its server name set. On error the tls connection is closed,
 // and with it conn.
-func (self *clientTlsHandshaker) handshake(ctx context.Context, conn net.Conn, config *tls.Config) (net.Conn, error) {
-	if !self.chrome {
+func (self *clientTlsHandshaker) handshakeWithHello(ctx context.Context, conn net.Conn, config *tls.Config, chrome bool) (net.Conn, error) {
+	if !chrome {
 		tlsConn := tls.Client(conn, config)
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			tlsConn.Close()
@@ -387,6 +401,7 @@ func (self *clientTlsHandshaker) handshake(ctx context.Context, conn net.Conn, c
 		}
 		return tlsConn, nil
 	}
+	self.initChromeCaches()
 	trustAnchors := !trustAnchorsSuppressed(ctx)
 	if trace := trustAnchorTraceFrom(ctx); trace != nil && trustAnchors {
 		trace.sent.Store(true)

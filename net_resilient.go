@@ -117,6 +117,8 @@ func newResilientDialTlsContext(
 		// fallback can own the connection between the connect and the
 		// handshake -- it has to read the family off it before a failed
 		// handshake takes it away.
+		// Keep the same hello across address family and certificate retries.
+		chrome := tlsHandshaker.chromeForDial()
 		handshake := func(ctx context.Context, conn net.Conn) (net.Conn, error) {
 			rconn := newResilientTlsConn(conn, fragment, reorder, segment)
 
@@ -133,7 +135,7 @@ func newResilientDialTlsContext(
 				tlsCtx, tlsCancel := context.WithTimeout(ctx, connectSettings.TlsTimeout)
 				defer tlsCancel()
 				// closes the tls connection, and rconn under it, on error
-				tlsConn, err = tlsHandshaker.handshake(tlsCtx, ownedConn, tlsConfig)
+				tlsConn, err = tlsHandshaker.handshakeWithHello(tlsCtx, ownedConn, tlsConfig, chrome)
 			}()
 			noteTlsHandshake(tlsPath, host, tlsStateOf(tlsConn), err)
 			if err != nil {
