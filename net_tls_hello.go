@@ -53,7 +53,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
-	"errors"
 	"math/rand/v2"
 	"net"
 	"os"
@@ -424,6 +423,9 @@ func (self *clientTlsHandshaker) handshake(ctx context.Context, conn net.Conn, c
 		// peer that does not speak tls reads the same whichever hello was sent
 		switch handshakeErr := err.(type) {
 		case *utls.CertificateVerificationError:
+			if trace := trustAnchorTraceFrom(ctx); trace != nil && trustAnchors {
+				trace.certFailed.Store(true)
+			}
 			return nil, &tls.CertificateVerificationError{
 				UnverifiedCertificates: handshakeErr.UnverifiedCertificates,
 				Err:                    handshakeErr.Err,
@@ -466,6 +468,10 @@ type trustAnchorTraceKey struct{}
 
 type trustAnchorTrace struct {
 	sent atomic.Bool
+	// a handshake that sent the extension failed its certificate check. The
+	// dial can return another error than that one: the family fallback
+	// returns the first attempt's timeout when the other family then fails.
+	certFailed atomic.Bool
 }
 
 func trustAnchorsSuppressed(ctx context.Context) bool {
@@ -487,13 +493,9 @@ func dialRetryingWithoutTrustAnchors(
 ) (net.Conn, error) {
 	trace := &trustAnchorTrace{}
 	conn, err := dial(context.WithValue(ctx, trustAnchorTraceKey{}, trace))
-	if err == nil || ctx.Err() != nil || !trace.sent.Load() {
+	if err == nil || ctx.Err() != nil || !trace.sent.Load() || !trace.certFailed.Load() {
 		return conn, err
 	}
-	var verifyErr *tls.CertificateVerificationError
-	if !errors.As(err, &verifyErr) {
-		return conn, err
-	}
-	glog.Infof("[tls]the certificate check failed after the trust anchors extension, dialing again without it: %s\n", err)
+	glog.Infof("[tls]the certificate check failed after the trust anchors extension, dialing again without it (the first dial returned: %s)\n", err)
 	return dial(context.WithValue(ctx, trustAnchorContextKey{}, true))
 }
