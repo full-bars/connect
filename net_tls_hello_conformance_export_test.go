@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"slices"
 	"testing"
+
+	utls "github.com/refraction-networking/utls"
 )
 
 // An external view of one existing private fixture row, with its full dialer
@@ -53,3 +55,23 @@ func TlsHelloConformanceProtocolsForTest() (httpProtocols, webSocketProtocols []
 }
 
 const TlsHelloConformanceHttpStateForTest = httpTransportReadsTlsConnectionState
+
+// One Chrome hello spec and the protocols its dial offers.
+type ChromeClientHelloSpecForTest struct {
+	Protocols []string
+	Spec      *utls.ClientHelloSpec
+}
+
+// The Chrome hello specs the dialers build for the api path, the websocket path
+// and a dial that offers no protocols, for the external trust anchors test.
+func ChromeClientHelloSpecsForTest() ([]ChromeClientHelloSpecForTest, error) {
+	specs := []ChromeClientHelloSpecForTest{}
+	for _, protocols := range [][]string{clientHttpNextProtos, clientWebSocketNextProtos, nil} {
+		spec, err := chromeClientHelloSpec(protocols)
+		if err != nil {
+			return nil, err
+		}
+		specs = append(specs, ChromeClientHelloSpecForTest{Protocols: protocols, Spec: spec})
+	}
+	return specs, nil
+}

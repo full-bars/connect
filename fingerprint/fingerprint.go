@@ -86,6 +86,8 @@ type ClientHelloFingerprint struct {
 	// not compared directly; the grease and pre_shared_key positions in it
 	// are (diff.go).
 	ExtensionTypes []uint16
+	// ExtensionPayloads stores the last payload of each extension type.
+	ExtensionPayloads map[uint16][]byte
 	// supported_groups (named_group_list) in wire order, grease in place.
 	SupportedGroups []uint16
 	// the groups the key_share extension carries a share for, in wire order,
@@ -161,6 +163,10 @@ func ParseClientHello(handshakeMessage []byte) (*ClientHelloFingerprint, error) 
 			return malformed("extension header")
 		}
 		fingerprint.ExtensionTypes = append(fingerprint.ExtensionTypes, extensionType)
+		if fingerprint.ExtensionPayloads == nil {
+			fingerprint.ExtensionPayloads = make(map[uint16][]byte)
+		}
+		fingerprint.ExtensionPayloads[extensionType] = append([]byte(nil), data...)
 		if err := fingerprint.readExtension(extensionType, data); err != nil {
 			return nil, err
 		}

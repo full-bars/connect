@@ -464,8 +464,10 @@ func newNormalDialTlsContext(
 		}
 		// DialContext preserves injected userspace networks in tests and proxy
 		// routing in production before wrapping the resulting connection in TLS.
-		return dialControlTlsWithFamilyFallback(
-			ctx, &settings.ConnectSettings, network, addr, settings.DialContext, handshake)
+		return dialRetryingWithoutTrustAnchors(ctx, func(ctx context.Context) (net.Conn, error) {
+			return dialControlTlsWithFamilyFallback(
+				ctx, &settings.ConnectSettings, network, addr, settings.DialContext, handshake)
+		})
 	}
 }
 
