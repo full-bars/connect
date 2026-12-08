@@ -335,8 +335,12 @@ func TestH3DialCancelInEachPhase(t *testing.T) {
 			time.Sleep(c.after)
 			synctest.Wait()
 			publishCount := fixture.publishCount.Load()
-			if publishCount == 1 != (c.what == "connected") {
-				t.Errorf("%s: published %d", c.what, publishCount)
+			wantPublished := int64(0)
+			if c.what == "connected" {
+				wantPublished = 1
+			}
+			if publishCount != wantPublished {
+				t.Errorf("%s: published %d, want %d", c.what, publishCount, wantPublished)
 			}
 			start := time.Now()
 			closeCtx, cancelClose := context.WithTimeout(context.Background(), time.Minute)

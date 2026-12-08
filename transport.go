@@ -3821,7 +3821,7 @@ func (self *PlatformTransport) runH3(
 			// a cancel that came after the auth reply was read has closed the
 			// connection, or is closing it: the attempt fails instead of
 			// publishing a closed connection
-			if !stopCancelClose() {
+			if !stopCancelClose() || attemptCtx.Err() != nil {
 				return nil, attemptCtx.Err()
 			}
 			success = true
