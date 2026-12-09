@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+
+	quic "github.com/urnetwork/quic-go"
 )
 
 // A canceled dial is local (a racing transport, a closing window), not evidence
@@ -26,6 +28,12 @@ func TestIsCanceledDial(t *testing.T) {
 		{"refused stays backend evidence", errors.New("dial tcp 1.2.3.4:443: connect: connection refused"), false},
 		{"dns stays backend evidence", errors.New("dial tcp: lookup connect.example: no such host"), false},
 		{"deadline stays backend evidence", context.DeadlineExceeded, false},
+		// quic-go spells a peer's RESET_STREAM "canceled by remote": the
+		// platform answered the dial by resetting the auth stream, which is
+		// backend evidence. Only the typed error tells it from a local cancel.
+		{"remote stream reset stays backend evidence", &quic.StreamError{StreamID: 0, ErrorCode: 1, Remote: true}, false},
+		{"wrapped remote stream reset", fmt.Errorf("auth read: %w", &quic.StreamError{StreamID: 4, ErrorCode: 0, Remote: true}), false},
+		{"local stream reset is a cancellation", &quic.StreamError{StreamID: 0, ErrorCode: 1}, true},
 	}
 	for _, c := range cases {
 		if got := isCanceledDial(c.err); got != c.want {

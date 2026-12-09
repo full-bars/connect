@@ -1083,12 +1083,22 @@ func (self *PlatformTransport) withinNoRouteHoldGrace() bool {
 // than evidence about the backend. Cancellations arrive wrapped and spelled
 // differently by layer (context gives "context canceled", the runtime poller
 // gives "operation was canceled"), so the typed check is not enough on its own.
+//
+// A stream the platform reset is not one of them. quic-go spells a peer's
+// RESET_STREAM "stream N canceled by remote with error code M", so the spelling
+// alone cannot tell the platform's answer to the auth exchange from this
+// process closing its own dial. The typed remote error can: it is the backend
+// refusing the dial, and it advances the failure backoff like any other.
 func isCanceledDial(err error) bool {
 	if err == nil {
 		return false
 	}
 	if errors.Is(err, context.Canceled) {
 		return true
+	}
+	var streamError *quic.StreamError
+	if errors.As(err, &streamError) && streamError.Remote {
+		return false
 	}
 	message := strings.ToLower(err.Error())
 	return strings.Contains(message, "canceled") || strings.Contains(message, "cancelled")
