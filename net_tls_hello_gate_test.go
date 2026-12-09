@@ -18,7 +18,7 @@ func TestTlsClientHelloGateSelection(t *testing.T) {
 	cfg := &tls.Config{}
 	defaultDialer := newClientTlsHandshaker("", cfg)
 	chromeDialer := newClientTlsHandshaker(TlsClientHelloFingerprintChrome, cfg)
-	incompatible := newClientTlsHandshaker("", &tls.Config{MinVersion: tls.VersionTLS13})
+	incompatible := newClientTlsHandshaker("", &tls.Config{MaxVersion: tls.VersionTLS12})
 	if TlsClientHelloChrome() || defaultDialer.chromeForDial() || !chromeDialer.chromeForDial() {
 		t.Fatal("unset gate did not honor the environment and explicit fingerprints")
 	}
