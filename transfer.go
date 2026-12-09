@@ -4969,6 +4969,10 @@ func (self *Client) run() {
 		// word for a source, so a frame naming the platform or this client is
 		// forged there.
 		bindingDelivers := disposition.transportType == TransportTypeP2p && p2pSourceBindingMode() != p2pSourceModeDrop
+		// A p2p lane that binds no source is a custom carrier: it has no
+		// adjacent peer, the binding rules do not apply to it
+		// (p2p_source_controls.go), and its frames are delivered as before.
+		customCarrier := disposition.transportType == TransportTypeP2p && boundSourceId == (Id{})
 		if !platformAttributesSource && !bindingDelivers && boundSourceId == (Id{}) &&
 			(path.SourceId == ControlId || path.SourceId == self.clientId) {
 			if path.SourceId == ControlId {
@@ -4980,7 +4984,7 @@ func (self *Client) run() {
 			MessagePoolReturn(transferFrameBytes)
 			continue
 		}
-		if !sourceAuthenticated && !bindingDelivers {
+		if !sourceAuthenticated && !bindingDelivers && !customCarrier {
 			// An unbound custom route can deliver records for an existing
 			// session. Reject other bodies before allocating any named state.
 			scan, status := scanReceiveMemoryPack(transferFrameBytes, path)
