@@ -462,7 +462,13 @@ func (self *clientTlsHandshaker) handshakeWithHello(ctx context.Context, conn ne
 		}
 	}
 	err = uconn.HandshakeContext(ctx)
-	self.keyExchangePolicy.noteHello(ctx, config.ServerName, self.fragmented, uconn.HandshakeState.ServerHello != nil, err)
+	// a dial that failed its certificate check after sending the trust anchors
+	// extension is made again without it (dialRetryingWithoutTrustAnchors): that
+	// second hello is our own retry on the same dial, not another sample of how
+	// the network treats a Chrome hello, and the dial already counted
+	if trustAnchors {
+		self.keyExchangePolicy.noteHello(ctx, config.ServerName, self.fragmented, uconn.HandshakeState.ServerHello != nil, err)
+	}
 	if err != nil {
 		uconn.Close()
 		// crypto/tls's type where it has one, so a refused certificate or a
