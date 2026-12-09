@@ -3381,10 +3381,12 @@ func requiredPostQuantumTLSConfig(config *tls.Config, mode EncryptionMode) *tls.
 
 // requiredPostQuantumNegotiationError rejects a completed handshake that does
 // not meet required mode: TLS 1.3 with a post-quantum key exchange. The config
-// filter above makes this unreachable through a normal config (a TLS 1.2 peer
-// cannot complete a TLS 1.3-only handshake, and only post-quantum groups are
-// offered), so this is defense in depth against a config replaced under the
-// handshake.
+// filter above makes this unreachable for the config it narrows, but a
+// GetConfigForClient callback is kept (certificate rotation) and its returned
+// config decides the exchanged terms on its own, so this completed-handshake
+// check is the gate whenever the callback replaces the config. For a config
+// without a callback it stays defense in depth: a TLS 1.2 peer cannot complete
+// a TLS 1.3-only handshake, and only post-quantum groups are offered.
 func requiredPostQuantumNegotiationError(state tls.ConnectionState) error {
 	if state.Version == tls.VersionTLS13 && isPostQuantumKeyExchange(state.CurveID) {
 		return nil
@@ -3704,9 +3706,10 @@ func (self *EncryptionSessionManager) sessionTlsConfigWithLock(role sequenceTlsR
 		}
 	}
 	if config != nil && self.settings.Mode == EncryptionModeRequired {
-		// Required mode also needs TLS 1.3 and must refuse a config whose
-		// version interval or a GetConfigForClient callback could still
-		// negotiate a classical key exchange (see requiredPostQuantumTLSConfig).
+		// Required mode also needs TLS 1.3 and keeps only post-quantum groups.
+		// A GetConfigForClient callback stays, because certificate rotation
+		// needs it; the completed handshake is checked instead
+		// (requiredPostQuantumNegotiationError), never the callback's config.
 		return requiredPostQuantumTLSConfig(config, self.settings.Mode)
 	}
 	return config
