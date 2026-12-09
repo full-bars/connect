@@ -30,31 +30,29 @@ type providerLocalEntryRig struct {
 }
 
 func newProviderLocalEntryRig(t *testing.T, cidrs ...string) *providerLocalEntryRig {
-	return newProviderLocalEntryRigWith(t, NewNoContractClientOob(), nil, cidrs...)
+	return newProviderLocalEntryRigWithClient(t, NewNoContractClientOob(), nil, cidrs...)
 }
 
-// newProviderLocalEntryRigWith is the rig over the given out-of-band control
-// and client settings adjustments.
-func newProviderLocalEntryRigWith(t *testing.T, oob OutOfBandControl, configureClient func(*ClientSettings), cidrs ...string) *providerLocalEntryRig {
+// newProviderLocalEntryRig with the provider client's out-of-band control
+// `oob`, and `configure`, when set, applied to its settings.
+func newProviderLocalEntryRigWithClient(t *testing.T, oob OutOfBandControl, configure func(*ClientSettings), cidrs ...string) *providerLocalEntryRig {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
 	clientSettings := DefaultClientSettings()
-	if configureClient != nil {
-		configureClient(clientSettings)
-	}
 	// Admit every diagnostics frame before its worker runs. A zero-sized
 	// channel can still admit when the worker is ready, so it cannot keep
 	// providerDiagnosticsMessage readable after ClientReceive publishes.
 	clientSettings.SendBufferSettings.SequenceBufferSize = 16
-	if clientSettings.SendBufferSettings.beforeRunSendSequenceForTest == nil {
-		clientSettings.SendBufferSettings.beforeRunSendSequenceForTest = func(sendSequenceId) {
-			<-ctx.Done()
-		}
+	clientSettings.SendBufferSettings.beforeRunSendSequenceForTest = func(sendSequenceId) {
+		<-ctx.Done()
 	}
 	clientSettings.SendBufferSettings.AckBufferSize = 0
 	clientSettings.ReceiveBufferSettings.SequenceBufferSize = 0
 	clientSettings.ForwardBufferSettings.SequenceBufferSize = 0
+	if configure != nil {
+		configure(clientSettings)
+	}
 	providerClient := NewClient(ctx, NewId(), oob, clientSettings)
 	t.Cleanup(func() {
 		cancel()
@@ -182,20 +180,19 @@ func providerLocalEntryFlow(protocol IpProtocol, destination string, port int) *
 }
 
 // A consumer's frame to the provider's own global IPv6 address, its router
-// or the rest of its /56 never reaches the exit LocalUserNat, over tcp or udp,
-// and is counted as a provider-local drop; an ordinary public destination of
-// the same family still egresses, and so does the next /56.
+// or its other subnets never reaches the exit LocalUserNat, over tcp or udp,
+// and is counted as a provider-local drop, not an incident; an ordinary
+// public destination of the same family still egresses.
 func TestRemoteUserNatProviderRefusesProviderHostAtClientReceive(t *testing.T) {
 	rig := newProviderLocalEntryRig(t, "2001:20:0:1234::10/64", "203.0.113.10/32")
 	source := SourceId(NewId())
 
 	blocked := []*IpPath{
-		providerLocalEntryFlow(IpProtocolTcp, "2a01:4f8:c17:1234::10", 8080),
-		providerLocalEntryFlow(IpProtocolTcp, "2a01:4f8:c17:1234::10", 443),
-		providerLocalEntryFlow(IpProtocolTcp, "2a01:4f8:c17:1234::1", 80),
-		providerLocalEntryFlow(IpProtocolTcp, "2a01:4f8:c17:1234:ffff:ffff:ffff:ffff", 2375),
-		providerLocalEntryFlow(IpProtocolUdp, "2a01:4f8:c17:1234::1", 53),
-		providerLocalEntryFlow(IpProtocolTcp, "2a01:4f8:c17:12ab::5", 443),
+		providerLocalEntryFlow(IpProtocolTcp, "2001:20:0:1234::10", 8080),
+		providerLocalEntryFlow(IpProtocolTcp, "2001:20:0:1234::10", 443),
+		providerLocalEntryFlow(IpProtocolTcp, "2001:20:0:1234::1", 80),
+		providerLocalEntryFlow(IpProtocolTcp, "2001:20:0:12ab::5", 2375),
+		providerLocalEntryFlow(IpProtocolUdp, "2001:20:0:1234::1", 53),
 		providerLocalEntryFlow(IpProtocolTcp, "203.0.113.10", 8080),
 	}
 	for i, flow := range blocked {
@@ -213,16 +210,8 @@ func TestRemoteUserNatProviderRefusesProviderHostAtClientReceive(t *testing.T) {
 		t.Fatalf("an ordinary public destination did not reach the exit: admitted %v", rig.admitted)
 	}
 	rig.awaitDial(t, "[2001:20::7]:443")
-	// The next /56 is outside the provider-local range.
-	neighbour := providerLocalEntryFlow(IpProtocolTcp, "2a01:4f8:c17:1300::1", 443)
-	neighbour.SourcePort = 44001
-	rig.receive(t, source, neighbour)
-	if !rig.admittedTo("2a01:4f8:c17:1300::1") {
-		t.Fatalf("the next /56 did not reach the exit: admitted %v", rig.admitted)
-	}
-	rig.awaitDial(t, "[2a01:4f8:c17:1300::1]:443")
-	if len(rig.admitted) != 2 {
-		t.Fatalf("admitted %d packets, want only the two public ones: %v", len(rig.admitted), rig.admitted)
+	if len(rig.admitted) != 1 {
+		t.Fatalf("admitted %d packets, want only the public one: %v", len(rig.admitted), rig.admitted)
 	}
 
 	reasons := rig.provider.SecurityPolicyReasons(false)
@@ -231,57 +220,134 @@ func TestRemoteUserNatProviderRefusesProviderHostAtClientReceive(t *testing.T) {
 			t.Errorf("%s %s: no provider-local count; reasons = %v", flow.Protocol, flow.DestinationHostPort(), reasons)
 		}
 	}
-	// a provider-local refusal is a drop, never an abuse incident
 	stats := rig.provider.SecurityPolicyStats(false)
-	if count := stats[SecurityPolicyResultIncident][newSecurityDestinationPort(blocked[0])]; count != 0 {
-		t.Errorf("an incident for the provider's own address: stats = %v", stats)
-	}
 	if count := stats[SecurityPolicyResultDrop][newSecurityDestinationPort(blocked[0])]; count == 0 {
 		t.Errorf("no drop for the provider's own address: stats = %v", stats)
+	}
+	if count := stats[SecurityPolicyResultIncident][newSecurityDestinationPort(blocked[0])]; count != 0 {
+		t.Errorf("the provider's own address is an incident: stats = %v", stats)
 	}
 	if diagnostics := rig.diagnosticsSnapshot(t, source.SourceId); diagnostics.blockIngressPacketCount != uint64(len(blocked)) {
 		t.Errorf("provider diagnostics = %+v, want %d blocked ingress packets", diagnostics, len(blocked))
 	}
 }
 
-// A provider-local refusal is a drop and not an incident, so neither the
-// packet path nor the fragment path reports the consumer for abuse. With peer
-// audits on, a frame to the provider's own address, whole or fragmented,
-// sends no abuse audit, while a not-public destination still does.
-func TestRemoteUserNatProviderDropsProviderLocalWithoutAbuseReport(t *testing.T) {
+// With audits on, a provider-local or service anycast destination at the
+// provider's real entry point is still a drop that reports no one: a consumer
+// cannot know the provider's addresses or the network in front of it, so the
+// refusal sends no abuse audit of its source. A non-public destination stays
+// an incident, one abuse audit of its source. Every refused packet is counted
+// in the source's diagnostics either way.
+func TestRemoteUserNatProviderProviderLocalDropReportsNoAbuse(t *testing.T) {
 	oob := &peerAuditRecordingOob{}
-	rig := newProviderLocalEntryRigWith(t, oob, func(settings *ClientSettings) {
+	rig := newProviderLocalEntryRigWithClient(t, oob, func(settings *ClientSettings) {
 		settings.SendPeerAudits = true
-	}, "2a01:4f8:c17:1234::10/64")
-	source := TransferPath{SourceId: NewId()}
+		// keep the client key registration out of the recorded control
+		settings.beforeClientKeyPublishForTest = func() { <-t.Context().Done() }
+	}, "2001:20:0:1234::10/64", "203.0.113.10/32")
+	source := SourceId(NewId())
 
-	// a whole frame to the provider's own address: refused, not reported
-	local := providerLocalEntryFlow(IpProtocolTcp, "2a01:4f8:c17:1234::10", 8080)
-	local.SourcePort = 46000
-	rig.receive(t, source, local)
-	// the same destination as two fragments of one udp datagram
-	src := "fd00::9"
-	dst := "2a01:4f8:c17:1234::10"
-	datagram := testIpv6Udp(src, dst, nil, 46001, 53, fragmentTestPayload(100))
-	transport := datagram[Ipv6HeaderSize:]
-	first := testIpv6FragmentPacket(src, dst, true, byte(ipProtocolNumberUdp), 0, true, 0x5eed1, transport[:64])
-	last := testIpv6FragmentPacket(src, dst, true, byte(ipProtocolNumberUdp), 64, false, 0x5eed1, transport[64:])
-	rig.receivePacket(t, source, first)
-	rig.receivePacket(t, source, last)
-	if len(rig.admitted) != 0 {
-		t.Fatalf("a provider-local packet reached the exit: %v", rig.admitted)
+	blocked := []*IpPath{
+		providerLocalEntryFlow(IpProtocolTcp, "2001:20:0:1234::10", 8080),
+		providerLocalEntryFlow(IpProtocolTcp, "2001:20:0:1234::1", 80),
+		providerLocalEntryFlow(IpProtocolTcp, "203.0.113.10", 8080),
+		// port control and turn anycast, answered by the network in front of
+		// the provider
+		providerLocalEntryFlow(IpProtocolUdp, "192.0.0.9", 5351),
+		providerLocalEntryFlow(IpProtocolUdp, "2001:1::2", 3478),
+	}
+	for i, flow := range blocked {
+		flow.SourcePort = 50000 + i
+		rig.receive(t, source, flow)
+		if rig.admittedTo(flow.DestinationIp.String()) {
+			t.Fatalf("%s %s: reached the exit LocalUserNat", flow.Protocol, flow.DestinationHostPort())
+		}
 	}
 	if packs := oob.recordedPacks(); len(packs) != 0 {
-		t.Fatalf("%d abuse reports for provider-local refusals, want none", len(packs))
+		t.Fatalf("provider-local refusals sent %d abuse audit packs, want none: %+v", len(packs), packs)
+	}
+	stats := rig.provider.SecurityPolicyStats(false)
+	reasons := rig.provider.SecurityPolicyReasons(false)
+	for _, flow := range blocked {
+		destination := newSecurityDestinationPort(flow)
+		if count := reasons[SecurityPolicyReasonProviderLocal][destination]; count == 0 {
+			t.Errorf("%s %s: no provider-local count; reasons = %v", flow.Protocol, flow.DestinationHostPort(), reasons)
+		}
+		if count := stats[SecurityPolicyResultDrop][destination]; count == 0 {
+			t.Errorf("%s %s: no drop; stats = %v", flow.Protocol, flow.DestinationHostPort(), stats)
+		}
+		if count := stats[SecurityPolicyResultIncident][destination]; count != 0 {
+			t.Errorf("%s %s: an incident; stats = %v", flow.Protocol, flow.DestinationHostPort(), stats)
+		}
 	}
 
-	// a not-public destination is still an incident, and still reported
-	notPublic := providerLocalEntryFlow(IpProtocolTcp, "10.0.0.5", 8080)
-	notPublic.SourcePort = 46002
-	rig.receive(t, source, notPublic)
+	private := providerLocalEntryFlow(IpProtocolTcp, "10.0.0.5", 8081)
+	private.SourcePort = 50100
+	rig.receive(t, source, private)
+	if rig.admittedTo("10.0.0.5") {
+		t.Fatal("a private destination reached the exit LocalUserNat")
+	}
 	packs := oob.recordedPacks()
-	if len(packs) != 1 || len(packs[0].audits) != 1 || !packs[0].audits[0].Abuse {
-		t.Fatalf("abuse reports = %+v, want one abuse audit for the not-public destination", packs)
+	if len(packs) != 1 || packs[0].frameCount != 1 || len(packs[0].audits) != 1 {
+		t.Fatalf("a not-public incident sent %+v, want one abuse audit alone", packs)
+	}
+	audit := packs[0].audits[0]
+	if reportedId, err := IdFromBytes(audit.PeerId); err != nil || !audit.Abuse || reportedId != source.SourceId {
+		t.Fatalf("not-public audit = %v, want an abuse audit of the source", audit)
+	}
+	if count := rig.provider.SecurityPolicyStats(false)[SecurityPolicyResultIncident][newSecurityDestinationPort(private)]; count == 0 {
+		t.Errorf("no incident for the private destination")
+	}
+	if diagnostics := rig.diagnosticsSnapshot(t, source.SourceId); diagnostics.blockIngressPacketCount != uint64(len(blocked)+1) {
+		t.Errorf("provider diagnostics = %+v, want %d blocked ingress packets", diagnostics, len(blocked)+1)
+	}
+}
+
+// At the provider's real entry point the guard admits what is only next to
+// the provider host: a neighbor and the gateway on its shared IPv4 /24, the
+// first address past a /28 static block, and a host inside a /40 interface
+// prefix but outside the /56 around the provider's address each reach the
+// exit LocalUserNat and are dialed, while the host's own addresses, the /28
+// block and the /56 stay refused.
+func TestRemoteUserNatProviderEgressesInterfaceSubnetNeighbors(t *testing.T) {
+	rig := newProviderLocalEntryRig(t, "203.0.113.10/24", "198.51.100.20/28", "2001:20:0:1234::10/40")
+	source := SourceId(NewId())
+
+	blocked := []*IpPath{
+		providerLocalEntryFlow(IpProtocolTcp, "203.0.113.10", 443),
+		providerLocalEntryFlow(IpProtocolTcp, "198.51.100.16", 443),
+		providerLocalEntryFlow(IpProtocolTcp, "198.51.100.31", 443),
+		providerLocalEntryFlow(IpProtocolTcp, "2001:20:0:1234::10", 443),
+		providerLocalEntryFlow(IpProtocolTcp, "2001:20:0:12ab::5", 443),
+	}
+	for i, flow := range blocked {
+		flow.SourcePort = 51000 + i
+		rig.receive(t, source, flow)
+		if rig.admittedTo(flow.DestinationIp.String()) {
+			t.Fatalf("%s %s: reached the exit LocalUserNat", flow.Protocol, flow.DestinationHostPort())
+		}
+	}
+
+	neighbors := []struct {
+		destination string
+		address     string
+	}{
+		{"203.0.113.11", "203.0.113.11:443"},
+		{"203.0.113.1", "203.0.113.1:443"},
+		{"198.51.100.32", "198.51.100.32:443"},
+		{"2001:20:0:5678::1", "[2001:20:0:5678::1]:443"},
+	}
+	for i, c := range neighbors {
+		flow := providerLocalEntryFlow(IpProtocolTcp, c.destination, 443)
+		flow.SourcePort = 51100 + i
+		rig.receive(t, source, flow)
+		if !rig.admittedTo(c.destination) {
+			t.Fatalf("%s did not reach the exit: admitted %v", c.destination, rig.admitted)
+		}
+		rig.awaitDial(t, c.address)
+	}
+	if len(rig.admitted) != len(neighbors) {
+		t.Fatalf("admitted %d packets, want only the %d neighbors: %v", len(rig.admitted), len(neighbors), rig.admitted)
 	}
 }
 
@@ -388,21 +454,20 @@ func TestProviderRefusesEveryInterfaceKind(t *testing.T) {
 	sourcePort := 49000
 	for _, c := range []struct {
 		destination string
+		result      SecurityPolicyResult
 		reason      SecurityPolicyReason
-		want        SecurityPolicyResult
 	}{
-		// this host and its links: a drop, which reports no abuse
-		{"2a01:4f8:c17:1234::10", SecurityPolicyReasonProviderLocal, SecurityPolicyResultDrop},
-		{"2a01:4f8:c17:1234::1", SecurityPolicyReasonProviderLocal, SecurityPolicyResultDrop},
-		{"198.51.100.77", SecurityPolicyReasonProviderLocal, SecurityPolicyResultDrop},
-		{"203.0.113.1", SecurityPolicyReasonProviderLocal, SecurityPolicyResultDrop},
-		{"2a01:4f8:c17:2000::2", SecurityPolicyReasonProviderLocal, SecurityPolicyResultDrop},
-		// an address class the public rule refuses: still an incident
-		{"100.101.102.104", SecurityPolicyReasonNotPublic, SecurityPolicyResultIncident},
-		{"fd7a:115c:a1e0::6", SecurityPolicyReasonNotPublic, SecurityPolicyResultIncident},
-		{"172.17.0.2", SecurityPolicyReasonNotPublic, SecurityPolicyResultIncident},
-		{"127.0.0.1", SecurityPolicyReasonNotPublic, SecurityPolicyResultIncident},
-		{"::1", SecurityPolicyReasonNotPublic, SecurityPolicyResultIncident},
+		{"2001:20:0:1234::10", SecurityPolicyResultDrop, SecurityPolicyReasonProviderLocal},
+		{"2001:20:0:1234::1", SecurityPolicyResultDrop, SecurityPolicyReasonProviderLocal},
+		{"198.51.100.77", SecurityPolicyResultDrop, SecurityPolicyReasonProviderLocal},
+		{"203.0.113.1", SecurityPolicyResultDrop, SecurityPolicyReasonProviderLocal},
+		{"2001:20:0:2000::2", SecurityPolicyResultDrop, SecurityPolicyReasonProviderLocal},
+		{"203.0.113.200", SecurityPolicyResultAllow, SecurityPolicyReasonUnknown},
+		{"100.64.0.6", SecurityPolicyResultIncident, SecurityPolicyReasonNotPublic},
+		{"fd00:5::6", SecurityPolicyResultIncident, SecurityPolicyReasonNotPublic},
+		{"172.17.0.2", SecurityPolicyResultIncident, SecurityPolicyReasonNotPublic},
+		{"127.0.0.1", SecurityPolicyResultIncident, SecurityPolicyReasonNotPublic},
+		{"::1", SecurityPolicyResultIncident, SecurityPolicyReasonNotPublic},
 	} {
 		version := 6
 		if net.ParseIP(c.destination).To4() != nil {
@@ -412,10 +477,10 @@ func TestProviderRefusesEveryInterfaceKind(t *testing.T) {
 		sourcePort += 1
 		path.SourcePort = sourcePort
 		path.DestinationPort = 8080
-		if r, _ := policy.InspectIngress(protocol.ProvideMode_Public, path, nil); r != c.want {
-			t.Errorf("%s = %s, want %s", c.destination, r, c.want)
+		if r, _ := policy.InspectIngress(protocol.ProvideMode_Public, path, nil); r != c.result {
+			t.Errorf("%s = %s, want %s", c.destination, r, c.result)
 		}
-		if c.want != SecurityPolicyResultAllow {
+		if c.result != SecurityPolicyResultAllow {
 			if count := stats.Reasons(false)[c.reason][newSecurityDestinationPort(path)]; count == 0 {
 				t.Errorf("%s: no %s count", c.destination, c.reason)
 			}
@@ -423,20 +488,6 @@ func TestProviderRefusesEveryInterfaceKind(t *testing.T) {
 		path.SourcePort += 1000
 		if r, _ := policy.InspectIngress(protocol.ProvideMode_Network, path, nil); r != SecurityPolicyResultAllow {
 			t.Errorf("%s from a same-network peer = %s, want allow", c.destination, r)
-		}
-	}
-	// a neighbour on the wireguard interface's /24 and on a point-to-point
-	// /32 is public: only the interface address itself is local
-	for i, destination := range []string{"203.0.113.200", "198.51.100.78", "2a01:4f8:c17:2100::1"} {
-		version := 6
-		if net.ParseIP(destination).To4() != nil {
-			version = 4
-		}
-		path := testEgressPath(version, destination)
-		path.SourcePort = 50000 + i
-		path.DestinationPort = 8080
-		if r, _ := policy.InspectIngress(protocol.ProvideMode_Public, path, nil); r != SecurityPolicyResultAllow {
-			t.Errorf("%s = %s, want allow", destination, r)
 		}
 	}
 }
@@ -501,5 +552,42 @@ func TestRemoteUserNatProviderRefusesLinkLocalAndMetadataAtClientReceive(t *test
 		if count := stats[SecurityPolicyResultIncident][destination]; count == 0 {
 			t.Errorf("%s %s: no incident; stats = %v", flow.Protocol, flow.DestinationHostPort(), stats)
 		}
+	}
+}
+
+func TestRemoteUserNatProviderDropsProviderLocalWithoutAbuseReport(t *testing.T) {
+	oob := &peerAuditRecordingOob{}
+	rig := newProviderLocalEntryRigWithClient(t, oob, func(settings *ClientSettings) {
+		settings.SendPeerAudits = true
+	}, "2001:20:0:1234::10/64")
+	source := TransferPath{SourceId: NewId()}
+
+	// a whole frame to the provider's own address: refused, not reported
+	local := providerLocalEntryFlow(IpProtocolTcp, "2001:20:0:1234::10", 8080)
+	local.SourcePort = 46000
+	rig.receive(t, source, local)
+	// the same destination as two fragments of one udp datagram
+	src := "fd00::9"
+	dst := "2001:20:0:1234::10"
+	datagram := testIpv6Udp(src, dst, nil, 46001, 53, fragmentTestPayload(100))
+	transport := datagram[Ipv6HeaderSize:]
+	first := testIpv6FragmentPacket(src, dst, true, byte(ipProtocolNumberUdp), 0, true, 0x5eed1, transport[:64])
+	last := testIpv6FragmentPacket(src, dst, true, byte(ipProtocolNumberUdp), 64, false, 0x5eed1, transport[64:])
+	rig.receivePacket(t, source, first)
+	rig.receivePacket(t, source, last)
+	if len(rig.admitted) != 0 {
+		t.Fatalf("a provider-local packet reached the exit: %v", rig.admitted)
+	}
+	if packs := oob.recordedPacks(); len(packs) != 0 {
+		t.Fatalf("%d abuse reports for provider-local refusals, want none", len(packs))
+	}
+
+	// a not-public destination is still an incident, and still reported
+	notPublic := providerLocalEntryFlow(IpProtocolTcp, "10.0.0.5", 8080)
+	notPublic.SourcePort = 46002
+	rig.receive(t, source, notPublic)
+	packs := oob.recordedPacks()
+	if len(packs) != 1 || len(packs[0].audits) != 1 || !packs[0].audits[0].Abuse {
+		t.Fatalf("abuse reports = %+v, want one abuse audit for the not-public destination", packs)
 	}
 }

@@ -122,7 +122,7 @@ func TestSmartDialerOffKeepsExistingWeights(t *testing.T) {
 	fast := testDialer("fast", 0, 0.25, 10, 200*time.Millisecond, 0)
 	slow := testDialer("slow", 25, 0.25, 10, 6*time.Second, 0)
 
-	strategy := &ClientStrategy{dialers: map[*clientDialer]bool{fast: true, slow: true}}
+	strategy := &ClientStrategy{settings: DefaultClientStrategySettings(), dialers: map[*clientDialer]bool{fast: true, slow: true}}
 	weights := strategy.dialerWeights(false)
 
 	if weights[fast] != fast.Weight() {
@@ -150,7 +150,7 @@ func TestSmartDialerOnScalesByMeasuredCost(t *testing.T) {
 	fast := testDialer("fast", 0, 0.25, 10, 200*time.Millisecond, 0)
 	slow := testDialer("slow", 25, 0.25, 10, 20*time.Second, 0)
 	newStrategy := func() *ClientStrategy {
-		return &ClientStrategy{dialers: map[*clientDialer]bool{fast: true, slow: true}}
+		return &ClientStrategy{settings: DefaultClientStrategySettings(), dialers: map[*clientDialer]bool{fast: true, slow: true}}
 	}
 
 	// Off first: the base weights, with no measured-cost scaling applied.
