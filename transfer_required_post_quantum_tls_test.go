@@ -16,8 +16,9 @@ import (
 
 // A required session must never carry application data over a classical or
 // pre-TLS-1.3 key exchange. The curve filter alone does not stop TLS 1.2 static
-// RSA, so the config a required session presents must also be TLS 1.3 only and
-// must refuse a config that could be replaced per connection.
+// RSA, so the config a required session presents must also be TLS 1.3 only.
+// A GetConfigForClient replacement is allowed for certificate rotation; its
+// completed handshake is the gate (requiredPostQuantumNegotiationError).
 func TestRequiredPostQuantumTLSConfig(t *testing.T) {
 	t.Run("off mode leaves the config untouched", func(t *testing.T) {
 		config := &tls.Config{
@@ -209,10 +210,13 @@ func TestRequiredPostQuantumTLSConfigRefusesTLS12Peer(t *testing.T) {
 }
 
 // TestRequiredEpochFailsClosedWithoutAQuantumTlsConfig pins the fail-closed
-// path: when required mode leaves no usable config (no post-quantum group, a
-// TLS 1.2 ceiling, or a config callback), the epoch closes without a TLS
-// connection and carries an error naming the requirement, so the session never
-// falls back to plaintext or a classical exchange.
+// path: when required mode leaves no usable config (no post-quantum group or a
+// TLS 1.2 ceiling), the epoch closes without a TLS connection and carries an
+// error naming the requirement, so the session never falls back to plaintext or
+// a classical exchange. A config callback is not refused at build time; a
+// handshake it replaces the config for is gated by
+// requiredPostQuantumNegotiationError instead (see
+// TestRequiredCallbackReplacementFailsClosedAfterHandshake).
 func TestRequiredEpochFailsClosedWithoutAQuantumTlsConfig(t *testing.T) {
 	newSession := func(mode EncryptionMode) *peerEncryptionSession {
 		ctx, cancelCause := context.WithCancelCause(context.Background())
@@ -253,4 +257,237 @@ func TestRequiredEpochFailsClosedWithoutAQuantumTlsConfig(t *testing.T) {
 	if offEpoch.handshakeErr == nil || strings.Contains(offEpoch.handshakeErr.Error(), "post-quantum") {
 		t.Fatalf("off-mode epoch error = %v, want the plain unavailable message", offEpoch.handshakeErr)
 	}
+}
+
+// runRequiredCallbackHandshakeForTest drives one real TLS handshake through a
+// required-mode server session whose ServerTlsConfig carries a
+// GetConfigForClient callback returning a replacement config, and a live
+// tls.Client standing in for the peer. The replacement is what negotiates, so
+// these tests pin the post-handshake gate rather than the config filter.
+func runRequiredCallbackHandshakeForTest(
+	t *testing.T,
+	serverConfig *tls.Config,
+	clientConfig *tls.Config,
+) (*peerEncryptionSession, *tlsHandshakeEpoch, *tls.Conn, error) {
+	t.Helper()
+	settings := DefaultEncryptionSettings()
+	settings.Mode = EncryptionModeRequired
+	settings.IdentityProofResendInterval = 0
+	ctx, cancel := context.WithCancel(context.Background())
+	session := newPeerEncryptionSession(
+		ctx, nil, &Client{log: NewNoopLogger()}, NewId(),
+		sequenceTlsRoleServer, settings, serverConfig, false,
+	)
+	epochCtx, retire := context.WithCancel(session.ctx)
+	e := &tlsHandshakeEpoch{
+		ctx:               epochCtx,
+		cancel:            retire,
+		transport:         newSequenceTlsTransport(epochCtx),
+		handshakeDone:     make(chan struct{}),
+		establishmentDone: make(chan struct{}),
+	}
+	e.tlsConn = tls.Server(e.transport, serverConfig)
+	func() {
+		session.stateLock.Lock()
+		defer session.stateLock.Unlock()
+		session.epoch = e
+	}()
+	go session.runHandshake(e)
+
+	clientPipe, sessionPipe := net.Pipe()
+	t.Cleanup(func() {
+		clientPipe.Close()
+		sessionPipe.Close()
+		retire()
+		cancel()
+	})
+	// a liveness bound only: the gate does not depend on time
+	deadline := time.Now().Add(15 * time.Second)
+	clientPipe.SetDeadline(deadline)
+	sessionPipe.SetDeadline(deadline)
+	// the production outbox loop pumps these bytes as EncryptedControl
+	// handshake frames; here they go straight to the peer
+	go func() {
+		for {
+			b, err := e.transport.TakeOutbox(epochCtx)
+			if err != nil {
+				return
+			}
+			if 0 < len(b) {
+				if _, err := sessionPipe.Write(b); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	go func() {
+		buf := make([]byte, 16*1024)
+		for {
+			n, err := sessionPipe.Read(buf)
+			if 0 < n {
+				e.transport.Deliver(buf[:n])
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	client := tls.Client(clientPipe, clientConfig)
+	clientErr := client.Handshake()
+	select {
+	case <-e.handshakeDone:
+	case <-time.After(15 * time.Second):
+		t.Fatal("completeHandshake never ran for the epoch")
+	}
+	return session, e, client, clientErr
+}
+
+// A GetConfigForClient callback may replace the config requiredPostQuantumTLSConfig
+// narrowed, and then the wire handshake completes under the replacement's
+// terms. completeHandshake must reject that completed handshake before a cipher
+// exists, or the session would seal application frames under a classical group
+// or TLS 1.2.
+func TestRequiredCallbackReplacementFailsClosedAfterHandshake(t *testing.T) {
+	serverCert, err := generateSequenceTlsCertificate()
+	AssertEqual(t, nil, err)
+	clientCert, err := generateSequenceTlsCertificate()
+	AssertEqual(t, nil, err)
+
+	// the shape sessionTlsConfigWithLock hands a server session: the narrowed
+	// base config, with the rotation callback still on it
+	newServerConfig := func(replacement *tls.Config) *tls.Config {
+		config := &tls.Config{
+			Certificates:           []tls.Certificate{serverCert},
+			ClientAuth:             tls.RequireAnyClientCert,
+			MinVersion:             tls.VersionTLS13,
+			CurvePreferences:       append([]tls.CurveID(nil), DefaultSequencePostQuantumCurves...),
+			SessionTicketsDisabled: true,
+			GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+				return replacement, nil
+			},
+		}
+		required := requiredPostQuantumTLSConfig(config, EncryptionModeRequired)
+		if required == nil {
+			t.Fatal("requiredPostQuantumTLSConfig refused a config callback")
+		}
+		return required
+	}
+	// a peer that offers the hybrid first and the classical group as fallback,
+	// as a peer that has not locked itself to post-quantum does
+	classicalCapablePeer := func() *tls.Config {
+		config := DefaultSequenceClientTlsConfig()
+		config.Certificates = []tls.Certificate{clientCert}
+		return config
+	}
+
+	rejects := []struct {
+		name        string
+		replacement *tls.Config
+		client      *tls.Config
+		version     uint16
+		// zero means the group is not part of the contract under test
+		curve tls.CurveID
+	}{
+		{
+			name: "classical group",
+			replacement: &tls.Config{
+				Certificates:     []tls.Certificate{serverCert},
+				ClientAuth:       tls.RequireAnyClientCert,
+				MinVersion:       tls.VersionTLS13,
+				CurvePreferences: []tls.CurveID{tls.X25519},
+			},
+			client:  classicalCapablePeer(),
+			version: tls.VersionTLS13,
+			curve:   tls.X25519,
+		},
+		{
+			name: "tls 1.2",
+			replacement: &tls.Config{
+				Certificates: []tls.Certificate{serverCert},
+				ClientAuth:   tls.RequireAnyClientCert,
+				MinVersion:   tls.VersionTLS12,
+				MaxVersion:   tls.VersionTLS12,
+			},
+			client: &tls.Config{
+				InsecureSkipVerify: true,
+				Certificates:       []tls.Certificate{clientCert},
+				MinVersion:         tls.VersionTLS12,
+				MaxVersion:         tls.VersionTLS12,
+			},
+			version: tls.VersionTLS12,
+		},
+	}
+	for _, c := range rejects {
+		t.Run(c.name, func(t *testing.T) {
+			session, e, client, clientErr := runRequiredCallbackHandshakeForTest(
+				t, newServerConfig(c.replacement), c.client,
+			)
+			// the wire handshake did complete, which is exactly why the
+			// post-handshake check is the gate
+			if clientErr != nil {
+				t.Fatalf("the replacement config did not complete a handshake: %v", clientErr)
+			}
+			state := client.ConnectionState()
+			if state.Version != c.version || (c.curve != 0 && state.CurveID != c.curve) {
+				t.Fatalf("negotiated version %#x group %s, want %#x %s", state.Version, state.CurveID, c.version, c.curve)
+			}
+			if e.handshakeErr == nil ||
+				!strings.Contains(e.handshakeErr.Error(), "required post-quantum TLS negotiation failed") {
+				t.Fatalf("completeHandshake err = %v, want the required post-quantum negotiation error", e.handshakeErr)
+			}
+			// no cipher and no exporter: no application frame can be sealed
+			// or opened on this session
+			func() {
+				session.stateLock.Lock()
+				defer session.stateLock.Unlock()
+				if e.derivedTlsCipher != nil || e.tlsExporter != nil || e.identityProofSent {
+					t.Fatalf("a rejected handshake derived state: cipher=%v exporter=%d proofSent=%t",
+						e.derivedTlsCipher != nil, len(e.tlsExporter), e.identityProofSent)
+				}
+				if session.establishedEpoch != nil {
+					t.Fatal("a rejected handshake established the session")
+				}
+			}()
+			if session.Cipher() != nil {
+				t.Fatal("a rejected handshake exposed a cipher")
+			}
+		})
+	}
+
+	// the control: a callback that returns a post-quantum config completes, and
+	// the established session carries application data
+	t.Run("post-quantum control", func(t *testing.T) {
+		session, e, client, clientErr := runRequiredCallbackHandshakeForTest(t, newServerConfig(&tls.Config{
+			Certificates:     []tls.Certificate{serverCert},
+			ClientAuth:       tls.RequireAnyClientCert,
+			MinVersion:       tls.VersionTLS13,
+			CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
+		}), classicalCapablePeer())
+		if clientErr != nil {
+			t.Fatalf("the post-quantum callback did not complete a handshake: %v", clientErr)
+		}
+		if state := client.ConnectionState(); state.Version != tls.VersionTLS13 || state.CurveID != tls.X25519MLKEM768 {
+			t.Fatalf("negotiated version %#x group %s, want TLS 1.3 %s", state.Version, state.CurveID, tls.X25519MLKEM768)
+		}
+		if e.handshakeErr != nil {
+			t.Fatalf("completeHandshake err = %v, want none", e.handshakeErr)
+		}
+		// promote the epoch as a verified peer identity proof does; the proof
+		// exchange itself is covered by TestEndToEndHandshakeRecordsItsKeyExchange
+		func() {
+			session.stateLock.Lock()
+			defer session.stateLock.Unlock()
+			e.peerIdentityVerified = true
+			session.markEstablishedWithLock(e)
+		}()
+		cipher := session.Cipher()
+		if cipher == nil {
+			t.Fatal("a completed post-quantum callback handshake did not establish")
+		}
+		sealed, err := cipher.Seal([]byte("carried"))
+		AssertEqual(t, nil, err)
+		opened, err := cipher.Open(sealed)
+		AssertEqual(t, nil, err)
+		AssertEqual(t, "carried", string(opened))
+	})
 }
