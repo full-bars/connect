@@ -3337,16 +3337,20 @@ func pqeDisplay(curve tls.CurveID) (bool, string) {
 
 // requiredPostQuantumTLSConfig returns the TLS config a session in required
 // mode may use: TLS 1.3 only, with post-quantum key-exchange groups only. It
-// returns nil when the config cannot satisfy that — a TLS 1.2 ceiling, a
-// GetConfigForClient callback that could replace this config per connection,
-// or no post-quantum group — and the epoch build turns a nil config into a
-// closed epoch, so a required session never carries data.
+// returns nil when the config can never satisfy that — a TLS 1.2 ceiling, or no
+// post-quantum group — and the epoch build turns a nil config into a closed
+// epoch, so a required session never carries data.
+//
+// A GetConfigForClient callback stays, because that is how a live certificate
+// rotation hands out its config per connection, and dropping it would close
+// every required session of a peer that rotates. The callback's config decides
+// its own versions and groups, so the narrowing here cannot bind it; the
+// completed handshake is checked instead (requiredPostQuantumNegotiationError),
+// and an epoch that negotiated anything less fails closed before the first byte
+// of application data.
 func requiredPostQuantumTLSConfig(config *tls.Config, mode EncryptionMode) *tls.Config {
 	if config == nil || mode != EncryptionModeRequired {
 		return config
-	}
-	if config.GetConfigForClient != nil {
-		return nil
 	}
 	// A curve allowlist does not constrain static RSA key exchange in TLS 1.2.
 	// Required sessions need TLS 1.3 as well as a post-quantum group.

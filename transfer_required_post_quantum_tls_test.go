@@ -52,14 +52,23 @@ func TestRequiredPostQuantumTLSConfig(t *testing.T) {
 		}
 	})
 
-	t.Run("required refuses a config callback", func(t *testing.T) {
+	t.Run("required keeps a config callback for certificate rotation", func(t *testing.T) {
 		config := &tls.Config{
 			GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
 				return nil, nil
 			},
 		}
-		if got := requiredPostQuantumTLSConfig(config, EncryptionModeRequired); got != nil {
-			t.Fatalf("a GetConfigForClient callback was accepted as required config: %+v", got)
+		got := requiredPostQuantumTLSConfig(config, EncryptionModeRequired)
+		if got == nil {
+			t.Fatal("a GetConfigForClient callback was refused, which closes every required session of a peer that rotates its certificate")
+		}
+		// the static config still carries the floor and the curves, which
+		// crypto/tls uses when the callback returns no config
+		if got.MinVersion != tls.VersionTLS13 {
+			t.Fatalf("MinVersion = %#x, want TLS 1.3", got.MinVersion)
+		}
+		if slices.Contains(got.CurvePreferences, tls.X25519) {
+			t.Fatalf("required curves still carry a classical group: %v", got.CurvePreferences)
 		}
 	})
 
