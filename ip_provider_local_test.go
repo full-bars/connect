@@ -388,7 +388,6 @@ func TestProviderRefusesEveryInterfaceKind(t *testing.T) {
 	sourcePort := 49000
 	for _, c := range []struct {
 		destination string
-		result      SecurityPolicyResult
 		reason      SecurityPolicyReason
 		want        SecurityPolicyResult
 	}{
@@ -416,7 +415,7 @@ func TestProviderRefusesEveryInterfaceKind(t *testing.T) {
 		if r, _ := policy.InspectIngress(protocol.ProvideMode_Public, path, nil); r != c.want {
 			t.Errorf("%s = %s, want %s", c.destination, r, c.want)
 		}
-		if c.result != SecurityPolicyResultAllow {
+		if c.want != SecurityPolicyResultAllow {
 			if count := stats.Reasons(false)[c.reason][newSecurityDestinationPort(path)]; count == 0 {
 				t.Errorf("%s: no %s count", c.destination, c.reason)
 			}

@@ -279,12 +279,12 @@ func TestNativeConnectedRaceCumulativePrefixRetiresBothExactOpenings(t *testing.
 				t.Fatal("receiver did not preserve one ordinary cumulative head at the actual retained reset6 boundary")
 			}
 			ack := acks[0]
-			source.receiveAckFeedbackAt(ack.messageId, false, ack.tag, false, 0, true, ack)
+			source.receiveAckFeedbackAt(ack.messageId, false, ack.tag, false, 0, true, false, ack)
 			if len(source.sendItems) != 0 || source.resendQueue.Len() != 0 {
 				t.Fatal("ordinary cumulative delivery failed to retire its requested prefix")
 			}
 			// Repeated feedback may not reuse a disposed original.
-			source.receiveAckFeedbackAt(ack.messageId, false, ack.tag, false, 0, true, ack)
+			source.receiveAckFeedbackAt(ack.messageId, false, ack.tag, false, 0, true, false, ack)
 			for index, terminals := range f.terminal {
 				if terminals != 1 || f.success[index] != 1 {
 					t.Fatalf("retained owner %d terminal=%d successes=%d, want one each", index, terminals, f.success[index])
