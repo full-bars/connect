@@ -69,6 +69,8 @@ func h1AckPriorityRoute(route Route) (Route, bool) {
 // ReceiveReliability tells Pack admission whether the physical lane can safely
 // propagate fixed-queue backpressure.
 type TransferCarrierProperties struct {
+	platformAttributesSource bool
+	recoveryBudget           *routeRecoveryBudget
 	// MaxMessageByteCount is an advertised maximum complete Transfer message,
 	// including encryption but excluding this carrier's own framing header.
 	// Zero is unknown; it must not invent a default ceiling for custom routes.
@@ -124,8 +126,21 @@ type TransferCarrierProperties struct {
 	// authenticated; any other source on such a lane is the sender's word and
 	// is dropped before it can allocate peer state. Zero binds nothing, which
 	// is every platform carrier (the platform attributes sources itself) and
-	// every custom carrier.
+	// custom carriers without an authenticated peer binding.
 	boundSourceId Id
+	// Issued by the verified platform connection to the exact receive route.
+	platformReceive      *platformReceiveProvenance
+	receivePackCarrier   *receivePackCarrier
+	forwardingReceive    *streamForwardingReceiveLane
+	forwardingSend       *streamForwardingBinding
+	forwardingInnerLimit int
+}
+
+// Bind a custom receive lane to the single peer
+// authenticated by its transport. A zero id leaves the lane unbound.
+func (self TransferCarrierProperties) WithAuthenticatedSource(id Id) TransferCarrierProperties {
+	self.boundSourceId = id
+	return self
 }
 
 func (self TransferCarrierProperties) messageUnreliable(
@@ -348,13 +363,18 @@ type TransportMultiRouteReader interface {
 // interfaces stay source-compatible while the production selector carries the
 // exact route lane into Client admission.
 type transferReceiveDisposition struct {
-	maxMessageByteCount int
-	transportType       TransportType
-	reliability         CarrierReliability
-	h1Credit            platformH1ReceiveCredit
+	platformAttributesSource bool
+	recoveryBudget           *routeRecoveryBudget
+	maxMessageByteCount      int
+	transportType            TransportType
+	reliability              CarrierReliability
+	h1Credit                 platformH1ReceiveCredit
 	// the source the delivering route is bound to, zero when it binds none
 	// (TransferCarrierProperties.boundSourceId)
-	boundSourceId Id
+	boundSourceId      Id
+	platformReceive    *platformReceiveProvenance
+	receivePackCarrier *receivePackCarrier
+	forwardingReceive  *streamForwardingReceiveLane
 }
 
 type transferCarrierMultiRouteReader interface {
@@ -1198,6 +1218,12 @@ func (self *RouteManager) UpdateTransportWithProperties(
 	routes []Route,
 	properties TransferCarrierProperties,
 ) {
+	if len(routes) != 0 && (properties.h1ReceiveDone != nil || properties.platformReceive != nil) {
+		properties.receivePackCarrier = &receivePackCarrier{
+			done:       properties.h1ReceiveDone,
+			provenance: properties.platformReceive,
+		}
+	}
 	self.transportUpdateLock.Lock()
 	self.mutex.Lock()
 	retiredSnapshots := self.writerMatchState.updateTransportWithProperties(
@@ -1386,6 +1412,9 @@ func (self *MatchState) matchesMultiRouteSelectorWithLock(
 	multiRouteSelector *MultiRouteSelector,
 ) bool {
 	destination := multiRouteSelector.destination
+	if endpoint, ok := transport.(*P2pSendTransport); ok && !endpoint.matchesEndpointDestination(destination) {
+		return false
+	}
 	if self.matches(transport, destination) {
 		return true
 	}
@@ -1714,7 +1743,8 @@ type routeSnapshot struct {
 	// h1Only is true only when every currently active writer route is an H1
 	// carrier. Transfer uses it to recover H1's larger WebSocket message
 	// envelope without making an H3 DATAGRAM candidate exceed one tunnel MTU.
-	h1Only bool
+	h1Only             bool
+	hasForwardingRoute bool
 	// Minimum advertised positive ceiling among the active H1 routes. Unknown
 	// routes add no invented limit and are not thereby proved capable.
 	h1MaxMessageByteCount int
@@ -2011,16 +2041,22 @@ func (self *routeSnapshot) transportType(route Route) TransportType {
 }
 
 func (self *routeSnapshot) receiveDisposition(route Route, message []byte) transferReceiveDisposition {
+	properties := self.routeCarrierProperties[route]
 	return transferReceiveDisposition{
-		maxMessageByteCount: self.routeCarrierProperties[route].MaxMessageByteCount,
-		transportType:       self.transportType(route),
-		reliability:         self.routeCarrierProperties[route].ReceiveReliability,
+		platformAttributesSource: properties.platformAttributesSource,
+		recoveryBudget:           properties.recoveryBudget,
+		maxMessageByteCount:      properties.MaxMessageByteCount,
+		transportType:            self.transportType(route),
+		reliability:              properties.ReceiveReliability,
 		h1Credit: platformH1ReceiveCredit{
-			lane:      self.routeCarrierProperties[route].h1ReceiveRetained,
+			lane:      properties.h1ReceiveRetained,
 			byteCount: ByteCount(cap(message)),
-			done:      self.routeCarrierProperties[route].h1ReceiveDone,
+			done:      properties.h1ReceiveDone,
 		},
-		boundSourceId: self.routeCarrierProperties[route].boundSourceId,
+		boundSourceId:      properties.boundSourceId,
+		platformReceive:    properties.platformReceive,
+		receivePackCarrier: properties.receivePackCarrier,
+		forwardingReceive:  properties.forwardingReceive,
 	}
 }
 
@@ -2215,6 +2251,7 @@ func (self *MultiRouteSelector) updateActiveRoutesWithLock() {
 	routePriorities := map[Route]int{}
 	routeCarrierProperties := map[Route]TransferCarrierProperties{}
 	reliableRoutes := []Route{}
+	hasForwardingRoute := false
 	unreliableTransferPath := false
 	unreliableFlightByteLimit := ByteCount(0)
 	unreliableFlightMessageLimit := 0
@@ -2238,7 +2275,17 @@ func (self *MultiRouteSelector) updateActiveRoutesWithLock() {
 					route,
 				)
 				routePriorities[route] = transport.Priority()
-				routeCarrierProperties[route] = self.transportProperties[transport]
+				properties := self.transportProperties[transport]
+				properties.platformAttributesSource = platformGatewayAttributesSource(transport) || properties.platformReceive != nil
+				if !self.weightedRoutes {
+					if previousSnapshot != nil {
+						properties.recoveryBudget = previousSnapshot.routeCarrierProperties[route].recoveryBudget
+					}
+					if properties.recoveryBudget == nil {
+						properties.recoveryBudget = &routeRecoveryBudget{}
+					}
+				}
+				routeCarrierProperties[route] = properties
 				if !self.transportProperties[transport].Unreliable {
 					reliableRoutes = append(reliableRoutes, route)
 				}
@@ -2264,6 +2311,7 @@ func (self *MultiRouteSelector) updateActiveRoutesWithLock() {
 		if transportActive {
 			activeTransports = append(activeTransports, transport)
 			properties := self.transportProperties[transport]
+			hasForwardingRoute = hasForwardingRoute || properties.forwardingSend != nil
 			if properties.Unreliable {
 				unreliableTransferPath = true
 				unreliableFlowIsolation = unreliableFlowIsolation &&
@@ -2403,6 +2451,7 @@ func (self *MultiRouteSelector) updateActiveRoutesWithLock() {
 		h1Only:                         h1Only,
 		h1MaxMessageByteCount:          h1MaxMessageByteCount,
 		h1MessageLimitsKnown:           h1MessageLimitsKnown,
+		hasForwardingRoute:             hasForwardingRoute,
 		preferDirectRoute:              preferDirectRoute,
 		weight:                         weight,
 		notify:                         self.transportUpdate.NotifyChannel(),
@@ -3059,23 +3108,14 @@ func (self *MultiRouteSelector) writeDetailedReplyWithCarrierPreference(
 	transferFrameBytes []byte,
 	timeout time.Duration,
 	preferredTransportType TransportType,
+	forwarding ...streamForwardingWrite,
 ) (bool, transferWriteDisposition, error) {
-	if self.transportPotentiallyUnreliable(preferredTransportType) {
-		return self.writeDetailedWithRoutePolicy(
-			ctx,
-			transferFrameBytes,
-			timeout,
-			TransportTypeUnknown,
-			true,
-		)
+	reliableOnly := self.transportPotentiallyUnreliable(preferredTransportType)
+	if reliableOnly {
+		preferredTransportType = TransportTypeUnknown
 	}
-	return self.writeDetailedWithRoutePolicy(
-		ctx,
-		transferFrameBytes,
-		timeout,
-		preferredTransportType,
-		false,
-	)
+	return self.writeDetailedWithRoutePolicyGeneration(ctx, transferFrameBytes, timeout,
+		preferredTransportType, reliableOnly, 0, false, nil, forwarding...)
 }
 
 // transportPotentiallyUnreliable reports whether every active route of the
@@ -3138,7 +3178,12 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 	generation uint64,
 	checkGeneration bool,
 	beforeWrite func(),
+	forwarding ...streamForwardingWrite,
 ) (bool, transferWriteDisposition, error) {
+	scope := streamForwardingWrite{inner: transferFrameBytes}
+	if len(forwarding) > 0 {
+		scope = forwarding[0]
+	}
 	enterTime := time.Now()
 	preferredBlockedObserved := false
 
@@ -3153,7 +3198,11 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 	if beforeWrite != nil {
 		beforeWrite()
 	}
-	initialRoutes := initialSnapshot.writeRoutesFor(preferredTransportType, reliableOnly)
+	initialRoutes, fits := initialSnapshot.forwardingWriteRoutes(preferredTransportType, reliableOnly, scope, len(transferFrameBytes))
+	if !fits {
+		initialSnapshot.releaseWriter()
+		return false, failedTransferWriteDisposition(transferWriteFailureOther, enterTime, false), ErrMessageTooLarge
+	}
 	if self.log.V(2).Enabled() {
 		self.log.Infof("[mrw] %s->%s s(%s) routes = %d\n", self.clientTag, self.destination.DestinationId, self.destination.StreamId, len(initialRoutes))
 	}
@@ -3205,7 +3254,7 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 		if remainingTimeout <= 0 {
 			return nil, true
 		}
-		return resetOrCreateTimer(&self.writeTimer, remainingTimeout), false
+		return resetOrCreateCensusTimer(&self.writeTimer, remainingTimeout, TimerCensusSiteRouteWriteTimer), false
 	}
 	for {
 		// read the active routes and the transport-update channel from the
@@ -3220,7 +3269,11 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 			beforeWrite()
 		}
 		notify := snapshot.notify
-		activeRoutes := snapshot.writeRoutesFor(preferredTransportType, reliableOnly)
+		activeRoutes, fits := snapshot.forwardingWriteRoutes(preferredTransportType, reliableOnly, scope, len(transferFrameBytes))
+		if !fits {
+			snapshot.releaseWriter()
+			return false, failedTransferWriteDisposition(transferWriteFailureOther, enterTime, true), ErrMessageTooLarge
+		}
 
 		if self.log.V(2).Enabled() {
 			self.log.Infof("[mrw] %s->%s s(%s) routes = %d\n", self.clientTag, self.destination.DestinationId, self.destination.StreamId, len(activeRoutes))
@@ -3801,19 +3854,68 @@ func (self *sendGatewayTransport) Downgrade(source TransferPath) {
 }
 
 // conforms to `Transport`
+// Gateway constructors represent the platform relay. Custom carriers cannot
+// acquire platform privileges merely by reporting the same statistics type.
+func platformGatewayAttributesSource(transport Transport) bool {
+	switch t := transport.(type) {
+	case *receiveLaneTransport:
+		return platformGatewayAttributesSource(t.base)
+	case *receiveGatewayTransport:
+		return t.platformAttributesSource
+	case *priorityReceiveGatewayTransport:
+		return true
+	default:
+		return false
+	}
+}
+
+// Bound failed-wrap recovery on the delivering physical lane before consulting
+// the session manager. The single Client receive worker owns this budget.
+type routeRecoveryBudget struct {
+	window time.Time
+	count  int
+}
+
+const routeRecoveryPerSecond = 32
+
+// Successful records do not spend the failure allowance.
+func (self *routeRecoveryBudget) canTry(now time.Time) bool {
+	return self != nil && (self.count < routeRecoveryPerSecond || now.Sub(self.window) >= time.Second)
+}
+
+// The single receive worker charges one failed attempt.
+func (self *routeRecoveryBudget) allow(now time.Time) bool {
+	if !self.canTry(now) {
+		return false
+	}
+	if self.window.IsZero() || now.Sub(self.window) >= time.Second {
+		self.window = now
+		self.count = 0
+	}
+	self.count++
+	return true
+}
+
 type receiveGatewayTransport struct {
-	transportId   Id
-	transportType TransportType
+	platformAttributesSource bool
+	transportId              Id
+	transportType            TransportType
 }
 
 func NewReceiveGatewayTransport() *receiveGatewayTransport {
-	return NewReceiveGatewayTransportWithType(TransportTypeUnknown)
+	return &receiveGatewayTransport{transportId: NewId(), transportType: TransportTypeUnknown, platformAttributesSource: true}
 }
 
 func NewReceiveGatewayTransportWithType(transportType TransportType) *receiveGatewayTransport {
+	platform := false
+	switch transportType {
+	case TransportTypeH1, TransportTypeH3, TransportTypeH3Dns, TransportTypeH3DnsPump:
+		platform = true
+	}
 	return &receiveGatewayTransport{
-		transportId:   NewId(),
-		transportType: transportType,
+		platformAttributesSource: platform,
+		transportId:              NewId(),
+		transportType:            transportType,
 	}
 }
 

@@ -116,6 +116,9 @@ type persistNativeBridgeHooks struct {
 	beforeOffer   func(*persistNativeFixture, []byte, persistNativeHeader, bool)
 	afterReceipt  func(*persistNativeFixture, persistNativeOffer)
 	writeResponse func(*persistNativeFixture, http.ResponseWriter, *http.Request, []byte)
+	// The observer borrows the exact wire packet and identifies originals
+	// whose receipts belong to a separate witness.
+	observeWire func(*persistNativeWire, []byte, int) bool
 }
 
 // One connection, one held receipt, one queued ACK, one paused native reader.
@@ -170,6 +173,9 @@ type persistNativeFixture struct {
 	probeDo                        sync.Once
 	regenerated                    chan persistNativeOffer
 	nativeOffers                   atomic.Int64
+
+	// the last source wire whose terminal published a serial receipt
+	retiredWire atomic.Pointer[persistNativeWire]
 }
 
 // Root one requires the complete native-refusal -> persist -> actual ACK chain.
@@ -301,9 +307,10 @@ func newPersistNativeFixtureWithBridge(t *testing.T, holdZero bool, configureCli
 						}
 						continue
 					}
-					// One accepted native offer is outstanding. Negotiated lane
-					// activation may move later packets away from the initial SYN.
-					f.sourceWire.Store(wire)
+					if bridgeHooks == nil || bridgeHooks.observeWire == nil || !bridgeHooks.observeWire(wire, packet, len(pack.Frames)) {
+						// Negotiated lanes may move direct offers away from the initial SYN.
+						f.sourceWire.Store(wire)
+					}
 					if zero := f.zero.Load(); zero != nil && header == *zero {
 						f.zeroWire.CompareAndSwap(nil, wire)
 					}
@@ -329,6 +336,7 @@ func newPersistNativeFixtureWithBridge(t *testing.T, holdZero bool, configureCli
 					t.Error("native ACK retirement changed full send generation")
 					return
 				}
+				f.retiredWire.Store(wire)
 				select {
 				case f.serialAcks <- *wire:
 				default:
@@ -569,6 +577,8 @@ func (self *persistNativeFixture) runBridge() {
 		if hooks := self.nativeBridgeHooks; hooks != nil && hooks.beforeOffer != nil {
 			hooks.beforeOffer(self, packet, header, firstZero)
 		}
+		separateSerialReceipt := self.nativeBridgeHooks != nil && self.nativeBridgeHooks.observeWire != nil
+		previousWire := self.sourceWire.Load()
 		result := self.offer(packet, firstZero || self.nativeBridgeHooks != nil && header.pureAck())
 		if firstZero {
 			self.zeroOffered <- result
@@ -580,10 +590,20 @@ func (self *persistNativeFixture) runBridge() {
 			continue
 		}
 		if result.accepted {
-			if !self.waitSerialAck() {
-				return
+			if separateSerialReceipt {
+				result.wire, err = self.takeSerialAck(previousWire, result.header)
+				if err != nil {
+					if self.ctx.Err() == nil {
+						self.t.Error(err)
+					}
+					return
+				}
+			} else {
+				if !self.waitSerialAck(previousWire) {
+					return
+				}
+				result.wire = self.sourceWire.Load()
 			}
-			result.wire = self.sourceWire.Load()
 			if hooks := self.nativeBridgeHooks; hooks != nil && hooks.afterReceipt != nil {
 				hooks.afterReceipt(self, result)
 			}
@@ -623,16 +643,144 @@ func (self *persistNativeFixture) waitCapacity() bool {
 	}
 }
 
-func (self *persistNativeFixture) waitSerialAck() bool {
+var errPersistNativeSerialReceipt = errors.New("serialized native offer retired a different source generation")
+
+// Takes the terminal of the wire an accepted offer published. previous is the
+// source wire published before that offer, or nil when no offer precedes the
+// wait. Terminals of previous and of older wires on its generation are passed
+// over: spontaneous native traffic retires through the same receipts, such as
+// the automatic reopening the cadence drain resumes the bridge behind while its
+// wire is still unacknowledged. Its late terminal would otherwise stand in for
+// the offer's own and leave every later offer one receipt behind its wire.
+func (self *persistNativeFixture) waitSerialAck(previous *persistNativeWire) bool {
+	for {
+		select {
+		case receipt := <-self.serialAcks:
+			if previous != nil && receipt.owner == previous.owner && receipt.generation == previous.generation && receipt.number <= previous.number {
+				continue
+			}
+			wire := self.sourceWire.Load()
+			if wire == nil || receipt.owner != wire.owner || receipt.generation != wire.generation || receipt.number != wire.number {
+				self.t.Error("serialized native offer retired a different source generation")
+			}
+			return true
+		case <-self.ctx.Done():
+			return false
+		}
+	}
+}
+
+// Waits until the source wire published last has retired, taking every receipt
+// published on the way, and then drops the receipts left over. False when the
+// fixture ends first. A spontaneous wire, such as an automatic reopening, may
+// still be unacknowledged when a parked bridge is about to resume; joining it
+// keeps the resumed bridge from offering a later native ACK before its terminal
+// and from taking its receipt for the receipt of the bridge's own offer.
+func (self *persistNativeFixture) joinSourceWire() bool {
+	for {
+		wire := self.sourceWire.Load()
+		if wire == nil || self.retiredWire.Load() == wire {
+			break
+		}
+		select {
+		case <-self.serialAcks:
+		case <-self.ctx.Done():
+			return false
+		}
+	}
+	for len(self.serialAcks) != 0 {
+		<-self.serialAcks
+	}
+	return true
+}
+
+func (self *persistNativeFixture) takeSerialAck(previous *persistNativeWire, header persistNativeHeader) (*persistNativeWire, error) {
 	select {
 	case receipt := <-self.serialAcks:
 		wire := self.sourceWire.Load()
-		if wire == nil || receipt.owner != wire.owner || receipt.generation != wire.generation || receipt.number != wire.number {
-			self.t.Error("serialized native offer retired a different source generation")
+		if wire == nil || receipt != *wire || (previous != nil && receipt == *previous) ||
+			receipt.header != header {
+			return nil, errPersistNativeSerialReceipt
 		}
-		return true
+		return wire, nil
 	case <-self.ctx.Done():
-		return false
+		return nil, self.ctx.Err()
+	}
+}
+
+// A terminal cannot satisfy a later native offer before its wire is published,
+// even when both native packets have the same TCP header.
+func TestTcpNativeSerialAckRejectsPreviousWire(t *testing.T) {
+	fixture := &persistNativeFixture{ctx: t.Context(), serialAcks: make(chan persistNativeWire, 1)}
+	previous := persistNativeWire{owner: sendSequenceId{Destination: NewId()}, generation: NewId(), message: NewId(), number: 1,
+		header: persistNativeHeader{seq: 100, ack: 200, window: 1024, ackFlag: true}}
+	fixture.sourceWire.Store(&previous)
+	fixture.serialAcks <- previous
+	if wire, err := fixture.takeSerialAck(&previous, previous.header); wire != nil || !errors.Is(err, errPersistNativeSerialReceipt) {
+		t.Fatalf("a previous terminal satisfied a new same-header offer: wire=%+v err=%v", wire, err)
+	}
+}
+
+// The automatic reopening's terminal can land after the cadence drain, behind
+// which the bridge resumes and makes its next offer. That offer takes its own
+// wire's terminal, not the reopening's, so no later offer is left one receipt
+// behind and read against a wire published after its own.
+func TestTcpNativeSerialAckPassesOverAnEarlierWiresLateTerminal(t *testing.T) {
+	fixture := &persistNativeFixture{t: t, ctx: t.Context(), serialAcks: make(chan persistNativeWire, 2)}
+	owner := sendSequenceId{Destination: NewId()}
+	generation := NewId()
+	reopening := persistNativeWire{owner: owner, generation: generation, message: NewId(), number: 11,
+		header: persistNativeHeader{seq: 100, ack: 200, window: 2456, ackFlag: true}}
+	offered := persistNativeWire{owner: owner, generation: generation, message: NewId(), number: 12,
+		header: persistNativeHeader{seq: 100, ack: 2656, window: 5736, ackFlag: true}}
+	// the reopening was the source wire when the offer was made; its terminal
+	// arrives first, then the offer's wire is published and retires
+	fixture.sourceWire.Store(&reopening)
+	previous := fixture.sourceWire.Load()
+	fixture.serialAcks <- reopening
+	fixture.sourceWire.Store(&offered)
+	fixture.serialAcks <- offered
+	if !fixture.waitSerialAck(previous) {
+		t.Fatal("the offer's terminal was not taken")
+	}
+	if queued := len(fixture.serialAcks); queued != 0 {
+		t.Fatalf("%d terminal(s) left queued: the offer took the reopening's terminal and its own waits for the next offer", queued)
+	}
+}
+
+// A parked bridge is not resumed behind an unacknowledged spontaneous wire: the
+// join waits for that wire's terminal, which snapshots the applied window, and
+// leaves no receipt behind for the bridge's next offer to take.
+func TestTcpNativeSerialJoinWaitsForAnUnacknowledgedSourceWire(t *testing.T) {
+	owner := sendSequenceId{Destination: NewId()}
+	generation := NewId()
+	original := persistNativeWire{owner: owner, generation: generation, message: NewId(), number: 10,
+		header: persistNativeHeader{seq: 100, ack: 200, window: 0, ackFlag: true}}
+	reopening := persistNativeWire{owner: owner, generation: generation, message: NewId(), number: 11,
+		header: persistNativeHeader{seq: 100, ack: 200, window: 2456, ackFlag: true}}
+
+	// the original's receipt is in; the reopening is written and unacknowledged.
+	// With the fixture ended, the join cannot report a bridge safe to resume.
+	endedCtx, endFixture := context.WithCancel(t.Context())
+	endFixture()
+	fixture := &persistNativeFixture{t: t, ctx: endedCtx, serialAcks: make(chan persistNativeWire, 2)}
+	fixture.retiredWire.Store(&original)
+	fixture.serialAcks <- original
+	fixture.sourceWire.Store(&reopening)
+	if fixture.joinSourceWire() {
+		t.Fatal("the bridge was resumed behind the reopening's unacknowledged wire")
+	}
+
+	// once the reopening's terminal is published the join completes and leaves
+	// no receipt for the bridge's next offer
+	fixture.ctx = t.Context()
+	fixture.retiredWire.Store(&reopening)
+	fixture.serialAcks <- reopening
+	if !fixture.joinSourceWire() {
+		t.Fatal("the join did not complete after the reopening retired")
+	}
+	if queued := len(fixture.serialAcks); queued != 0 {
+		t.Fatalf("%d receipt(s) left for the resumed bridge", queued)
 	}
 }
 
@@ -795,7 +943,7 @@ func checkPersistNativeReopen(t *testing.T, holdZero, cancelAfterRefusal bool) {
 		}
 	} else {
 		f.await(f.zeroAcked, "accepted zero-window ACK retirement")
-		if !f.waitSerialAck() || !f.waitCapacity() {
+		if !f.waitSerialAck(nil) || !f.waitCapacity() {
 			t.Fatal("accepted zero-window ACK capacity did not reopen")
 		}
 	}
@@ -833,16 +981,17 @@ func checkPersistNativeReopen(t *testing.T, holdZero, cancelAfterRefusal bool) {
 			MessagePoolReturn(pooled)
 			t.Fatal("positive native reopen had no published source capacity")
 		}
+		previousWire := f.sourceWire.Load()
 		offer := f.offer(pooled, true)
 		if !offer.header.opens(zero) {
 			if offer.header.pureAck() && offer.header.window == 0 && offer.header.ack == zero.ack {
-				if offer.accepted && !f.waitSerialAck() {
+				if offer.accepted && !f.waitSerialAck(previousWire) {
 					t.Fatal("published duplicate ACK did not retire")
 				}
 				continue
 			}
 			if !holdZero && offer.accepted {
-				if !f.waitSerialAck() {
+				if !f.waitSerialAck(previousWire) {
 					t.Fatal("positive native follow-up did not retire")
 				}
 				continue
@@ -860,7 +1009,7 @@ func checkPersistNativeReopen(t *testing.T, holdZero, cancelAfterRefusal bool) {
 			}
 		} else if offer.accepted && offer.count == 1 {
 			acceptedOpen++
-			if !f.waitSerialAck() || !f.waitCapacity() {
+			if !f.waitSerialAck(previousWire) || !f.waitCapacity() {
 				t.Fatal("accepted reopen ACK capacity did not drain")
 			}
 		}
@@ -962,10 +1111,11 @@ func checkPersistNativeReopen(t *testing.T, holdZero, cancelAfterRefusal bool) {
 		if missingProbe {
 			// Positive release uses the exact real source ACK captured before its
 			// refused consuming offer, never a fabricated inner acknowledgement.
+			previousWire := f.sourceWire.Load()
 			if offer := f.offer(MessagePoolCopy(refused.copy), false); !offer.accepted || offer.count != 1 {
 				t.Fatalf("equivalent actual native window ACK could not release healthy reader: %+v", offer)
 			}
-			f.waitSerialAck()
+			f.waitSerialAck(previousWire)
 		} else {
 			select {
 			case offer := <-f.regenerated:

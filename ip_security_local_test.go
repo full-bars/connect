@@ -154,9 +154,14 @@ func (self *testProviderLocalClock) next(t *testing.T) testProviderLocalWait {
 	}
 }
 
+// testProviderLocalNetworksSettings is the default snapshot settings, the
+// interface-prefix caps included, with an interval and a settle delay the
+// tests fire by hand.
 func testProviderLocalNetworksSettings() *providerLocalNetworksSettings {
 	settings := defaultProviderLocalNetworksSettings()
 	settings.RefreshInterval = time.Minute
+	settings.NetworkChangeDelay = time.Second
+	settings.MaxObservedAddressCount = 16
 	return settings
 }
 
@@ -231,8 +236,8 @@ func TestProviderLocalSnapshotCoversHostAndLinks(t *testing.T) {
 		"2a07:2000:aa00:1::1/52",
 		"203.0.114.10/32",
 		"192.168.1.20/24",
-		"100.101.102.103/10",
-		"fd7a:115c:a1e0::5/48",
+		"100.64.0.5/10",
+		"fd00:5::5/48",
 		"fe80::1/64",
 	)
 	networks, _ := newTestProviderLocalNetworks(t, read)
@@ -826,19 +831,20 @@ func TestProviderConstructionPathsInstallProviderLocalGuard(t *testing.T) {
 }
 
 // The client role is unchanged: DefaultSecurityPolicy, used directly, allows
-// the public destinations the provider role refuses because they are inside
-// the provider host's prefixes. The guard belongs to the provider role only.
+// the public destinations the provider role refuses, as drops, because they
+// are inside the provider host's prefixes. The guard belongs to the provider
+// role only.
 func TestClientPolicyAllowsProviderLocalDestinations(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	read := newTestProviderLocalRead(t, "2a01:4f8:c17:1234::10/64", "203.0.113.10/32")
+	read := newTestProviderLocalRead(t, "2001:20:0:1234::10/64", "203.0.113.10/32")
 	networks, _ := newTestProviderLocalNetworks(t, read)
 	provider := newTestProviderSecurityPolicy(ctx, networks, DefaultSecurityPolicyStatsCollector())
 	client := DefaultSecurityPolicy(ctx)
 
 	sourcePort := 41000
-	for _, literal := range []string{"2a01:4f8:c17:1234::10", "2a01:4f8:c17:1234::1", "2a01:4f8:c17:12ab::5", "203.0.113.10", "::ffff:203.0.113.10"} {
+	for _, literal := range []string{"2001:20:0:1234::10", "2001:20:0:1234::1", "2001:20:0:12ab::5", "203.0.113.10", "::ffff:203.0.113.10"} {
 		for _, service := range []struct {
 			protocol IpProtocol
 			port     int
@@ -874,18 +880,19 @@ func TestClientPolicyAllowsProviderLocalDestinations(t *testing.T) {
 	}
 }
 
-// A provider-local refusal is counted under its own reason, apart from
-// not-public, on the per-packet and the group paths.
+// A provider-local refusal is a drop counted under its own reason, apart
+// from not-public, which stays an incident, on the per-packet and the group
+// paths.
 func TestSecurityPolicyReasonProviderLocal(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	read := newTestProviderLocalRead(t, "2a01:4f8:c17:1234::10/64")
+	read := newTestProviderLocalRead(t, "2001:20:0:1234::10/64")
 	networks, _ := newTestProviderLocalNetworks(t, read)
 	stats := DefaultSecurityPolicyStatsCollector()
 	policy := newTestProviderSecurityPolicy(ctx, networks, stats)
 
-	local := testEgressPath(6, "2a01:4f8:c17:1234::1")
+	local := testEgressPath(6, "2001:20:0:1234::1")
 	local.DestinationPort = 8080
 	if r, _ := policy.InspectIngress(protocol.ProvideMode_Public, local, nil); r != SecurityPolicyResultDrop {
 		t.Fatalf("local destination = %s, want drop", r)
@@ -898,7 +905,9 @@ func TestSecurityPolicyReasonProviderLocal(t *testing.T) {
 	}
 	private := testEgressPath(6, "fd00::5")
 	private.DestinationPort = 8082
-	policy.InspectIngress(protocol.ProvideMode_Public, private, nil)
+	if r, _ := policy.InspectIngress(protocol.ProvideMode_Public, private, nil); r != SecurityPolicyResultIncident {
+		t.Fatalf("private destination = %s, want incident", r)
+	}
 
 	reasons := stats.Reasons(false)
 	if count := reasons[SecurityPolicyReasonProviderLocal][newSecurityDestinationPort(local)]; count != 1 {
@@ -909,6 +918,13 @@ func TestSecurityPolicyReasonProviderLocal(t *testing.T) {
 	}
 	if count := reasons[SecurityPolicyReasonNotPublic][newSecurityDestinationPort(private)]; count != 1 {
 		t.Errorf("not-public count = %d, want 1; reasons = %v", count, reasons)
+	}
+	results := stats.Stats(false)
+	if count := results[SecurityPolicyResultDrop][newSecurityDestinationPort(local)]; count != 1 {
+		t.Errorf("drop count for 8080 = %d, want 1; results = %v", count, results)
+	}
+	if count := results[SecurityPolicyResultIncident][newSecurityDestinationPort(local)]; count != 0 {
+		t.Errorf("incident count for 8080 = %d, want 0; results = %v", count, results)
 	}
 	if SecurityPolicyReasonProviderLocal.String() != "provider-local" || SecurityPolicyReasonProviderLocalUnknown.String() != "provider-local-unknown" {
 		t.Errorf("reason names = %q, %q", SecurityPolicyReasonProviderLocal, SecurityPolicyReasonProviderLocalUnknown)

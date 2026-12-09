@@ -21,6 +21,8 @@ import (
 
 	// "google.golang.org/protobuf/proto"
 
+	"gvisor.dev/gvisor/pkg/tcpip/checksum"
+
 	"github.com/urnetwork/connect/protocol"
 )
 
@@ -662,6 +664,10 @@ func DefaultProviderLocalUserNatSettingsWithMemoryTarget(targetByteCount ByteCou
 // retains unscaled defaults; the one-target API preserves process defaults.
 func DefaultProviderLocalUserNatSettingsWithMemoryTargets(targetByteCount ByteCount, memoryTargetByteCount ByteCount) *LocalUserNatSettings {
 	settings := defaultLocalUserNatSettingsWithMemoryTarget(memoryTargetByteCount)
+	policy := newProviderNatDialPolicy(processProviderLocalNetworks)
+	settings.TcpBufferSettings.providerDialPolicy = policy
+	settings.UdpBufferSettings.providerDialPolicy = policy
+	settings.IcmpBufferSettings.providerDialPolicy = policy
 	if 0 < targetByteCount {
 		// the provider target has its own gate, independent of the process
 		// budget. Half the target sizes the egress nat flow tables (60% udp /
@@ -770,6 +776,14 @@ type LocalUserNatSettings struct {
 	// support keep working
 	IcmpBufferSettings *IcmpBufferSettings
 
+	// NoEgress, when true, gives the nat no egress from this host: every tcp
+	// and udp dial is refused with ErrNatNoEgress, whatever dialer or proxy
+	// the buffer settings name, and no icmp echo socket opens. A client with
+	// no local route (MultiClientSettings.NeverRouteLocally) builds its local
+	// nat this way, so nothing it routes there leaves from this host. False
+	// keeps the buffer settings' egress.
+	NoEgress bool
+
 	// Log, when set, is used by the local user nat and its udp/tcp/icmp
 	// buffers and sequences (used for a buffer whose settings `Log` is nil,
 	// via a private copy — the caller's settings are never mutated).
@@ -778,6 +792,19 @@ type LocalUserNatSettings struct {
 	// Tests observe the terminal dispatch-to-flow join edge. Nil is a
 	// production no-op.
 	beforeFlowWorkersWaitForTest func()
+}
+
+// ErrNatNoEgress is the error of every dial of a nat with no egress
+// (LocalUserNatSettings.NoEgress).
+var ErrNatNoEgress = errors.New("the local nat has no egress from this host")
+
+// noEgressDialContextSettings refuse every dial with ErrNatNoEgress.
+func noEgressDialContextSettings() *DialContextSettings {
+	return &DialContextSettings{
+		DialContext: func(ctx context.Context, network string, address string) (net.Conn, error) {
+			return nil, ErrNatNoEgress
+		},
+	}
 }
 
 // Forwards packets using user-space sockets. Transfer is expected to remain
@@ -903,35 +930,33 @@ func newAdmittedLocalUserNat(ctx context.Context, clientTag string, settings *Lo
 		if copied.TcpBufferSettings == nil {
 			copied.TcpBufferSettings = DefaultTcpBufferSettings()
 		}
-		if copied.UdpBufferSettings != nil && copied.UdpBufferSettings.Log == nil {
-			udpCopied := *copied.UdpBufferSettings
+		// Each NAT owns one policy slot. Attaching a provider after creation
+		// can safely install its guard without changing another NAT's settings.
+		policy := &providerNatDialPolicy{}
+		policy.current.Store(copied.TcpBufferSettings.providerDialPolicy.guard())
+		udpCopied, tcpCopied := *copied.UdpBufferSettings, *copied.TcpBufferSettings
+		udpCopied.providerDialPolicy, tcpCopied.providerDialPolicy = policy, policy
+		if udpCopied.Log == nil {
 			udpCopied.Log = log
-			copied.UdpBufferSettings = &udpCopied
 		}
-		if copied.UdpBufferSettings != nil &&
-			copied.UdpBufferSettings.DialContextSettings != nil &&
-			0 < copied.UdpBufferSettings.DialContextSettings.UdpIdleTimeout {
-			udpCopied := *copied.UdpBufferSettings
-			// an upper bound on both directions of silence (sends: idle,
-			// replies: read); never lengthens a shorter budgeted default
-			limit := copied.UdpBufferSettings.DialContextSettings.UdpIdleTimeout
+		if udpCopied.DialContextSettings != nil && 0 < udpCopied.DialContextSettings.UdpIdleTimeout {
+			limit := udpCopied.DialContextSettings.UdpIdleTimeout
 			udpCopied.IdleTimeout = min(udpCopied.IdleTimeout, limit)
 			udpCopied.ReadTimeout = min(udpCopied.ReadTimeout, limit)
-			copied.UdpBufferSettings = &udpCopied
 		}
-		if copied.TcpBufferSettings != nil && copied.TcpBufferSettings.Log == nil {
-			tcpCopied := *copied.TcpBufferSettings
+		if tcpCopied.Log == nil {
 			tcpCopied.Log = log
-			copied.TcpBufferSettings = &tcpCopied
 		}
+		copied.UdpBufferSettings, copied.TcpBufferSettings = &udpCopied, &tcpCopied
 		if copied.IcmpBufferSettings == nil {
 			copied.IcmpBufferSettings = DefaultIcmpBufferSettings()
 		}
-		if copied.IcmpBufferSettings.Log == nil {
-			icmpCopied := *copied.IcmpBufferSettings
+		icmpCopied := *copied.IcmpBufferSettings
+		icmpCopied.providerDialPolicy = policy
+		if icmpCopied.Log == nil {
 			icmpCopied.Log = log
-			copied.IcmpBufferSettings = &icmpCopied
 		}
+		copied.IcmpBufferSettings = &icmpCopied
 		// an exit whose egress is a proxy dials tcp through it and udp only
 		// through the owner's packet endpoint (ConnectSettings.DialContext), and
 		// sends no icmp echo, whose socket would be this host's
@@ -941,10 +966,27 @@ func newAdmittedLocalUserNat(ctx context.Context, clientTag string, settings *Lo
 			icmpCopied.proxiedEgress = true
 			copied.IcmpBufferSettings = &icmpCopied
 		}
+		// a nat with no egress refuses every tcp and udp dial, through no
+		// proxy either, and opens no icmp echo socket
+		if copied.NoEgress {
+			noEgress := noEgressDialContextSettings()
+			udpNoEgress, tcpNoEgress := *copied.UdpBufferSettings, *copied.TcpBufferSettings
+			udpNoEgress.ProxySettings, tcpNoEgress.ProxySettings = nil, nil
+			udpNoEgress.DialContextSettings, tcpNoEgress.DialContextSettings = noEgress, noEgress
+			copied.UdpBufferSettings, copied.TcpBufferSettings = &udpNoEgress, &tcpNoEgress
+			icmpNoEgress := *copied.IcmpBufferSettings
+			icmpNoEgress.noEgress = true
+			copied.IcmpBufferSettings = &icmpNoEgress
+		}
 		settings = &copied
 	}
 	settings = boundedNatMemorySettings(settings)
+	var initialProviderGuard *providerLocalGuard
+	if settings.TcpBufferSettings != nil {
+		initialProviderGuard = settings.TcpBufferSettings.providerDialPolicy.guard()
+	}
 	settings, providerDialPolicy := withProviderDialPolicy(settings)
+	providerDialPolicy.current.Store(initialProviderGuard)
 	localUserNat := &LocalUserNat{
 		providerDialPolicy:              providerDialPolicy,
 		ctx:                             cancelCtx,
@@ -2617,15 +2659,15 @@ func checksumFinish(sum uint32) uint16 {
 	return ^uint16(sum)
 }
 
-// computes the transport checksum with the ipv4 or ipv6 pseudo header.
-// the two pseudo headers sum identically for transport lengths that fit
-// in 16 bits.
+// Computes the transport checksum with the ipv4 or ipv6 pseudo header.
+// Use the word-at-a-time sum for the segment, starting from the folded
+// pseudo-header sum. Complement only after adding the segment.
 func transportChecksum(ipProtocol ipProtocolNumber, packetSourceIp net.IP, packetDestinationIp net.IP, transport []byte) uint16 {
 	sum := checksumAdd(0, packetSourceIp)
 	sum = checksumAdd(sum, packetDestinationIp)
 	sum += uint32(ipProtocol)
 	sum += uint32(len(transport))
-	return checksumFinish(checksumAdd(sum, transport))
+	return ^checksum.Checksum(transport, ^checksumFinish(sum))
 }
 
 // writes an ipv4 header with no options.
@@ -4842,6 +4884,8 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 	var orphanSourceIp net.IP
 	var orphanDestinationIp net.IP
 	handledTerminalControl := false
+	var connectedRaceReset uint32
+	var queuedOpeningCancellation *queuedOpeningCancellation
 	obsoleteGeneration := false
 	initSequence := func() *TcpSequence {
 		self.mutex.Lock()
@@ -4855,6 +4899,12 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 
 		if sequence, ok := self.sequences[bufferId]; ok {
 			if tcp.rst {
+				if sequence.connectedRace != nil && sequence.ctx.Err() == nil {
+					connectedRaceReset = sequence.connectedRace.cancelByReset(self.ctx, terminalOwner, tcp)
+					if connectedRaceReset == 0 {
+						queuedOpeningCancellation = sequence.connectedRace.cancelQueuedOpening(self.ctx, terminalOwner, tcp)
+					}
+				}
 				// drop the packet
 				sequence.Cancel()
 				delete(self.sequences, bufferId)
@@ -5006,6 +5056,17 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 		if sequence == nil {
 			return nil
 		}
+		if tcp.syn && !tcp.rst && !tcp.ack && !tcp.fin && !tcp.psh && len(tcp.payload) == 0 {
+			if receipt := terminalOwner.connectedRaceReceipt(); receipt != nil {
+				sequence.connectedRace = &providerRaceOpening{
+					source: receipt.queue.sequence.ctx.Done(), ordinal: receipt.ack.sequenceNumber, cancel: sequence.cancel,
+				}
+				if receipt.queuedOpeningFeedback {
+					sequence.connectedRace.generation = NewId()
+				}
+				sequence.cancel = sequence.connectedRace.cancelNormally
+			}
+		}
 		sequence.receiveTransferPacketsCallback = self.receiveTransferPacketsCallback
 		sequence.admissionCapacity = self.admissionCapacity
 		sequence.egressRealism = self.egressRealism
@@ -5047,6 +5108,13 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 		return sequence
 	}
 	finishNoSequence := func() (bool, error) {
+		if connectedRaceReset != 0 || queuedOpeningCancellation != nil {
+			receipt := terminalOwner.connectedRaceReceipt()
+			receipt.queue.mutex.Lock()
+			receipt.ack.connectedRaceReset = connectedRaceReset
+			receipt.ack.setQueuedOpeningCancellation(queuedOpeningCancellation)
+			receipt.queue.mutex.Unlock()
+		}
 		if obsoleteGeneration {
 			return false, errReliableIngressObsoleteFlow
 		}
@@ -5174,6 +5242,9 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 	}
 	if accepted && credit != nil {
 		*credit = natMemoryReservation{}
+	}
+	if accepted && tcp.syn && terminalOwner != nil {
+		terminalOwner.publishQueuedOpeningOwned(sequence)
 	}
 	return accepted, err
 }
@@ -5494,6 +5565,7 @@ type TcpSequence struct {
 	// immutable generation identity used to distinguish a retransmitted SYN
 	// from four-tuple reuse while the previous flow is still being reaped
 	initialSynSeq uint32
+	connectedRace *providerRaceOpening
 	// handshakeAcked records that the source acknowledged the synthesized
 	// SYN-ACK. Until then an identical SYN is a handshake retransmission and
 	// must receive SYN-ACK again, not the pure ACK used for a stale SYN on an
@@ -5974,6 +6046,11 @@ func (self *TcpSequence) Run() {
 	var err error
 	var egressDial *providerEgressDial
 	var dialDuration time.Duration
+	if opening := self.connectedRace; opening != nil && opening.generation != (Id{}) &&
+		!opening.dialStage.CompareAndSwap(queuedOpeningPending, queuedOpeningDialing) {
+		MessagePoolReturn(packet)
+		return
+	}
 	synthetic := isSyntheticSpeedIp(self.IpPath().DestinationIp)
 	if synthetic {
 		// benchmark-range destination: terminate at the in-memory synthetic
@@ -6044,6 +6121,9 @@ func (self *TcpSequence) Run() {
 	self.UpdateLastActivityTime()
 	self.log.V(2).Infof("[init]connect success\n")
 
+	if self.connectedRace != nil && !synthetic && socket != nil && self.ctx.Err() == nil {
+		self.connectedRace.connected.Store(true)
+	}
 	defer socket.Close()
 	egressDial.afterConnect(socket)
 	if tcpConn, ok := socket.(*net.TCPConn); ok {
@@ -7846,6 +7926,12 @@ type RemoteUserNatProviderSettings struct {
 	// tombstones consume the source bound. The owner must schedule replacement
 	// and return promptly; provider callbacks never join their own Client tree.
 	SourceLifecycleSaturated func()
+
+	// ShareLimiter, when set, paces every return the provider sends to the
+	// clients it serves to the limiter's rate, the owner's maximum sharing
+	// speed (provider_share_limiter.go). The owner keeps the limiter and
+	// changes its rate in place. Nil does not pace.
+	ShareLimiter *ProviderShareLimiter
 }
 
 // RemoteUserNatProviderReturnSendPhase identifies exact item admission and
@@ -9326,11 +9412,25 @@ func (self *RemoteUserNatProvider) sendReturnItem(item *providerReturnItem) {
 			item.sendAdmissionContext = nil
 		}()
 	}
+	packetCount := item.packetCount()
+	packetByteCount := item.packetByteCount
+	// The owner's sharing speed. This runs on the flow's dedicated socket
+	// reader or on a datagram shard worker, never on a shared receive
+	// callback, so the wait slows only what this sender carries. A wait that
+	// the return's own cancellation ends sends nothing, as a canceled send
+	// does.
+	if self.settings != nil && !self.settings.ShareLimiter.Wait(item.sendContext(self.ctx), packetByteCount) {
+		self.congestionDrops.addReturnSend(packetCount, packetByteCount)
+		self.observeReturnSend(item, providerReturnSendResult{
+			packetCount:     packetCount,
+			packetByteCount: packetByteCount,
+			sent:            false,
+		})
+		return
+	}
 	if self.returnSendStarted != nil {
 		self.returnSendStarted()
 	}
-	packetCount := item.packetCount()
-	packetByteCount := item.packetByteCount
 	var sent bool
 	if item.batch {
 		sent = self.sendReturnBatch(item)
@@ -10628,6 +10728,12 @@ func (self *RemoteUserNatProvider) clientReceiveAdmitted(source TransferPath, fr
 	for _, frame := range frames {
 		switch frame.MessageType {
 		case protocol.MessageType_IpIpPing:
+			if !frame.Raw && len(frame.MessageBytes) != 0 {
+				var ping protocol.IpPing
+				if ProtoUnmarshal(frame.MessageBytes, &ping) == nil && ping.GetReceiptOnly() {
+					continue
+				}
+			}
 			if self.client.log.V(1).Enabled() {
 				self.client.log.Infof("[ip]provider ping <- %s(%d)\n", source, provideMode)
 			}
@@ -11641,6 +11747,9 @@ type IpPath struct {
 	// Receive-local stream provenance; never serialized or part of a flow key.
 	// The parent preserves it in TCP control receipts across ordinary dispatch.
 	receiveAheadOfGap bool
+	// Private, positive reliable source supplied by the receive worker.
+	// NoAck and mixed dispatches have no such sequence receipt.
+	receiveReliableToken *byte
 
 	ServerName string
 	// Only a TCP constructor's immutable canonical callback path carries this

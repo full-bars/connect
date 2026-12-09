@@ -194,6 +194,7 @@ type MultiClientOwnerCensus struct {
 	PathEntries           int64               `json:"path_entries"`
 	AffinityGroups        int64               `json:"affinity_groups"`
 	AffinityPaths         int64               `json:"affinity_paths"`
+	AffinityJoins         int64               `json:"affinity_joins"`
 	DnsHints              int64               `json:"dns_hints"`
 	QualificationEntries  int64               `json:"qualification_entries"`
 	ServiceFailureEntries int64               `json:"service_failure_entries"`
@@ -274,6 +275,12 @@ func (self *RemoteUserNatMultiClient) MemoryOwnerCensus() MultiClientOwnerCensus
 	for _, paths := range self.affinityIp6Paths {
 		out.AffinityPaths += int64(len(paths))
 	}
+	for _, joinLog := range self.affinityIp4JoinLogs {
+		out.AffinityJoins += int64(joinLog.recordCount())
+	}
+	for _, joinLog := range self.affinityIp6JoinLogs {
+		out.AffinityJoins += int64(joinLog.recordCount())
+	}
 	out.DnsHints = int64(len(self.dnsExitHints) + len(self.dnsAddressExitHints))
 	out.QualificationEntries = int64(len(self.qualification))
 	out.ServiceFailureEntries = int64(len(self.destinationServiceFailures))
@@ -291,6 +298,7 @@ type IpAssocOwnerCensus struct {
 	PublishedEntities      int64 `json:"published_entities"`
 	ScratchEntities        int64 `json:"scratch_entities"`
 	ScratchRawPairCapacity int64 `json:"scratch_raw_pair_capacity"`
+	ScratchAllPairCapacity int64 `json:"scratch_all_pair_capacity"`
 	KnownBlockSliceBytes   int64 `json:"known_block_slice_bytes"`
 	KnownScratchSliceBytes int64 `json:"known_scratch_slice_bytes"`
 }
@@ -319,12 +327,15 @@ func (self *IpAssoc) MemoryOwnerCensus() IpAssocOwnerCensus {
 	s := &self.scratch
 	out.ScratchEntities = int64(len(s.indexes))
 	out.ScratchRawPairCapacity = int64(cap(s.pairs))
+	out.ScratchAllPairCapacity = int64(cap(s.nodePairs))
 	out.KnownScratchSliceBytes = sliceCapacityBytes(s.addrs) + sliceCapacityBytes(s.counts) +
-		sliceCapacityBytes(s.baseNames) + sliceCapacityBytes(s.pairs) + sliceCapacityBytes(s.remap) +
+		sliceCapacityBytes(s.baseNames) + sliceCapacityBytes(s.clustered) +
+		sliceCapacityBytes(s.pairs) + sliceCapacityBytes(s.nodePairs) + sliceCapacityBytes(s.remap) +
+		sliceCapacityBytes(s.newestCounts) + sliceCapacityBytes(s.newestChanged) +
 		sliceCapacityBytes(s.parent) + sliceCapacityBytes(s.nodeIds) + sliceCapacityBytes(s.nodeCounts) +
 		sliceCapacityBytes(s.nodeMemberInit) + sliceCapacityBytes(s.nodeMembers) + sliceCapacityBytes(s.memberFill) +
-		sliceCapacityBytes(s.compParent) + sliceCapacityBytes(s.compSizes) + sliceCapacityBytes(s.compIds) +
-		sliceCapacityBytes(s.compInit) + sliceCapacityBytes(s.compNodes) + sliceCapacityBytes(s.degrees) +
+		sliceCapacityBytes(s.compSizes) + sliceCapacityBytes(s.compChanged) +
+		sliceCapacityBytes(s.compIds) + sliceCapacityBytes(s.compInit) + sliceCapacityBytes(s.compNodes) + sliceCapacityBytes(s.degrees) +
 		sliceCapacityBytes(s.adjInit) + sliceCapacityBytes(s.adjNodes) + sliceCapacityBytes(s.adjPs) +
 		sliceCapacityBytes(s.splitInCluster) + sliceCapacityBytes(s.splitSums)
 	self.scratchLock.Unlock()

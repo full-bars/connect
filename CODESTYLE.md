@@ -75,6 +75,18 @@ name is exported to cross a boundary, not as decoration; collapsing a subpackage
 into its parent is a good moment to shrink the public surface back to what callers
 actually use.
 
+## SDK
+
+**Each complex screen has one sdk view controller, and the apps only draw it.** The view controller owns the screen's state, rules and actions. It subscribes to the sources the screen needs, makes the screen's API calls, and decides what the screen shows: which indicator, which button state, which error. It exposes one snapshot of that state, one coalesced change listener, and the actions. Android, Apple, Windows and Linux draw the snapshot with their own strings and call the actions. Each app keeps only what is truly its own, such as the secret store, transports and privacy controls (owner decision, 2026-12-08).
+
+The reason is that logic left in the apps gets reimplemented four times. The copies drift apart, and every fix has to be made four times.
+
+- A view controller implements `ViewController` (`Start`, `Stop`, `Close`) and opens from `ViewControllerManager` in `sdk/view_controller.go`, like the existing ones. It is exported to the apps through gomobile and cgo.
+- A new rule goes into the screen's view controller, with its tests in the sdk, and lands before the apps change. An app never derives a rule from the snapshot, such as "running with no latency yet, so show a spinner"; add a field to the snapshot instead.
+- Snapshots exposed to the apps carry a `Version` that increases on every change, because gomobile's generated equals ignores list contents: without it, an app that keeps the value it holds when the next one is equal (Android's Compose state, Kotlin's state flows) drops a change in a list alone (`sdk/snapshot_versions.go`; the guard is `sdk/binding_equality_guard_test.go`).
+- Formatting with an app's own strings, and following its platform's UI conventions, stay in the app. That is not duplication.
+- Flow logic that is not a screen, such as sign-in, claims and purchases, follows the same rule: its decisions, state and error choices live in the sdk.
+
 ## Comments
 
 - Prefer short inline comments (`// ...` inside a function), 1–2 lines per point unless more is truly needed.
@@ -121,6 +133,12 @@ A routing key is a value that decides *which* instance of something a message be
 - Asynchronous work supporting packet flow may query PostgreSQL, including work triggered by a packet, provided packet delivery does not wait for it and it holds no packet-needed lock during I/O. Key lookup, multihop route setup, contract creation, acknowledged close, and settlement keep that independent owner. Snapshot shared state under its lock, then release the lock before durable I/O.
 - One-time proxy-device configuration and identity setup may query PostgreSQL after the proxy id signature and authenticated peer are verified. Coalesce construction by proxy id, bound failed retries, and reuse the live device; ordinary packets must not repeat setup queries.
 - A packet-path performance fix needs a deterministic regression at the real receive/forward entry point. Use a PostgreSQL acquisition tripwire for the entire inline path, and hold independent setup or control I/O at a barrier to prove established delivery still progresses. Verify healthy reuse, cold/missing/error behavior, admission boundaries, cancellation, and payload ownership. Include actual constructor wiring and a stale compatibility setting so a mocked authorization helper cannot hide an enabled source path; document the setup, control, and explicit repair boundaries.
+
+## Hosted devices
+
+**A hosted device never sends its own traffic from the host.** A hosted device (sdk `HostedIncompatible`, connect `MultiClientSettings.NeverRouteLocally`) runs on a server for a user elsewhere, so its local route would leave from the server's own address and network. No port, protocol, destination, override or setting routes its traffic locally, and its multi client's local nat has no egress (`LocalUserNatSettings.NoEgress`): every flow is blocked or offered to the provider network.
+
+- `TestMultiClientNeverRouteLocallyHasNoLocalTraffic` (connect) guards this. A change to a route, a security rule or the local nat keeps it passing, and a new way to reach the local route adds its case to the sweep.
 
 ## Receive callbacks and reliable-carrier backpressure
 
@@ -222,6 +240,7 @@ from a different-language reproduction without cross-validating it in Go.
   repository under its restricted evidence policy.
 - **Deterministic reproduction is a completion gate.** A bug fix is not complete until a regression test deterministically reproduces the pre-fix failure and verifies the corrected behavior. Use explicit barriers, hooks, or state transitions to force the relevant ordering; do not make sleeps, short negative timeouts, queue-length polling, or scheduler luck the primary proof. Race, ownership, stale-generation, and topology bugs each need a test at the layer where the broken behavior is observable so the same issue cannot silently return through another path.
 - **Exercise the composed path.** For cross-layer bugs, use public entry points with the relevant admission, duplicate suppression, acknowledgement and downstream-refusal policies enabled. Test a canceled child with shared parents and healthy siblings still running.
+- **Qualify one aggregate test candidate.** When several candidate fixes are ready to evaluate, combine all changes expected to improve the result into one candidate. Run full correctness and performance qualification on that combined candidate. Use focused tests to reproduce each failure and verify its fix. Test a fix in isolation or try a different combination only when needed to diagnose a specific failure or interaction.
 - **Overload tests must prove isolation and recovery.** Saturate the actual receive boundary while a healthy sibling remains active. Verify immediate refusal, unchanged shared lifetime, exact retry/deduplication, counted no-ACK loss, no false delivery ACK and balanced buffer ownership. Retain fatal-error and explicit-shutdown controls.
 - **Benchmark enabled production behavior.** Use effective constructor settings and enabled features. Match workloads, timing boundaries and calibration; report failed attempts beside latency percentiles, and measure allocation and full-footprint costs.
 - Each test is a top-level `func TestXxx(t *testing.T)`. Normal (positive) tests do not use `t.Run` subtests: if cases are logically separate, write separate top-level tests; if they are homogeneous variations of one thing, use a plain table loop (`for _, c := range cases { ... }`) reporting with `t.Errorf`/`t.Fatalf`.

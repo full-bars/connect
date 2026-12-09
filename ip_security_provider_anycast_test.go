@@ -118,13 +118,14 @@ func testAnycastPath(d testAnycastDestination, sourcePort int) *IpPath {
 // A consumer's packets to the service anycast addresses, each service's own
 // request and anything else, are provider-local drops on every entry the
 // provider takes and for every relationship but a same-network one, in both
-// families and the IPv4-mapped form.
+// families and the IPv4-mapped form. A drop, not an incident: the consumer
+// cannot know which network is in front of the provider.
 func TestProviderPolicyRefusesServiceAnycast(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	stats := DefaultSecurityPolicyStatsCollector()
-	networks, _ := newTestProviderLocalNetworks(t, newTestProviderLocalRead(t, "2a01:4f8:c17:1234::10/64", "198.51.100.20/32"))
+	networks, _ := newTestProviderLocalNetworks(t, newTestProviderLocalRead(t, "2001:20:0:1234::10/64", "198.51.100.20/32"))
 	policy := newTestProviderSecurityPolicy(ctx, networks, stats)
 	inner := policy.(*reverseSecurityPolicy).policy.(*securityPolicy)
 	anycast := testServiceAnycastDestinations()
@@ -195,10 +196,13 @@ func TestProviderPolicyRefusesServiceAnycastBeforeTheFirstRead(t *testing.T) {
 		}
 		request := testAnycastPath(d, 47000+i)
 		if r, err := policy.InspectIngress(protocol.ProvideMode_Public, request, d.payload); err != nil || r != SecurityPolicyResultDrop {
-			t.Errorf("udp/%d to %s before the first read = %s (%v), want incident", d.port, d.ip, r, err)
+			t.Errorf("udp/%d to %s before the first read = %s (%v), want drop", d.port, d.ip, r, err)
 		}
 		if count := stats.Reasons(false)[SecurityPolicyReasonProviderLocal][newSecurityDestinationPort(request)]; count == 0 {
 			t.Errorf("udp/%d to %s before the first read: no provider-local count; reasons = %v", d.port, d.ip, stats.Reasons(false))
+		}
+		if count := stats.Reasons(false)[SecurityPolicyReasonProviderLocalUnknown][newSecurityDestinationPort(request)]; count != 0 {
+			t.Errorf("udp/%d to %s before the first read: counted as provider-local-unknown; reasons = %v", d.port, d.ip, stats.Reasons(false))
 		}
 	}
 }

@@ -2,7 +2,10 @@ package connect
 
 import (
 	"bytes"
+	"net"
+	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -104,5 +107,24 @@ func TestDnsCarrierDecodersTakeAnyDatagram(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// A datagram too long to read, which windows reports as a read error and anyone
+// who knows its port can send, costs a client that datagram, as it does a server:
+// it ended the client's carrier.
+func TestPacketTranslationClientDropsADatagramTooLongToRead(t *testing.T) {
+	tooLong := &net.OpError{Op: "read", Net: "udp", Err: os.NewSyscallError("wsarecvfrom", syscall.Errno(10040))}
+	log := &dnsCarrierLogLines{}
+	fixture := newDnsCarrierFailingFixtureWithSettings(t, PacketTranslationModeDns, func(conn *dnsCarrierFailingConn) {
+		for range 1000 {
+			conn.failReads(tooLong)
+		}
+	}, func(settings *PacketTranslationSettings) {
+		settings.Log = log
+	})
+	expectDnsCarrierReadsPast(t, fixture, PacketTranslationModeDns, nil)
+	if count := strings.Count(log.all(), "too long"); count != 1 {
+		t.Errorf("%d lines of the long ones, want one a minute", count)
 	}
 }

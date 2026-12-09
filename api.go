@@ -9,11 +9,11 @@ import (
 	// "io"
 	// "net"
 	// "net/http"
-	// "time"
 	// "errors"
 	// "strings"
 	// "github.com/urnetwork/glog"
 	"sync"
+	"time"
 )
 
 // FIXME rename to Api
@@ -283,6 +283,17 @@ func (self *BringYourApi) AuthNetworkClientSync(authNetworkClient *AuthNetworkCl
 func (self *BringYourApi) AuthNetworkClientSyncWithCtx(ctx context.Context, authNetworkClient *AuthNetworkClientArgs) (result *AuthNetworkClientResult, err error) {
 	ctx, observation := beginAuthRequestObservation(ctx, self.ctx)
 	defer func() { observation.finish(result, err) }()
+	if authNetworkClient != nil && authNetworkClient.ClientId == nil && authNetworkClient.SourceClientId != nil {
+		operation := &verifiedHttpOperation{
+			strategy:       self.clientStrategy,
+			endpoint:       authNetworkClientHttpEndpoint,
+			sourceClientId: *authNetworkClient.SourceClientId,
+		}
+		ctx = context.WithValue(ctx, authNetworkClientHttpOperationKey{}, operation)
+		defer func() {
+			operation.finish(err == nil && result != nil && result.Error == nil && result.ByClientJwt != "")
+		}()
+	}
 	return HttpPostWithStrategy(
 		ctx,
 		self.clientStrategy,
@@ -388,13 +399,15 @@ type FindProviders2Args struct {
 	// server ignores it.
 	PostQuantumEncryption bool `json:"post_quantum_encryption,omitempty"`
 	// Keeps only modern providers in every draw, providers named by a
-	// `ClientId` spec included. A provider is modern when the platform's
-	// capability probe measured it within the last seven days negotiating
-	// end-to-end post-quantum encryption with resizable transfer windows, or,
-	// for a provider holding only a Network key, which the probe cannot reach,
-	// when its latest provide declared post-quantum encryption. A client whose
-	// window clients require end-to-end encryption sets it. With neither this
-	// nor `PostQuantumEncryption` set, the request is the capability-blind
+	// `ClientId` spec included, except a named provider in the caller's own
+	// network. A provider is modern when the platform's probe measured it
+	// negotiating end-to-end post-quantum encryption with resizable transfer
+	// windows; no provider is modern by its own declaration. The caller's own
+	// devices are answered without the requirement, since the probe cannot
+	// reach a device that provides only to its network; the window client
+	// still requires the sealed session with it. A client whose window
+	// clients require end-to-end encryption sets it. With neither this nor
+	// `PostQuantumEncryption` set, the request is the capability-blind
 	// discovery of an older client. An older server ignores it.
 	RequireModernProvider bool `json:"require_modern_provider,omitempty"`
 	// Asks for the requested targets only. Unset, as before the field, a city
@@ -408,6 +421,27 @@ type FindProviders2Args struct {
 	// as before the field, is legacy mode: exactly the answer an older client
 	// gets. An older server ignores it and does not echo it.
 	Select *FindProvidersSelect `json:"select,omitempty"`
+	// "residential" keeps only providers whose exit address, as the
+	// platform's egress probe saw it within the last day, and whose
+	// connection address both classify as a consumer access ISP, in every
+	// draw, providers named by a `ClientId` spec included. A UR Pro feature:
+	// the server answers it for the network of the request's credential, and
+	// a caller not on UR Pro, or a request without a credential, gets
+	// `FindProviders2Result.Error` with `UpgradeRequired` and no providers.
+	// Any other value is a 400. Empty keeps the class-blind answer.
+	ExitClass string `json:"exit_class,omitempty"`
+	// A mobile carrier's id, as /network/find-provider-carriers lists it for the
+	// request's location; opaque to the client. Keeps only discovered
+	// providers whose exit the platform's egress probe saw, within the last
+	// day, on that carrier's mobile network, in every draw. The carrier must
+	// be listed for one of the request's targets (its location and location
+	// group specs, or the countries a best-available spec draws from), or no
+	// discovered provider matches. A provider named by a `ClientId` spec is
+	// answered without the filter: the server never says whether one
+	// provider is on a carrier. Not a UR Pro feature. A malformed id is a
+	// 400. A server that applied it echoes it in `FindProviders2Result.Carrier`;
+	// an older server ignores it. Empty keeps the carrier-blind answer.
+	Carrier string `json:"carrier,omitempty"`
 }
 
 type FindProviders2Result struct {
@@ -421,6 +455,22 @@ type FindProviders2Result struct {
 	// in selector mode, so its absence from the answer to a request that
 	// carried `Select` marks a server that predates selector mode.
 	Select *FindProvidersSelect `json:"select,omitempty"`
+	// The request's `Carrier`, echoed by a server that applied it. Its
+	// absence from the answer to a request that carried `Carrier` marks a
+	// server that predates the filter, whose providers are not filtered.
+	Carrier string `json:"carrier,omitempty"`
+	// A refused request, answered with HTTP 200 and no providers, as
+	// auth-client answers its refusals. Today only `ExitClass` is refused
+	// this way. nil otherwise.
+	Error *FindProviders2Error `json:"error,omitempty"`
+}
+
+// A refused find-providers2 request: the flag a client acts on, and a
+// message to show.
+type FindProviders2Error struct {
+	// the request asked for a UR Pro feature and its caller is not on UR Pro
+	UpgradeRequired bool   `json:"upgrade_required,omitempty"`
+	Message         string `json:"message"`
 }
 
 type FindProvidersProvider struct {
@@ -476,14 +526,259 @@ func (self *BringYourApi) FindProviders2Sync(findProviders2 *FindProviders2Args)
 // FindProviders2SyncWithCtx is the caller-bounded form used by multi-client
 // maintenance, so a discovery request cannot own the only enumerator forever.
 func (self *BringYourApi) FindProviders2SyncWithCtx(ctx context.Context, findProviders2 *FindProviders2Args) (*FindProviders2Result, error) {
-	return HttpPostWithStrategy(
+	byJwt := self.ByJwt()
+	var operation *verifiedHttpOperation
+	if byJwt != "" {
+		windowDiscovery, _ := ctx.Value(windowDiscoveryHttpKey{}).(bool)
+		operation = &verifiedHttpOperation{strategy: self.clientStrategy, windowDiscovery: windowDiscovery}
+		ctx = context.WithValue(ctx, findProvidersHttpOperationKey{}, operation)
+	}
+	result, err := HttpPostWithStrategy(
 		ctx,
 		self.clientStrategy,
 		fmt.Sprintf("%s/network/find-providers2", self.apiUrl),
 		findProviders2,
-		self.ByJwt(),
+		byJwt,
 		&FindProviders2Result{},
 		NewNoopApiCallback[*FindProviders2Result](),
+	)
+	if operation != nil {
+		operation.finish(err == nil && result != nil && result.Providers != nil)
+	}
+	return result, err
+}
+
+type FindProviderCarriersCallback ApiCallback[*FindProviderCarriersResult]
+
+// One location or one location group, or neither for best available: the
+// caller's country where best-available discovery draws from it first, and
+// the US otherwise.
+type FindProviderCarriersArgs struct {
+	LocationId      *Id `json:"location_id,omitempty"`
+	LocationGroupId *Id `json:"location_group_id,omitempty"`
+}
+
+type FindProviderCarriersResult struct {
+	// most providers first
+	Carriers []*ProviderCarrier `json:"carriers"`
+}
+
+// A mobile carrier of a location, aggregate only: the server lists a carrier
+// only with at least 5 providers there, and never says which carrier one
+// provider is on.
+type ProviderCarrier struct {
+	// the value of `FindProviders2Args.Carrier`; opaque
+	CarrierId string `json:"carrier_id"`
+	// the carrier's organization, as GeoLite2 ASN names it
+	Name string `json:"name"`
+	// the providers on the carrier's mobile network there, at least 5
+	ProviderCount int `json:"provider_count"`
+}
+
+// FindProviderCarriers lists the mobile carriers a location's providers
+// exit through, for `FindProviders2Args.Carrier`. The route is public.
+func (self *BringYourApi) FindProviderCarriers(findProviderCarriers *FindProviderCarriersArgs, callback FindProviderCarriersCallback) {
+	go HandleError(func() {
+		HttpPostWithStrategy(
+			self.ctx,
+			self.clientStrategy,
+			fmt.Sprintf("%s/network/find-provider-carriers", self.apiUrl),
+			findProviderCarriers,
+			self.ByJwt(),
+			&FindProviderCarriersResult{},
+			callback,
+		)
+	})
+}
+
+func (self *BringYourApi) FindProviderCarriersSync(findProviderCarriers *FindProviderCarriersArgs) (*FindProviderCarriersResult, error) {
+	return HttpPostWithStrategy(
+		self.ctx,
+		self.clientStrategy,
+		fmt.Sprintf("%s/network/find-provider-carriers", self.apiUrl),
+		findProviderCarriers,
+		self.ByJwt(),
+		&FindProviderCarriersResult{},
+		NewNoopApiCallback[*FindProviderCarriersResult](),
+	)
+}
+
+type ClientExitCallback ApiCallback[*ClientExitResult]
+
+// What a device's unique exit is drawn from (UR Pro): one location or one
+// location group, or neither for best available, which the server fixes to
+// the caller's country where best-available discovery draws from it first,
+// and to the US otherwise.
+type ClientExitArgs struct {
+	LocationId      *Id `json:"location_id,omitempty"`
+	LocationGroupId *Id `json:"location_group_id,omitempty"`
+	// "residential", or empty for any (see `FindProviders2Args.ExitClass`)
+	ExitClass string `json:"exit_class,omitempty"`
+	// "auto", the default, moves a failed exit; "manual" holds it until
+	// `RotateClientExit`
+	Replace string `json:"replace,omitempty"`
+}
+
+type ClientExitRotateArgs struct {
+}
+
+type ClientExitReleaseArgs struct {
+}
+
+type ClientExitResult struct {
+	// absent when the device has no unique exit
+	Exit  *ClientExit      `json:"exit,omitempty"`
+	Error *ClientExitError `json:"error,omitempty"`
+}
+
+// A device's unique exit: one provider whose exit IP no other device and no
+// unique-exit proxy of the network holds while this device holds it. There
+// is deliberately no address: the device sees its IP through the exit.
+type ClientExit struct {
+	// opaque, stable while the device keeps the exit
+	ExitId Id `json:"exit_id"`
+	// the provider to connect through: pin the window to this client-id
+	// location, and re-pin when it changes
+	ProviderClientId Id        `json:"provider_client_id"`
+	CountryCode      string    `json:"country_code,omitempty"`
+	Region           string    `json:"region,omitempty"`
+	City             string    `json:"city,omitempty"`
+	ExitSince        time.Time `json:"exit_since"`
+	// "assigned", "replacing" or "no_supply"; the device keeps its pin in
+	// every state
+	State string `json:"state"`
+	// why the exit is replacing or without supply: offline, unreachable,
+	// verdict, collision, exit_class, cap, manual or no_supply
+	StateReason string `json:"state_reason,omitempty"`
+	// "auto" or "manual"
+	ReplaceMode string `json:"replace_mode"`
+	ExitClass   string `json:"exit_class,omitempty"`
+	// what the exit is drawn from, best available fixed to its country
+	LocationId      *Id `json:"location_id,omitempty"`
+	LocationGroupId *Id `json:"location_group_id,omitempty"`
+	// how often to read the exit while unique IP is on
+	PollSeconds int `json:"poll_seconds"`
+}
+
+type ClientExitError struct {
+	Message string `json:"message"`
+	// the network is not on UR Pro: drop the pin and release the exit
+	UpgradeRequired bool `json:"upgrade_required,omitempty"`
+	// no unique exit is available where the device asked; a device that
+	// held one keeps it
+	NoUniqueSupply bool `json:"no_unique_supply,omitempty"`
+	// the device set or rotated its exit too often; it keeps its exit
+	RateLimited bool `json:"rate_limited,omitempty"`
+}
+
+// SetClientExit gives the calling device a unique exit, or returns the one
+// it holds for the same location and exit class. Call with the device's own
+// client token.
+func (self *BringYourApi) SetClientExit(setClientExit *ClientExitArgs, callback ClientExitCallback) {
+	go HandleError(func() {
+		HttpPostWithStrategy(
+			self.ctx,
+			self.clientStrategy,
+			fmt.Sprintf("%s/network/client-exit", self.apiUrl),
+			setClientExit,
+			self.ByJwt(),
+			&ClientExitResult{},
+			callback,
+		)
+	})
+}
+
+func (self *BringYourApi) SetClientExitSync(setClientExit *ClientExitArgs) (*ClientExitResult, error) {
+	return HttpPostWithStrategy(
+		self.ctx,
+		self.clientStrategy,
+		fmt.Sprintf("%s/network/client-exit", self.apiUrl),
+		setClientExit,
+		self.ByJwt(),
+		&ClientExitResult{},
+		NewNoopApiCallback[*ClientExitResult](),
+	)
+}
+
+// GetClientExit reads the calling device's unique exit, every
+// `ClientExit.PollSeconds` while unique IP is on.
+func (self *BringYourApi) GetClientExit(callback ClientExitCallback) {
+	go HandleError(func() {
+		HttpGetWithStrategy(
+			self.ctx,
+			self.clientStrategy,
+			fmt.Sprintf("%s/network/client-exit", self.apiUrl),
+			self.ByJwt(),
+			&ClientExitResult{},
+			callback,
+		)
+	})
+}
+
+func (self *BringYourApi) GetClientExitSync() (*ClientExitResult, error) {
+	return HttpGetWithStrategy(
+		self.ctx,
+		self.clientStrategy,
+		fmt.Sprintf("%s/network/client-exit", self.apiUrl),
+		self.ByJwt(),
+		&ClientExitResult{},
+		NewNoopApiCallback[*ClientExitResult](),
+	)
+}
+
+// RotateClientExit moves the calling device's unique exit to a new one in
+// its location: once a minute and 60 times a day.
+func (self *BringYourApi) RotateClientExit(callback ClientExitCallback) {
+	go HandleError(func() {
+		HttpPostWithStrategy(
+			self.ctx,
+			self.clientStrategy,
+			fmt.Sprintf("%s/network/client-exit/rotate", self.apiUrl),
+			&ClientExitRotateArgs{},
+			self.ByJwt(),
+			&ClientExitResult{},
+			callback,
+		)
+	})
+}
+
+func (self *BringYourApi) RotateClientExitSync() (*ClientExitResult, error) {
+	return HttpPostWithStrategy(
+		self.ctx,
+		self.clientStrategy,
+		fmt.Sprintf("%s/network/client-exit/rotate", self.apiUrl),
+		&ClientExitRotateArgs{},
+		self.ByJwt(),
+		&ClientExitResult{},
+		NewNoopApiCallback[*ClientExitResult](),
+	)
+}
+
+// ReleaseClientExit ends the calling device's unique exit (unique IP off).
+// Allowed without UR Pro.
+func (self *BringYourApi) ReleaseClientExit(callback ClientExitCallback) {
+	go HandleError(func() {
+		HttpPostWithStrategy(
+			self.ctx,
+			self.clientStrategy,
+			fmt.Sprintf("%s/network/client-exit/release", self.apiUrl),
+			&ClientExitReleaseArgs{},
+			self.ByJwt(),
+			&ClientExitResult{},
+			callback,
+		)
+	})
+}
+
+func (self *BringYourApi) ReleaseClientExitSync() (*ClientExitResult, error) {
+	return HttpPostWithStrategy(
+		self.ctx,
+		self.clientStrategy,
+		fmt.Sprintf("%s/network/client-exit/release", self.apiUrl),
+		&ClientExitReleaseArgs{},
+		self.ByJwt(),
+		&ClientExitResult{},
+		NewNoopApiCallback[*ClientExitResult](),
 	)
 }
 
@@ -525,7 +820,7 @@ func (self *BringYourApi) connectControlWithCtx(ctx context.Context, connectCont
 		HttpPostWithRawFunction(
 			ctx,
 			func(ctx context.Context, requestUrl string, body []byte, byJwt string) ([]byte, error) {
-				return httpPostWithStrategyRaw(ctx, self.clientStrategy, requestUrl, body, byJwt, probeClaimed)
+				return httpPostWithStrategyRaw(ctx, self.clientStrategy, requestUrl, body, byJwt, probeClaimed, 0)
 			},
 			fmt.Sprintf("%s/connect/control", self.apiUrl),
 			connectControl,

@@ -12,15 +12,26 @@ import (
 // channel links admitted, unresolved offers until terminal completion. Except
 // for the source's atomic materialization bit, fields use channel stateLock.
 type connectSynOffer struct {
-	started  time.Time
-	epoch    uint64
-	previous *connectSynOffer
-	next     *connectSynOffer
-	linked   bool
-	finished bool
+	started time.Time
+	epoch   uint64
+	// The connect's destination (connectSynDestinationKey), counted among the
+	// attempt's distinct destinations once the offer is evidence. 0 for none.
+	destination uint64
+	previous    *connectSynOffer
+	next        *connectSynOffer
+	linked      bool
+	finished    bool
 	// Source range disposition precedes its chunk's terminal callback. A
 	// successful SYN prefix must survive a different chunk's local expiry.
-	materialized atomic.Bool
+	materialized  atomic.Bool
+	orderedAnswer atomic.Bool
+	// Immutable when the group starts. The remaining scalars belong to its
+	// exact flow's stateLock, separate from the channel's admission lock.
+	orderedReturnEligible bool
+	returnSource          Id
+	returnReceiveToken    *byte
+	returnEpoch           uint64
+	returnNext            uint32
 }
 
 // Mixed exact local proof types remain local; any ambiguous leaf preserves
@@ -57,8 +68,56 @@ func packetGroupTransferUnwritten(err error) bool {
 
 // Created in the existing send-accounting lock, only for SYN-bearing input.
 // An offer captures the receive epoch, not an admitted operation's clock.
-func (self *multiClientChannel) newConnectSynOfferWithLock() *connectSynOffer {
-	return &connectSynOffer{epoch: self.connectSynEpoch}
+func (self *multiClientChannel) newConnectSynOfferWithLock(destination uint64) *connectSynOffer {
+	return &connectSynOffer{epoch: self.connectSynEpoch, destination: destination}
+}
+
+// One scalar for a connect's destination address and port, 0 for none: the
+// no-receive-syn verdict counts the distinct destinations of a connect
+// attempt (connectSynDestinationCount) without keeping an address. A
+// collision only counts two destinations as one, which holds a verdict, never
+// fires one. FNV-1a over the address bytes and the port, with no allocation.
+func connectSynDestinationKey(path *IpPath) uint64 {
+	if path == nil || len(path.DestinationIp) == 0 {
+		return 0
+	}
+	key := uint64(14695981039346656037)
+	destinationIp := path.DestinationIp
+	if ip4 := destinationIp.To4(); ip4 != nil {
+		destinationIp = ip4
+	}
+	for _, b := range destinationIp {
+		key ^= uint64(b)
+		key *= 1099511628211
+	}
+	key ^= uint64(uint16(path.DestinationPort))
+	key *= 1099511628211
+	return max(key, 1)
+}
+
+// Counts the offer's destination among the distinct destinations of the
+// current connect attempt, up to the most any bar or counter reads. Must be
+// called with stateLock, when the offer becomes evidence.
+func (self *multiClientChannel) noteConnectSynDestinationWithLock(offer *connectSynOffer) {
+	if offer.destination == 0 {
+		return
+	}
+	count := self.connectSynDestinationCount
+	for _, destination := range self.connectSynDestinations[:count] {
+		if destination == offer.destination {
+			return
+		}
+	}
+	if count < len(self.connectSynDestinations) {
+		self.connectSynDestinations[count] = offer.destination
+		self.connectSynDestinationCount = count + 1
+	}
+}
+
+// Ends the connect attempt's destination count. Must be called with stateLock.
+func (self *multiClientChannel) clearConnectSynDestinationsWithLock() {
+	self.connectSynDestinations = [len(self.connectSynDestinations)]uint64{}
+	self.connectSynDestinationCount = 0
 }
 
 // A successful return admits unresolved evidence. A callback can already have
@@ -83,14 +142,14 @@ func (self *multiClientChannel) observeConnectSynAdmission(offer *connectSynOffe
 	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	if offer.finished || offer.linked || offer.epoch != self.connectSynEpoch {
+	if offer.finished || offer.linked || offer.orderedAnswer.Load() || offer.epoch != self.connectSynEpoch {
 		return
 	}
 	if offer.started.IsZero() {
 		offer.started = self.packetTransferNow()
 	}
-	// Earlier completed evidence can no longer be retracted. This offer
-	// cannot move its clock, so only its existing callback needs the token.
+	// Earlier opaque completed evidence cannot be retired individually. This
+	// offer cannot move its clock, so only its existing callback needs the token.
 	if !self.connectSynConfirmedTime.IsZero() && !offer.started.Before(self.connectSynConfirmedTime) {
 		return
 	}
@@ -101,6 +160,7 @@ func (self *multiClientChannel) observeConnectSynAdmission(offer *connectSynOffe
 	self.connectSynPending = offer
 	offer.linked = true
 	self.recordConnectSynTimeWithLock(offer.started)
+	self.noteConnectSynDestinationWithLock(offer)
 }
 
 // Definite local refusal/expiry removes only this offer. Success, materialized
@@ -135,23 +195,26 @@ func (self *multiClientChannel) finishConnectSynOffer(offer *connectSynOffer, re
 		}
 		offer.previous, offer.next, offer.linked = nil, nil, false
 	}
-	if retain {
-		self.confirmConnectSynWithLock(offer.started)
-	} else if wasEarliest {
-		// Admission and completion can arrive in either order. Recompute only
-		// when retracting the minimum, without resetting another offer's age.
-		first := self.connectSynConfirmedTime
-		for pending := self.connectSynPending; pending != nil; pending = pending.next {
-			if first.IsZero() || pending.started.Before(first) {
-				first = pending.started
+	if retain && !offer.orderedAnswer.Load() {
+		self.noteConnectSynDestinationWithLock(offer)
+		if offer.orderedReturnEligible {
+			for index, completed := range self.connectSynCompleted {
+				if completed == nil || completed.orderedAnswer.Load() {
+					self.connectSynCompleted[index] = offer
+					self.recordConnectSynTimeWithLock(offer.started)
+					return
+				}
 			}
 		}
-		self.packetStats.firstUnansweredSendSynTime = first
+		self.confirmConnectSynWithLock(offer.started)
+	} else if wasEarliest {
+		self.recomputeConnectSynWithLock()
 	}
 }
 
-// A completed SYN cannot later become a local refusal. Retain just its earliest
-// time until a received SYN clears the episode, independent of stats rotation.
+// Completed opens without an individually tracked return retain their
+// earliest clock until a received ordered SYN clears the episode. This also
+// preserves stock evidence when the bounded exact-receipt slots are full.
 func (self *multiClientChannel) confirmConnectSynWithLock(started time.Time) {
 	if self.connectSynConfirmedTime.IsZero() || started.Before(self.connectSynConfirmedTime) {
 		self.connectSynConfirmedTime = started
@@ -180,5 +243,106 @@ func (self *multiClientChannel) clearConnectSynWithLock() {
 	}
 	self.connectSynPending = nil
 	self.connectSynConfirmedTime = time.Time{}
+	clear(self.connectSynCompleted[:])
 	self.packetStats.firstUnansweredSendSynTime = time.Time{}
+	self.clearConnectSynDestinationsWithLock()
+}
+
+// Applies any exact answers published by flow or send-sequence owners before
+// reading or acting on this channel's connect evidence.
+func (self *multiClientChannel) refreshConnectSynAnswersWithLock() {
+	if self.connectSynAnswersPending.Load() && self.connectSynAnswersPending.Swap(false) {
+		self.recomputeConnectSynWithLock()
+	}
+}
+
+// Recompute only when exact evidence was retracted or acquired an ordered
+// answer. A different pending, completed or conservatively aggregated offer
+// keeps its own original time.
+func (self *multiClientChannel) recomputeConnectSynWithLock() {
+	first := self.connectSynConfirmedTime
+	for index, offer := range self.connectSynCompleted {
+		if offer == nil {
+			continue
+		}
+		if offer.orderedAnswer.Load() {
+			self.connectSynCompleted[index] = nil
+			continue
+		}
+		if first.IsZero() || offer.started.Before(first) {
+			first = offer.started
+		}
+	}
+	for offer := self.connectSynPending; offer != nil; offer = offer.next {
+		if !offer.orderedAnswer.Load() && (first.IsZero() || offer.started.Before(first)) {
+			first = offer.started
+		}
+	}
+	self.packetStats.firstUnansweredSendSynTime = first
+	if first.IsZero() {
+		// no unanswered evidence is left: the attempt is over
+		self.clearConnectSynDestinationsWithLock()
+	}
+}
+
+// A loan of the already-owned SYN token to its exact flow selection. The
+// corresponding channel stores only the offer, never the flow or selection.
+type tcpConnectSynReturn struct {
+	offer     *connectSynOffer
+	selection *multiClientAffinitySelection
+}
+
+func (self *multiClientChannel) isConnectSynReturnSource(source TransferPath) bool {
+	return source.SourceId != (Id{}) && self != nil && self.args != nil && self.args.Destination.Len() != 0 &&
+		source.SourceId == self.args.Destination.Tail()
+}
+
+// A SYN-ACK ahead of a Transfer gap may establish the application handshake,
+// while its connect-health debt remains. Retire only this original opening
+// once its own ordered payload proves both TCP directions through that edge.
+func (update *multiClientChannelUpdate) observeConnectSynReturnWithLock(client *multiClientChannel, control tcpControlObservation, firstInbound bool) {
+	proof := &update.connectSynReturn
+	offer := proof.offer
+	if offer.returnEpoch != update.sequenceAdmissionEpoch || offer.returnSource != update.sequenceSourceId ||
+		proof.selection != update.client.loadSelection() || update.sourceReset.Load() || update.IsDone() {
+		*proof = tcpConnectSynReturn{}
+		return
+	}
+	if !control.selectedSource || !control.valid {
+		return
+	}
+	if control.rst {
+		*proof = tcpConnectSynReturn{}
+		return
+	}
+	if !control.ack || control.fin || control.reliableReceiveToken == nil {
+		return
+	}
+	wantAck := update.synGenerationNumber + 1
+	if control.syn {
+		if control.ackSequenceNumber != wantAck || control.payloadByteCount != 0 {
+			return
+		}
+		if control.aheadOfGap && firstInbound {
+			offer.returnReceiveToken = control.reliableReceiveToken
+			offer.returnNext = control.sequenceNumber + 1
+		} else if !control.aheadOfGap {
+			*proof = tcpConnectSynReturn{}
+		}
+		return
+	}
+	if control.aheadOfGap || offer.returnReceiveToken != control.reliableReceiveToken ||
+		control.payloadByteCount == 0 ||
+		control.sequenceNumber != offer.returnNext ||
+		(control.ackSequenceNumber != wantAck &&
+			(!update.sequenceCovered || !tcpSequenceAtOrAfter(control.ackSequenceNumber, wantAck) ||
+				!tcpSequenceAtOrAfter(wantAck, update.sequenceCoveredFrom) ||
+				!tcpSequenceAtOrAfter(update.sequenceCoveredTo, control.ackSequenceNumber))) {
+		return
+	}
+	offer.orderedAnswer.Store(true)
+	// Do not take the channel lock under the flow lock. The same channel
+	// observes this proof under its stateLock before judging a new verdict.
+	client.connectSynAnswersPending.Store(true)
+	*proof = tcpConnectSynReturn{}
 }

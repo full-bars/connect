@@ -471,7 +471,11 @@ func newProviderSecurityPolicy(
 // inspectDestination applies the destination rules of every relationship but
 // a same-network one: the destination is public unicast (ip_security_public.go)
 // or the synthetic speed server, and in the provider role it is not this host
-// or on one of its links. decided is false when the destination passes.
+// or on one of its links. decided is false when the destination passes. A
+// non-public destination is an incident; the provider-local guard's refusals
+// are drops, since a consumer cannot know a provider's addresses, links or
+// failed read, and an incident reports its source for abuse
+// (Client.ReportAbuse).
 func (self *securityPolicy) inspectDestination(ipPath *IpPath) (result SecurityPolicyResult, reason SecurityPolicyReason, decided bool) {
 	if !isPublicUnicast(ipPath.DestinationIp) && !isSyntheticSpeedDestination(ipPath) {
 		return SecurityPolicyResultIncident, SecurityPolicyReasonNotPublic, true

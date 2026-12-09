@@ -186,7 +186,7 @@ func providerLocalEntryFlow(protocol IpProtocol, destination string, port int) *
 // and is counted as a provider-local drop; an ordinary public destination of
 // the same family still egresses, and so does the next /56.
 func TestRemoteUserNatProviderRefusesProviderHostAtClientReceive(t *testing.T) {
-	rig := newProviderLocalEntryRig(t, "2a01:4f8:c17:1234::10/64", "203.0.113.10/32")
+	rig := newProviderLocalEntryRig(t, "2001:20:0:1234::10/64", "203.0.113.10/32")
 	source := SourceId(NewId())
 
 	blocked := []*IpPath{
@@ -353,11 +353,13 @@ func TestRemoteUserNatProviderRefusesProviderHostIcmpAndUdp(t *testing.T) {
 	}
 }
 
-// Every kind of interface the provider host has counts: a physical link's
-// global prefix, a vpn tun or utun with a public address, a wireguard
-// interface on a public /24 and a docker bridge with a public IPv6 prefix are
-// refused as provider-local, while tailscale's, docker's default bridge and
-// loopback are in blocks the public rule refuses for every relationship but a
+// Every kind of interface the provider host has counts, up to the same
+// widths: a physical link's global prefix, a vpn tun or utun with a public
+// address, a wireguard interface's address and a docker bridge with a public
+// IPv6 prefix are refused as provider-local drops, while the rest of the
+// wireguard interface's public /24 stays public, as any interface's wider
+// IPv4 subnet does. tailscale's, docker's default bridge and loopback are in
+// blocks the public rule refuses as incidents for every relationship but a
 // same-network one. A same-network peer still reaches all of them.
 func TestProviderRefusesEveryInterfaceKind(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -365,16 +367,16 @@ func TestProviderRefusesEveryInterfaceKind(t *testing.T) {
 
 	read := newTestProviderLocalRead(t,
 		// en0: slaac on the provider's /64
-		"2a01:4f8:c17:1234::10/64",
+		"2001:20:0:1234::10/64",
 		// utun3: a vpn with a public address on a point-to-point /32
 		"198.51.100.77/32",
 		// wg0: a wireguard interface on a public /24
 		"203.0.113.1/24",
 		// docker: a bridge with a routed public IPv6 prefix
-		"2a01:4f8:c17:2000::1/80",
+		"2001:20:0:2000::1/80",
 		// tailscale0, docker0, lo
-		"100.101.102.103/32",
-		"fd7a:115c:a1e0::5/128",
+		"100.64.0.5/32",
+		"fd00:5::5/128",
 		"172.17.0.1/16",
 		"127.0.0.1/8",
 		"::1/128",
@@ -386,6 +388,7 @@ func TestProviderRefusesEveryInterfaceKind(t *testing.T) {
 	sourcePort := 49000
 	for _, c := range []struct {
 		destination string
+		result      SecurityPolicyResult
 		reason      SecurityPolicyReason
 		want        SecurityPolicyResult
 	}{
@@ -413,8 +416,10 @@ func TestProviderRefusesEveryInterfaceKind(t *testing.T) {
 		if r, _ := policy.InspectIngress(protocol.ProvideMode_Public, path, nil); r != c.want {
 			t.Errorf("%s = %s, want %s", c.destination, r, c.want)
 		}
-		if count := stats.Reasons(false)[c.reason][newSecurityDestinationPort(path)]; count == 0 {
-			t.Errorf("%s: no %s count", c.destination, c.reason)
+		if c.result != SecurityPolicyResultAllow {
+			if count := stats.Reasons(false)[c.reason][newSecurityDestinationPort(path)]; count == 0 {
+				t.Errorf("%s: no %s count", c.destination, c.reason)
+			}
 		}
 		path.SourcePort += 1000
 		if r, _ := policy.InspectIngress(protocol.ProvideMode_Network, path, nil); r != SecurityPolicyResultAllow {
@@ -433,6 +438,69 @@ func TestProviderRefusesEveryInterfaceKind(t *testing.T) {
 		path.DestinationPort = 8080
 		if r, _ := policy.InspectIngress(protocol.ProvideMode_Public, path, nil); r != SecurityPolicyResultAllow {
 			t.Errorf("%s = %s, want allow", destination, r)
+		}
+	}
+}
+
+// A relayed client never reaches link-local through a provider, over either
+// family: the cloud metadata endpoint 169.254.169.254 and the rest of
+// 169.254.0.0/16, IPv6 link-local fe80::/10 and the metadata endpoint's IPv6
+// identity fd00:ec2::254 (unique local) are not public, so ClientReceive
+// refuses them as not-public incidents before the exit LocalUserNat, over tcp
+// and udp, while public destinations of both families still egress. This is
+// the provider side of the owner's decision of 2026-12-05 that the apps'
+// own traffic to 169.254.169.254 follows the rest of link-local around the
+// tunnel: a provider on a cloud host is held here whatever the host's
+// firewall allows.
+func TestRemoteUserNatProviderRefusesLinkLocalAndMetadataAtClientReceive(t *testing.T) {
+	rig := newProviderLocalEntryRig(t, "203.0.113.10/32")
+	source := SourceId(NewId())
+
+	blocked := []*IpPath{
+		providerLocalEntryFlow(IpProtocolTcp, "169.254.169.254", 80),
+		providerLocalEntryFlow(IpProtocolUdp, "169.254.169.254", 80),
+		providerLocalEntryFlow(IpProtocolTcp, "169.254.1.1", 443),
+		providerLocalEntryFlow(IpProtocolTcp, "fe80::1", 80),
+		providerLocalEntryFlow(IpProtocolUdp, "fe80::1", 5353),
+		providerLocalEntryFlow(IpProtocolTcp, "fd00:ec2::254", 80),
+		providerLocalEntryFlow(IpProtocolUdp, "fd00:ec2::254", 80),
+	}
+	for i, flow := range blocked {
+		flow.SourcePort = 46000 + i
+		rig.receive(t, source, flow)
+		if rig.admittedTo(flow.DestinationIp.String()) {
+			t.Fatalf("%s %s: reached the exit LocalUserNat", flow.Protocol, flow.DestinationHostPort())
+		}
+	}
+	if len(rig.admitted) != 0 {
+		t.Fatalf("link-local reached the exit: admitted %v", rig.admitted)
+	}
+
+	for i, c := range []struct {
+		destination string
+		address     string
+	}{
+		{destination: "198.51.100.7", address: "198.51.100.7:443"},
+		{destination: "2001:20::7", address: "[2001:20::7]:443"},
+	} {
+		public := providerLocalEntryFlow(IpProtocolTcp, c.destination, 443)
+		public.SourcePort = 47000 + i
+		rig.receive(t, source, public)
+		if !rig.admittedTo(c.destination) {
+			t.Fatalf("the public %s did not reach the exit: admitted %v", c.destination, rig.admitted)
+		}
+		rig.awaitDial(t, c.address)
+	}
+
+	reasons := rig.provider.SecurityPolicyReasons(false)
+	stats := rig.provider.SecurityPolicyStats(false)
+	for _, flow := range blocked {
+		destination := newSecurityDestinationPort(flow)
+		if count := reasons[SecurityPolicyReasonNotPublic][destination]; count == 0 {
+			t.Errorf("%s %s: no not-public count; reasons = %v", flow.Protocol, flow.DestinationHostPort(), reasons)
+		}
+		if count := stats[SecurityPolicyResultIncident][destination]; count == 0 {
+			t.Errorf("%s %s: no incident; stats = %v", flow.Protocol, flow.DestinationHostPort(), stats)
 		}
 	}
 }

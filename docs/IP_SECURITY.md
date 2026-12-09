@@ -140,12 +140,17 @@ Two decisions depart from the column:
 
 - **The IPv4 documentation blocks stay public** (`192.0.2.0/24`,
   `198.51.100.0/24`, `203.0.113.0/24`). No network routes them, so a public
-  relationship reaches nothing through them except a network numbered from them,
-  and on a provider such a network is one of its links, which the provider-local
-  guard refuses. Android's escape-mode tun numbers itself from `192.0.2.0/24`,
-  and the tests use these blocks as their public destinations, as CODESTYLE.md
-  requires; blocking them would move hundreds of tests to real addresses. The
-  IPv6 documentation blocks are not public (`2001:db8::/32` never was).
+  relationship reaches nothing through them except a network numbered from them.
+  On a provider the guard refuses its own addresses there and its link when the
+  link is `/28` or narrower, as for any public address (§2.2.2); a wider link
+  numbered from them is reachable like a wider public IPv4 LAN, a documented
+  limit. Android's escape-mode tun numbers itself `192.0.2.1/32` from
+  `192.0.2.0/24`, and the tests use these blocks as their public destinations,
+  as CODESTYLE.md requires; blocking them would move hundreds of tests to real
+  addresses. The IPv6 documentation blocks are not public (`2001:db8::/32`
+  never was), so the tests' public IPv6 addresses come from ORCHIDv2
+  (`2001:20::/28`) and DRIP (`2001:30::/28`), reserved blocks the registry
+  marks globally reachable.
 - **TCP to the benchmarking blocks passes this step** (`isSyntheticSpeedDestination`):
   every NAT serves it in memory at the synthetic speed server
   (`ip_synthetic_speed.go`) and never dials it; with the server disabled the flow
@@ -153,6 +158,19 @@ Two decisions depart from the column:
   Any other protocol to those blocks is an incident.
 
 #### 2.2.2 The provider-local guard
+
+Provider rule generation 5 applies the current destination policy again when opening a
+TCP, UDP or ICMP egress flow. Direct native TCP and UDP sockets also check the resolved
+address in the dialer's control callback. A custom dialer receives a checked numeric
+destination. An approved Network flow retains its private-network access. The synthetic
+speed TCP service terminates inside the NAT.
+
+Provider rule generation 6 narrows the guard to what is the provider's own, not
+what is next to it: an IPv4 interface subnet only when it is `/28` or narrower,
+an IPv6 interface prefix wider than the `/56` only down to `/48`, and every
+refusal a drop rather than an incident. Every checkpoint reads the same
+process snapshot, so the packet path, the socket-time rechecks above, the
+extender's dials (§2.2.4) and the ICE candidates (§2.2.3) apply the same rule.
 
 In the provider role (`DefaultProviderSecurityPolicy` and the memory-bounded
 provider policy, `ip_security_local.go`), a destination that passes the public
@@ -1081,7 +1099,11 @@ discovery by leaving discovery v4 enabled, which is admitted (§4.4.2).
   address is on no interface. Both are covered only by the observed addresses
   (`SetProviderObservedAddresses`). A default gateway outside every on-link
   prefix (a `/32` address with an on-link route) is not covered, nor is a home's
-  other IPv4 subnets beyond the RFC 1918 and CGNAT blocks.
+  other IPv4 subnets beyond the RFC 1918 and CGNAT blocks. Since rules
+  generation 6 an IPv4 interface subnet wider than `/28` adds only the host's
+  address, so a public IPv4 LAN wider than that (some campus and enterprise
+  networks) and the gateway of a shared hosting segment are not covered, and
+  neither is a route through a tunnel to a public block (§2.2.2 limits).
 - **IPv6 reputation coverage is feed-limited.** Both families now have a reputation
   table, but public feeds carry far fewer IPv6 entries than IPv4 (currently ~200 v6
   ranges vs. ~64k v4), so IPv6 destinations lean more on the port policy in practice.

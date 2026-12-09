@@ -63,6 +63,9 @@ func cooloffTestWindowWithProfile(t *testing.T, generator MultiClientGenerator, 
 		nil,
 		nil,
 		nil,
+		nil,
+		nil,
+		nil,
 	)
 }
 

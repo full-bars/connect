@@ -314,7 +314,7 @@ func newDnsFailoverMux(t *testing.T, servers *dnsFailoverServers, dohUrlsIpv4 []
 	}
 	log := NewNoopLogger()
 	ctx, cancel := context.WithCancel(context.Background())
-	mux := newUpgradeMuxState(ctx, cancel, TransferPath{}, protocol.ProvideMode_Network, settings)
+	mux := newUpgradeMuxState(ctx, cancel, TransferPath{}, protocol.ProvideMode_Network, settings, log)
 	tunSettings := upgradeMuxTunSettings(settings, log)
 	tunSettings.DohSettings = mux.tunnelDohSettings(settings)
 	tunSettings.DohRequestTimeout = dohRequestTimeout(settings)
@@ -859,7 +859,9 @@ func TestDnsTunnelDohConnectionTimersAreShort(t *testing.T) {
 	cache := mux.mux.Tun().DohCache()
 	h2tr := &http2.Transport{}
 	configureDohHttp2Transport(h2tr, cache.settings)
-	tlsTimeout := cache.remoteClient.httpClient.Transport.(*http.Transport).TLSHandshakeTimeout
+	// the DoH dial bounds its own handshake by TlsTimeout
+	// (TestDohDialTlsHandshakeEndsAtTlsTimeout)
+	tlsTimeout := cache.settings.TlsTimeout
 	if tlsTimeout != 8*time.Second || h2tr.ReadIdleTimeout != 10*time.Second || h2tr.PingTimeout != 5*time.Second {
 		t.Fatalf("DNS_TUNNEL_DOH_HOST_TIMERS: tls %v, http/2 health check %v+%v, want 8s, 10s+5s",
 			tlsTimeout, h2tr.ReadIdleTimeout, h2tr.PingTimeout)

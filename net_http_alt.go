@@ -10,8 +10,8 @@ import (
 	"strconv"
 	"time"
 
-	quic "github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
+	quic "github.com/urnetwork/quic-go"
+	"github.com/urnetwork/quic-go/http3"
 )
 
 // net_http_alt.go -- the api's two alt dialers (EXTENDER.md L4).
@@ -30,13 +30,19 @@ import (
 // The addresses come from the strategy's own resolver -- the network space DoH
 // cache when the host is protected, the egress-aware resolver otherwise -- for
 // both families, and are raced happy eyeballs style when concurrent complete
-// carrier claims fit. Otherwise a fallback waits for the preceding attempt's
-// teardown. The whodis dialer races 53 before 4053, so a network that passes
+// carrier claims fit. Otherwise alt h3's fallback waits for the teardown of
+// the preceding attempt, which its stagger ends, and whodis's for the
+// preceding attempt to fail or to stall: a whodis handshake hearing from alt
+// is never ended for the next candidate (quic_dial_race.go). The whodis
+// dialer races 53 before 4053, a second apart, so a network that passes
 // public dns still reaches alt on the port the router forwards.
 
 // The dialer priorities of L4: alt h3 runs after the tcp dialers (0 to 50) and
 // before the extender carriers (100, 110, 120); alt whodis runs last, since it
-// is the slowest path and the one that looks least like ordinary traffic.
+// is the slowest path and the one that looks least like ordinary traffic. A
+// race starts whodis late, once none of its other dialers has connected
+// within AltWhodisLateStart, and a faster dialer's win never ends its
+// handshake (a last-resort dialer, parallelEvalWithRouteHedge).
 const (
 	altH3DialerPriority     = 60
 	altWhodisDialerPriority = 130
@@ -76,6 +82,9 @@ func newAltDialers(clientStrategy *ClientStrategy, settings *ClientStrategySetti
 			createTime:    time.Now(),
 			minimumWeight: altDialerMinimumWeight,
 			priority:      altDialer.priority,
+			// whodis starts late in a race, and is never ended for
+			// another dialer's win (parallelEvalWithRouteHedge)
+			lastResort: whodis,
 			// no dialTlsContext: there is no websocket over alt from here
 			httpClientFactory: func() *http.Client {
 				return newAltHttpClient(clientStrategy, settings, whodis)
@@ -102,6 +111,10 @@ func newAltHttpClient(
 		QUICConfig: &quic.Config{
 			HandshakeIdleTimeout: settings.ConnectTimeout + settings.TlsTimeout,
 			MaxIdleTimeout:       settings.IdleConnTimeout,
+			// the size every QUIC path carries, as the platform carrier's:
+			// quic-go's own 1280 doesn't fit a path with IPv6's least MTU,
+			// and its Initials are all this size
+			InitialPacketSize: H3InitialPacketByteCount,
 		},
 	}
 	bounded := newAltQuicBoundedTransport(transport)
@@ -137,6 +150,9 @@ func (self *ClientStrategy) dialAltQuic(
 	if tlsConfig != nil {
 		serverName = tlsConfig.ServerName
 	}
+	// the api name travels encrypted while the ECH store plans it
+	// (net_ech.go); the dial's outcome keeps the edge's retry configs
+	tlsConfig, observeEch := self.settings.EchConfigStore.quicTlsConfig(tlsConfig)
 	candidates, source, err := self.altDialCandidatesProgressive(ctx, whodis, serverName)
 	if err != nil {
 		return nil, err
@@ -149,41 +165,55 @@ func (self *ClientStrategy) dialAltQuic(
 		ptSettings := policy.packetTranslationSettings()
 		ptSettings.Log = self.settings.ConnectSettings.Log
 		ptSettings.DnsTlds = [][]byte{tld}
-		wrap = func(attemptCtx context.Context, packetConn net.PacketConn) (net.PacketConn, error) {
-			// the cleanup owns the translation; keep its encoder alive while
-			// cancellation closes quic gracefully, exactly as the platform
-			// dns carrier does
-			return NewPacketTranslation(
-				context.WithoutCancel(attemptCtx),
-				PacketTranslationModeDns,
-				packetConn,
-				ptSettings,
-			)
-		}
+		wrap = altWhodisPacketConnWrapper(ptSettings)
 	}
 	dial := func(attemptCtx context.Context, udpAddr *net.UDPAddr) (*h3DialAttempt, error) {
-		return dialAltQuicAttempt(
-			attemptCtx,
-			&self.settings.ConnectSettings,
-			udpAddr,
-			wrap,
-			tlsConfig,
-			quicConfig,
-			policy,
-		)
-	}
-	var attempt *h3DialAttempt
-	if len(candidates) == 1 && source == nil {
-		attempt, err = dial(ctx, candidates[0])
-	} else {
-		attempt, err = raceAltQuicDialProgressive(ctx, candidates, source, policy, func(ctx context.Context, address *net.UDPAddr, claim *platformTransportBudgetReservation) (*h3DialAttempt, error) {
-			return dialAltQuicAttemptWithReservation(ctx, &self.settings.ConnectSettings, address, wrap, tlsConfig, quicConfig, policy, claim)
+		return self.dialAltQuicUnderHold(whodis, udpAddr, quicConfig, func(attemptQuicConfig *quic.Config) (*h3DialAttempt, error) {
+			return dialAltQuicAttempt(
+				attemptCtx,
+				&self.settings.ConnectSettings,
+				udpAddr,
+				wrap,
+				tlsConfig,
+				attemptQuicConfig,
+				policy,
+			)
 		})
 	}
+	// whodis races its ports and families as a dns carrier does: no attempt
+	// hearing from alt is ended for the next (quic_dial_race.go)
+	schedule := quicDialRaceSchedule{stagger: self.settings.AltH3RaceStagger}
+	if whodis {
+		schedule = quicDialRaceSchedule{
+			stagger:      self.settings.AltWhodisRaceStagger,
+			whodis:       true,
+			stallTimeout: self.settings.AltWhodisRaceStallTimeout,
+			retryTimeout: quicConfig.HandshakeIdleTimeout,
+		}
+	}
+	// a candidate whose path the QUIC hold refuses takes no claim
+	if hold := self.quicHold(); hold != nil {
+		schedule.quicHold = &quicRaceHold{hold: hold, dns: whodis, asker: quicAltHoldAsker(whodis)}
+	}
+	var attempt *h3DialAttempt
+	if len(candidates) == 1 && source == nil && !whodis {
+		attempt, err = dial(ctx, candidates[0])
+	} else {
+		attempt, err = raceAltQuicDialProgressive(ctx, candidates, source, policy, schedule, func(ctx context.Context, address *net.UDPAddr, claim *platformTransportBudgetReservation) (*h3DialAttempt, error) {
+			return self.dialAltQuicUnderHold(whodis, address, quicConfig, func(attemptQuicConfig *quic.Config) (*h3DialAttempt, error) {
+				return dialAltQuicAttemptWithReservation(ctx, &self.settings.ConnectSettings, address, wrap, tlsConfig, attemptQuicConfig, policy, claim)
+			})
+		})
+	}
+	observeEch(err)
 	if err != nil {
 		return nil, err
 	}
 	conn := attempt.conn
+	if err := self.settings.KeyExchangePolicy.Check(serverName, conn.ConnectionState().TLS.CurveID); err != nil {
+		attempt.close()
+		return nil, err
+	}
 	go HandleError(func() {
 		select {
 		case <-conn.Context().Done():
@@ -192,6 +222,39 @@ func (self *ClientStrategy) dialAltQuic(
 		attempt.close()
 	})
 	return conn, nil
+}
+
+// One alt attempt to udpAddr under the strategy's QUIC hold
+// (quic_unanswered_hold.go): errQuicHeld, with no socket, while the hold
+// refuses its path, which it does only while a carrier of the strategy's
+// transports that ranks at least as high carries (quicAltHoldAsker), and
+// otherwise `dial` with a quic config that counts the attempt's packets, whose
+// outcome it reports. Dial, not DialEarly, so a returned connection has
+// completed its handshake.
+func (self *ClientStrategy) dialAltQuicUnderHold(
+	whodis bool,
+	udpAddr *net.UDPAddr,
+	quicConfig *quic.Config,
+	dial func(attemptQuicConfig *quic.Config) (*h3DialAttempt, error),
+) (*h3DialAttempt, error) {
+	ticket, admitted := self.quicHold().admit(newQuicPath(udpAddr, whodis), quicAltHoldAsker(whodis), nil)
+	if !admitted {
+		return nil, errQuicHeld
+	}
+	if ticket == nil {
+		return dial(quicConfig)
+	}
+	packetStats := &H3QuicPacketStats{}
+	handshakeAttempt := packetStats.beginHandshakeAttempt()
+	attemptQuicConfig := quicConfig.Clone()
+	attemptQuicConfig.Tracer = packetStats.tracerForAttempt(handshakeAttempt)
+	attempt, err := dial(attemptQuicConfig)
+	if err != nil {
+		ticket.report(handshakeAttempt.outcome())
+		return nil, err
+	}
+	ticket.report(quicHandshakeAnswered)
+	return attempt, nil
 }
 
 // The addresses one alt dial may use, in dial order (L2, L4): every address of
@@ -225,16 +288,7 @@ func (self *ClientStrategy) altDialCandidatesProgressive(
 		source.close()
 		return nil, nil, err
 	}
-	if source != nil {
-		source.ports = nil
-		seen := map[int]bool{}
-		for _, candidate := range candidates {
-			if !seen[candidate.Port] {
-				seen[candidate.Port] = true
-				source.ports = append(source.ports, candidate.Port)
-			}
-		}
-	}
+	source.setPorts(candidates)
 	return candidates, source, nil
 }
 
@@ -269,20 +323,32 @@ func (self *ClientStrategy) altDialCandidatesWithResolver(
 	if err != nil {
 		return nil, err
 	}
-	candidates := []*net.UDPAddr{}
-	for _, port := range ports {
-		for _, udpAddr := range udpAddrs {
-			candidates = append(candidates, &net.UDPAddr{
-				IP:   udpAddr.IP,
-				Port: port,
-				Zone: udpAddr.Zone,
-			})
-		}
-	}
+	candidates := udpAddrsOnPorts(udpAddrs, ports)
 	if len(candidates) == 0 {
 		return nil, fmt.Errorf("the alt host resolved no address")
 	}
 	return candidates, nil
+}
+
+// The whodis dialer's packet conn: the dns translation over the attempt's
+// socket, reporting what QUIC reads to the receive clock of the race that
+// launched the attempt (quic_dial_race.go).
+func altWhodisPacketConnWrapper(ptSettings *PacketTranslationSettings) h3PacketConnWrapper {
+	return func(attemptCtx context.Context, packetConn net.PacketConn) (net.PacketConn, error) {
+		// the cleanup owns the translation; keep its encoder alive while
+		// cancellation closes quic gracefully, exactly as the platform dns
+		// carrier does
+		translation, err := NewPacketTranslation(
+			context.WithoutCancel(attemptCtx),
+			PacketTranslationModeDns,
+			packetConn,
+			ptSettings,
+		)
+		if err != nil {
+			return nil, err
+		}
+		return quicDialReceiveClockPacketConn(attemptCtx, translation), nil
+	}
 }
 
 // The encoding tld of the whodis dialer, one at random per dial as the

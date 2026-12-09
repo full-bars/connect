@@ -29,7 +29,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	quic "github.com/quic-go/quic-go"
+	quic "github.com/urnetwork/quic-go"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -87,6 +87,7 @@ type h3FakeNetwork struct {
 	toPlatformMaxByteCount   int
 }
 
+// A network that delivers everything after the healthy latency.
 func newH3FakeNetwork(t *testing.T) *h3FakeNetwork {
 	t.Helper()
 	return &h3FakeNetwork{
@@ -97,12 +98,14 @@ func newH3FakeNetwork(t *testing.T) *h3FakeNetwork {
 	}
 }
 
+// Sets what the network delivers from now on; nil delivers everything.
 func (self *h3FakeNetwork) setRule(rule func(packet h3FakePacket) bool) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	self.rule = rule
 }
 
+// Sets the error of a client socket's sends from now on; nil sends.
 func (self *h3FakeNetwork) setWriteErr(writeErr func(platform netip.AddrPort) error) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
@@ -116,6 +119,7 @@ func (self *h3FakeNetwork) clientSocketsMade() ([]*h3FakeSocket, []time.Time) {
 	return append([]*h3FakeSocket{}, self.clientSockets...), append([]time.Time{}, self.clientSocketTime...)
 }
 
+// The largest datagram each way, delivered or not.
 func (self *h3FakeNetwork) maxByteCounts() (fromPlatform int, toPlatform int) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
@@ -246,6 +250,7 @@ type h3FakeSocket struct {
 	changed chan struct{}
 }
 
+// A socket of the network, with an idle loopback socket for its descriptor.
 func newH3FakeSocket(network *h3FakeNetwork, platform bool) *h3FakeSocket {
 	network.t.Helper()
 	idle, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -261,11 +266,13 @@ func newH3FakeSocket(network *h3FakeNetwork, platform bool) *h3FakeSocket {
 	}
 }
 
+// Wakes a blocked read to look again.
 func (self *h3FakeSocket) notifyWithLock() {
 	close(self.changed)
 	self.changed = make(chan struct{})
 }
 
+// Queues a datagram, unless the socket is closed.
 func (self *h3FakeSocket) deliver(datagram h3FakeDatagram) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
@@ -276,12 +283,14 @@ func (self *h3FakeSocket) deliver(datagram h3FakeDatagram) {
 	self.notifyWithLock()
 }
 
+// Whether its owner closed it.
 func (self *h3FakeSocket) isClosed() bool {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	return self.closed
 }
 
+// Waits for the next datagram's time, the read deadline or the close.
 func (self *h3FakeSocket) ReadFrom(b []byte) (int, net.Addr, error) {
 	for {
 		self.stateLock.Lock()
@@ -326,6 +335,7 @@ func (self *h3FakeSocket) ReadFrom(b []byte) (int, net.Addr, error) {
 	}
 }
 
+// Hands the datagram to the network at once.
 func (self *h3FakeSocket) WriteTo(b []byte, addr net.Addr) (int, error) {
 	if self.isClosed() {
 		return 0, net.ErrClosed
@@ -336,6 +346,7 @@ func (self *h3FakeSocket) WriteTo(b []byte, addr net.Addr) (int, error) {
 	return len(b), nil
 }
 
+// Closes the socket once; its queued datagrams are lost.
 func (self *h3FakeSocket) Close() error {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
@@ -346,14 +357,17 @@ func (self *h3FakeSocket) Close() error {
 	return nil
 }
 
+// Any udp address: a NAT decides what its peers see.
 func (self *h3FakeSocket) LocalAddr() net.Addr {
 	return &net.UDPAddr{IP: net.IPv4zero, Port: 1}
 }
 
+// Sets the read deadline: a write never waits.
 func (self *h3FakeSocket) SetDeadline(deadline time.Time) error {
 	return self.SetReadDeadline(deadline)
 }
 
+// Sets the read deadline and wakes a blocked read.
 func (self *h3FakeSocket) SetReadDeadline(deadline time.Time) error {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
@@ -362,11 +376,16 @@ func (self *h3FakeSocket) SetReadDeadline(deadline time.Time) error {
 	return nil
 }
 
+// A write never waits.
 func (self *h3FakeSocket) SetWriteDeadline(time.Time) error { return nil }
 
-func (self *h3FakeSocket) SetReadBuffer(int) error  { return nil }
+// No host buffer stands behind it.
+func (self *h3FakeSocket) SetReadBuffer(int) error { return nil }
+
+// No host buffer stands behind it.
 func (self *h3FakeSocket) SetWriteBuffer(int) error { return nil }
 
+// The idle socket's descriptor, which quic-go asks for DF support.
 func (self *h3FakeSocket) SyscallConn() (syscall.RawConn, error) {
 	return self.idle.SyscallConn()
 }
@@ -379,6 +398,7 @@ type h3FailureAuthority struct {
 	rootCas *x509.CertPool
 }
 
+// An authority valid around the bubble's now.
 func newH3FailureAuthority(t *testing.T) *h3FailureAuthority {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -492,6 +512,7 @@ func h3FakePeerQuicConfig() *quic.Config {
 	}
 }
 
+// A peer that serves until the test ends.
 func newH3FakePeer(t *testing.T, network *h3FakeNetwork, authority *h3FailureAuthority, config h3FakePeerConfig) *h3FakePeer {
 	t.Helper()
 	if !config.addr.IsValid() {
@@ -565,6 +586,7 @@ func (self *h3FakePeer) crash() {
 	self.transport.Close()
 }
 
+// Ends the peer, its connections closed by their transport.
 func (self *h3FakePeer) close() {
 	self.cancel()
 	self.listener.Close()
@@ -656,6 +678,7 @@ func (self *h3FakePeer) write(stream *quic.Stream, message []byte) error {
 	return self.framer.Write(stream, message)
 }
 
+// Reads and counts frames until the stream ends; an empty one is the ping.
 func (self *h3FakePeer) readFrames(stream *quic.Stream) {
 	for {
 		message, err := self.framer.Read(stream)
@@ -718,23 +741,23 @@ func newH3FailureFixture(
 	configure ...func(settings *PlatformTransportSettings),
 ) *h3FailureFixture {
 	t.Helper()
-	fixture, start := newHeldH3FailureFixture(t, network, authority, platforms, configure...)
-	start()
-	return fixture
+	return newH3FailureFixtureWithMode(t, network, authority, platforms, TransportModeH3, nil, configure...)
 }
 
-// The fixture before its transport starts, so a test can arm a rule first.
-func newHeldH3FailureFixture(
+// The fixture with another target mode, and H1 dialed as given.
+func newH3FailureFixtureWithMode(
 	t *testing.T,
 	network *h3FakeNetwork,
 	authority *h3FailureAuthority,
 	platforms []netip.AddrPort,
+	targetMode TransportMode,
+	dialH1 DialContextFunction,
 	configure ...func(settings *PlatformTransportSettings),
-) (*h3FailureFixture, func()) {
+) *h3FailureFixture {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	fixture := &h3FailureFixture{t: t, network: network, cancel: cancel}
-	settings := DefaultPlatformTransportSettings()
+	settings := testingDefaultPlatformTransportSettings()
 	settings.Log = NewNoopLogger()
 	settings.PlatformTransportBudget = NewPlatformTransportBudget(gib(1), 64)
 	settings.QuicTlsConfig = &tls.Config{RootCAs: authority.rootCas}
@@ -779,44 +802,51 @@ func newHeldH3FailureFixture(
 	}()
 	strategySettings := DefaultClientStrategySettings()
 	strategySettings.Log = NewNoopLogger()
-	strategySettings.EnableNormal = false
+	strategySettings.EnableNormal = dialH1 != nil
 	strategySettings.EnableResilient = false
+	strategySettings.ExtenderConfigs = nil
+	strategySettings.DnsTlds = nil
 	strategySettings.InternalDohDomains = nil
 	strategySettings.MinNextConnectDelay = 0
 	strategySettings.MaxNextConnectDelay = 0
-	strategy := NewClientStrategy(ctx, strategySettings)
-	start := func() {
-		fixture.transport = NewPlatformTransportWithTargetMode(
-			ctx,
-			strategy,
-			fixture.routes,
-			"wss://"+h3FailureServerName,
-			&ClientAuth{ByJwt: "synthetic-test-token", InstanceId: NewId(), AppVersion: "h3-failure"},
-			TransportModeH3,
-			settings,
-		)
+	if dialH1 != nil {
+		strategySettings.DialContextSettings = &DialContextSettings{DialContext: dialH1}
 	}
+	strategy := NewClientStrategy(ctx, strategySettings)
+	platformUrl := "wss://" + h3FailureServerName
+	if dialH1 != nil {
+		// H1's pipes carry no tls
+		platformUrl = "ws://" + h3FailureServerName
+	}
+	fixture.transport = NewPlatformTransportWithTargetMode(
+		ctx,
+		strategy,
+		fixture.routes,
+		platformUrl,
+		&ClientAuth{ByJwt: "synthetic-test-token", InstanceId: NewId(), AppVersion: "h3-failure"},
+		targetMode,
+		settings,
+	)
 	t.Cleanup(func() {
 		cancel()
-		if fixture.transport != nil {
-			if err := fixture.transport.CloseAndWait(context.Background()); err != nil {
-				t.Error(err)
-			}
+		if err := fixture.transport.CloseAndWait(context.Background()); err != nil {
+			t.Error(err)
 		}
 		strategy.Close()
 		// quic-go keeps a closed connection's timers for a few round trips
 		time.Sleep(time.Minute)
 		synctest.Wait()
 	})
-	return fixture, start
+	return fixture
 }
 
-// Waits on the virtual clock, at most timeout, for the condition, and returns
-// how long it took; negative when it never held.
+// h3FailureWaitFor, on the fixture.
 func (self *h3FailureFixture) waitFor(timeout time.Duration, condition func() bool) time.Duration {
 	return h3FailureWaitFor(timeout, condition)
 }
 
+// Waits on the virtual clock, at most timeout, for the condition, and returns
+// how long it took; negative when it never held.
 func h3FailureWaitFor(timeout time.Duration, condition func() bool) time.Duration {
 	start := time.Now()
 	for {
@@ -831,12 +861,14 @@ func h3FailureWaitFor(timeout time.Duration, condition func() bool) time.Duratio
 	}
 }
 
+// How often a carrier was published, and when.
 func (self *h3FailureFixture) published() (count int, times []time.Time) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	return len(self.publishTimes), append([]time.Time{}, self.publishTimes...)
 }
 
+// How often a carrier was withdrawn, and when.
 func (self *h3FailureFixture) withdrawn() (count int, times []time.Time) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()

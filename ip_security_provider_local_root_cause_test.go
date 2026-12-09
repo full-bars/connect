@@ -36,7 +36,7 @@ func TestProviderPolicyRefusesProviderHostAndLink(t *testing.T) {
 	defer cancel()
 
 	// the provider host: a global IPv6 address on its /64, a public IPv4 address
-	policy := newRootCauseProviderPolicy(t, ctx, []string{"2a01:4f8:c17:1234::10/64", "203.0.113.10/32"})
+	policy := newRootCauseProviderPolicy(t, ctx, []string{"2001:20:0:1234::10/64", "203.0.113.10/32"})
 
 	httpGet := []byte("GET / HTTP/1.1\r\nHost: router\r\n\r\n")
 	redisPing := []byte("PING\r\n")

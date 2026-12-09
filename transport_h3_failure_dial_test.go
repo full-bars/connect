@@ -10,12 +10,13 @@ import (
 	"crypto/tls"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	quic "github.com/quic-go/quic-go"
+	quic "github.com/urnetwork/quic-go"
 )
 
 // Runs one bubble with a network and its authority.
@@ -70,26 +71,95 @@ func TestH3DialConnectsOnAHealthyPath(t *testing.T) {
 	})
 }
 
-// A host that can't send to a candidate, as a host without a route of its
-// family, fails that candidate at once, and the next is dialed without its
-// Happy Eyeballs delay.
-func TestH3DialFailsARefusedSendAtOnce(t *testing.T) {
+// A path that answers nothing ends each dial at the handshake timeout, with
+// its socket closed, and the dials that follow back off: at once after the
+// first failure, whose timeout outlasted the reconnect wait, then 5 s doubling
+// to 60 s. The H3 dial that finds the path healthy again connects.
+func TestH3DialUnansweredEndsAtTheHandshakeTimeoutAndBacksOff(t *testing.T) {
 	h3FailureTest(t, func(t *testing.T, network *h3FakeNetwork, authority *h3FailureAuthority) {
 		newH3FakePeer(t, network, authority, h3FakePeerConfig{})
-		network.setWriteErr(func(platform netip.AddrPort) error {
-			if platform.Addr().Is6() {
-				return &net.OpError{Op: "write", Net: "udp", Err: syscall.ENETUNREACH}
+		network.setRule(func(h3FakePacket) bool { return false })
+		start := time.Now()
+		fixture := newH3FailureFixture(t, network, authority, []netip.AddrPort{h3FailurePlatformV4})
+		time.Sleep(10 * time.Minute)
+		synctest.Wait()
+		sockets, times := network.clientSocketsMade()
+		h3FailureExpectBackoff(t, "unanswered", times, 30*time.Second)
+		if got := times[1].Sub(start); got != 30*time.Second {
+			t.Errorf("dial 1 at %s, want the handshake timeout, 30s", got)
+		}
+		for i, socket := range sockets[:len(sockets)-1] {
+			if !socket.isClosed() {
+				t.Errorf("socket %d of a failed dial is open", i)
 			}
-			return nil
+		}
+		if fixture.publishCount.Load() != 0 {
+			t.Fatalf("published over a dead path")
+		}
+		network.setRule(nil)
+		if took := fixture.waitFor(2*time.Minute, func() bool { return fixture.publishCount.Load() == 1 }); took < 0 {
+			t.Fatalf("did not connect once the path answered")
+		}
+	})
+}
+
+// A host that can't send to a candidate, as an IPv4-only or an IPv6-only host
+// to the other family's, fails that candidate at once, and the next is dialed
+// without its Happy Eyeballs delay.
+func TestH3DialFailsARefusedSendAtOnce(t *testing.T) {
+	for _, c := range []struct {
+		candidates []netip.AddrPort
+		sockets    int
+	}{
+		{candidates: []netip.AddrPort{h3FailurePlatformV6, h3FailurePlatformV4}, sockets: 2},
+		{candidates: []netip.AddrPort{h3FailurePlatformV4, h3FailurePlatformV6}, sockets: 2},
+	} {
+		h3FailureTest(t, func(t *testing.T, network *h3FakeNetwork, authority *h3FailureAuthority) {
+			for _, candidate := range c.candidates {
+				newH3FakePeer(t, network, authority, h3FakePeerConfig{addr: candidate})
+			}
+			network.setWriteErr(func(platform netip.AddrPort) error {
+				if platform == c.candidates[0] {
+					return &net.OpError{Op: "write", Net: "udp", Err: syscall.ENETUNREACH}
+				}
+				return nil
+			})
+			fixture := newH3FailureFixture(t, network, authority, c.candidates)
+			took := fixture.waitFor(10*time.Second, func() bool { return fixture.publishCount.Load() == 1 })
+			if took != 4*h3FailureLatency {
+				t.Errorf("%v: published after %s, want %s", c.candidates, took, 4*h3FailureLatency)
+			}
+			sockets, _ := network.clientSocketsMade()
+			if len(sockets) != c.sockets || !sockets[0].isClosed() {
+				t.Errorf("%v: sockets = %d, want two with the first closed", c.candidates, len(sockets))
+			}
+		})
+	}
+}
+
+// With every candidate's send refused the dial fails at once, not at the
+// handshake timeout.
+func TestH3DialFailsWhenEverySendIsRefused(t *testing.T) {
+	h3FailureTest(t, func(t *testing.T, network *h3FakeNetwork, authority *h3FailureAuthority) {
+		newH3FakePeer(t, network, authority, h3FakePeerConfig{})
+		network.setWriteErr(func(netip.AddrPort) error {
+			return &net.OpError{Op: "write", Net: "udp", Err: syscall.ENETUNREACH}
 		})
 		fixture := newH3FailureFixture(t, network, authority, []netip.AddrPort{h3FailurePlatformV6, h3FailurePlatformV4})
-		took := fixture.waitFor(10*time.Second, func() bool { return fixture.publishCount.Load() == 1 })
-		if took != 4*h3FailureLatency {
-			t.Fatalf("published after %s, want %s", took, 4*h3FailureLatency)
-		}
+		// no time passes: the next dial's wait, however short, has not begun
+		synctest.Wait()
 		sockets, _ := network.clientSocketsMade()
-		if len(sockets) != 2 || !sockets[0].isClosed() {
-			t.Fatalf("sockets = %d, want two with the first closed", len(sockets))
+		if len(sockets) != 2 {
+			t.Fatalf("sockets = %d, want one for each candidate", len(sockets))
+		}
+		for i, socket := range sockets {
+			if !socket.isClosed() {
+				t.Errorf("socket %d is open after its send was refused", i)
+			}
+		}
+		network.setWriteErr(nil)
+		if took := fixture.waitFor(10*time.Second, func() bool { return fixture.publishCount.Load() == 1 }); took < 0 {
+			t.Fatalf("did not connect once the host had a route")
 		}
 	})
 }
@@ -129,6 +199,109 @@ func TestH3DialOneDeadFamilyCostsOneStagger(t *testing.T) {
 	}
 }
 
+// A platform whose TLS the client must not accept, or that won't speak with
+// it, fails the dial within two round trips. The auth frame, which carries the
+// client's credential, never leaves for a peer that did not prove the name.
+func TestH3DialFailsAtOnceOnTlsTheClientRefuses(t *testing.T) {
+	for _, c := range []struct {
+		what string
+		tls  func(authority *h3FailureAuthority) *tls.Config
+		// a platform that won't speak with the client ends its own side
+		configure func(settings *PlatformTransportSettings)
+	}{
+		{what: "another name", tls: func(authority *h3FailureAuthority) *tls.Config {
+			return &tls.Config{Certificates: []tls.Certificate{authority.leaf("other.example", -time.Hour, time.Hour)}}
+		}},
+		{what: "expired", tls: func(authority *h3FailureAuthority) *tls.Config {
+			return &tls.Config{Certificates: []tls.Certificate{authority.leaf(h3FailureServerName, -2*time.Hour, -time.Hour)}}
+		}},
+		{what: "not yet valid", tls: func(authority *h3FailureAuthority) *tls.Config {
+			return &tls.Config{Certificates: []tls.Certificate{authority.leaf(h3FailureServerName, time.Hour, 2*time.Hour)}}
+		}},
+		{what: "an unknown authority", tls: func(authority *h3FailureAuthority) *tls.Config {
+			return &tls.Config{Certificates: []tls.Certificate{newH3FailureAuthority(authority.t).leaf(h3FailureServerName, -time.Hour, time.Hour)}}
+		}},
+		{what: "no certificate for the name", tls: func(*h3FailureAuthority) *tls.Config {
+			return &tls.Config{GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+				return nil, net.ErrClosed
+			}}
+		}},
+		{what: "an alpn the client does not offer", tls: func(authority *h3FailureAuthority) *tls.Config {
+			return &tls.Config{
+				Certificates: []tls.Certificate{authority.leaf(h3FailureServerName, -time.Hour, time.Hour)},
+				NextProtos:   []string{"other-protocol"},
+			}
+		}},
+	} {
+		h3FailureTest(t, func(t *testing.T, network *h3FakeNetwork, authority *h3FailureAuthority) {
+			peer := newH3FakePeer(t, network, authority, h3FakePeerConfig{tlsConfig: c.tls(authority)})
+			authorizationClosedCount := atomic.Int64{}
+			fixture := newH3FailureFixture(t, network, authority, []netip.AddrPort{h3FailurePlatformV4}, func(settings *PlatformTransportSettings) {
+				settings.AuthorizationClosed = func(AuthorizationCloseCause) { authorizationClosedCount.Add(1) }
+			})
+			time.Sleep(4 * h3FailureLatency)
+			synctest.Wait()
+			// the next dial's wait is fully jittered, so it may have come
+			sockets, _ := network.clientSocketsMade()
+			if !sockets[0].isClosed() {
+				t.Errorf("%s: the dial was not over within two round trips", c.what)
+			}
+			// the retries back off as any failure's do
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			if peer.authCount.Load() != 0 {
+				t.Errorf("%s: the platform read %d auth frames", c.what, peer.authCount.Load())
+			}
+			if fixture.publishCount.Load() != 0 || authorizationClosedCount.Load() != 0 {
+				t.Errorf("%s: published %d, authorization closes %d, want neither", c.what, fixture.publishCount.Load(), authorizationClosedCount.Load())
+			}
+			if sockets, _ := network.clientSocketsMade(); len(sockets) < 3 || 8 < len(sockets) {
+				t.Errorf("%s: %d dials in a minute", c.what, len(sockets))
+			}
+		})
+	}
+}
+
+// Two ends with no QUIC version in common fail the dial within one round trip
+// of the Version Negotiation packet, and a platform that offers only the
+// client's second choice costs one round trip.
+func TestH3DialVersionNegotiation(t *testing.T) {
+	for _, c := range []struct {
+		platform []quic.Version
+		client   QuicVersionPolicy
+		// zero for a dial that fails
+		took time.Duration
+	}{
+		{platform: []quic.Version{quic.Version2, quic.Version1}, client: QuicVersionPolicyPreferV2, took: 4 * h3FailureLatency},
+		{platform: []quic.Version{quic.Version1}, client: QuicVersionPolicyPreferV2, took: 6 * h3FailureLatency},
+		{platform: []quic.Version{quic.Version1}, client: QuicVersionPolicyV1, took: 4 * h3FailureLatency},
+		{platform: []quic.Version{quic.Version1}, client: QuicVersionPolicyV2},
+		{platform: []quic.Version{quic.Version2}, client: QuicVersionPolicyV1},
+	} {
+		h3FailureTest(t, func(t *testing.T, network *h3FakeNetwork, authority *h3FailureAuthority) {
+			peer := newH3FakePeer(t, network, authority, h3FakePeerConfig{quicConfig: &quic.Config{
+				Versions:          c.platform,
+				InitialPacketSize: H3InitialPacketByteCount,
+			}})
+			fixture := newH3FailureFixture(t, network, authority, []netip.AddrPort{h3FailurePlatformV4}, func(settings *PlatformTransportSettings) {
+				settings.QuicVersionPolicy = c.client
+			})
+			if c.took == 0 {
+				time.Sleep(2 * h3FailureLatency)
+				synctest.Wait()
+				sockets, _ := network.clientSocketsMade()
+				if !sockets[0].isClosed() || peer.acceptCount.Load() != 0 {
+					t.Errorf("%s to %v: accepted %d, want a closed socket and no connection", c.client, c.platform, peer.acceptCount.Load())
+				}
+				return
+			}
+			if took := fixture.waitFor(10*time.Second, func() bool { return fixture.publishCount.Load() == 1 }); took != c.took {
+				t.Errorf("%s to %v: published after %s, want %s", c.client, c.platform, took, c.took)
+			}
+		})
+	}
+}
+
 // A platform that asks for a Retry costs one round trip. A lost Retry, or a
 // lost second Initial, costs the client's own retransmission, not the dial.
 func TestH3DialThroughARetry(t *testing.T) {
@@ -155,6 +328,36 @@ func TestH3DialThroughARetry(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A Retry token that doesn't hold, here because a NAT moved the client to
+// another address before it answered, ends the dial at once with the
+// platform's INVALID_TOKEN, and the next dial connects.
+func TestH3DialRecoversFromAnInvalidRetryToken(t *testing.T) {
+	h3FailureTest(t, func(t *testing.T, network *h3FakeNetwork, authority *h3FailureAuthority) {
+		peer := newH3FakePeer(t, network, authority, h3FakePeerConfig{transport: func(transport *quic.Transport) {
+			transport.VerifySourceAddress = func(net.Addr) bool { return true }
+		}})
+		fixture := newH3FailureFixture(t, network, authority, []netip.AddrPort{h3FailurePlatformV4})
+		// the Retry is on its way back; the client's answer leaves from the
+		// new address
+		time.Sleep(h3FailureLatency + h3FailureLatency/2)
+		synctest.Wait()
+		sockets, _ := network.clientSocketsMade()
+		first := sockets[0]
+		time.Sleep(h3FailureLatency/2 - time.Nanosecond)
+		network.move(first)
+		took := fixture.waitFor(20*time.Second, func() bool { return fixture.publishCount.Load() == 1 })
+		if took < 0 {
+			t.Fatalf("did not connect after a refused Retry token")
+		}
+		if sockets, _ := network.clientSocketsMade(); len(sockets) != 2 || !first.isClosed() {
+			t.Fatalf("sockets = %d, want the refused dial's, closed, and one more", len(sockets))
+		}
+		if peer.sessionCount.Load() != 1 {
+			t.Fatalf("sessions = %d, want one", peer.sessionCount.Load())
+		}
+	})
 }
 
 // No datagram of the handshake and the auth exchange, either way, costs the
@@ -200,6 +403,70 @@ func TestH3DialSurvivesABurstLossAtItsStart(t *testing.T) {
 			took := fixture.waitFor(30*time.Second, func() bool { return fixture.publishCount.Load() == 1 })
 			if sockets, _ := network.clientSocketsMade(); took < 0 || 8*time.Second < took || len(sockets) != 1 {
 				t.Errorf("without the first %d to and %d from the platform: published after %s over %d sockets", c.toPlatform, c.fromPlatform, took, len(sockets))
+			}
+		})
+	}
+}
+
+// A platform that closes with code 0 where the auth answer belongs, as one
+// that is draining, over a limit or without its store does, is a failed dial
+// and nothing more: no credential hold, no authorization close, no client
+// limit hold, and the next dials back off until one is answered.
+func TestH3DialCodeZeroCloseIsAFailedDial(t *testing.T) {
+	for _, c := range []struct {
+		what  string
+		serve func(peer *h3FakePeer, conn *quic.Conn)
+	}{
+		{what: "before the first stream", serve: func(peer *h3FakePeer, conn *quic.Conn) {
+			<-conn.HandshakeComplete()
+			conn.CloseWithError(0, "draining")
+		}},
+		{what: "after the auth frame", serve: func(peer *h3FakePeer, conn *quic.Conn) {
+			if stream, authBytes := peer.readAuth(conn); stream != nil {
+				MessagePoolReturn(authBytes)
+				conn.CloseWithError(0, "")
+			}
+		}},
+		{what: "a reset stream", serve: func(peer *h3FakePeer, conn *quic.Conn) {
+			if stream, authBytes := peer.readAuth(conn); stream != nil {
+				MessagePoolReturn(authBytes)
+				stream.CancelRead(1)
+				stream.CancelWrite(1)
+			}
+		}},
+		{what: "an ended stream", serve: func(peer *h3FakePeer, conn *quic.Conn) {
+			if stream, authBytes := peer.readAuth(conn); stream != nil {
+				MessagePoolReturn(authBytes)
+				stream.Close()
+			}
+		}},
+	} {
+		h3FailureTest(t, func(t *testing.T, network *h3FakeNetwork, authority *h3FailureAuthority) {
+			refuse := atomic.Bool{}
+			refuse.Store(true)
+			newH3FakePeer(t, network, authority, h3FakePeerConfig{serve: func(peer *h3FakePeer, conn *quic.Conn) {
+				if refuse.Load() {
+					c.serve(peer, conn)
+					return
+				}
+				peer.serveSession(conn)
+			}})
+			authorizationClosedCount := atomic.Int64{}
+			fixture := newH3FailureFixture(t, network, authority, []netip.AddrPort{h3FailurePlatformV4}, func(settings *PlatformTransportSettings) {
+				settings.AuthorizationClosed = func(AuthorizationCloseCause) { authorizationClosedCount.Add(1) }
+				settings.credentialRefusalHoldForTest = func() { t.Errorf("%s: held the credential", c.what) }
+				settings.clientLimitHoldForTest = func() { t.Errorf("%s: held for the client limit", c.what) }
+			})
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			_, times := network.clientSocketsMade()
+			h3FailureExpectBackoff(t, c.what, times, 4*h3FailureLatency)
+			if fixture.publishCount.Load() != 0 || authorizationClosedCount.Load() != 0 {
+				t.Errorf("%s: published %d, authorization closes %d", c.what, fixture.publishCount.Load(), authorizationClosedCount.Load())
+			}
+			refuse.Store(false)
+			if took := fixture.waitFor(2*time.Minute, func() bool { return fixture.publishCount.Load() == 1 }); took < 0 {
+				t.Errorf("%s: did not connect once answered", c.what)
 			}
 		})
 	}
@@ -317,6 +584,9 @@ func TestH3DialCancelInEachPhase(t *testing.T) {
 		<-conn.Context().Done()
 	}
 	for _, c := range []cancelPhase{
+		{what: "before any answer", rule: func(packet h3FakePacket) bool { return !packet.fromPlatform }, after: time.Second, accepted: true},
+		{what: "a dead path", rule: func(h3FakePacket) bool { return false }, after: 10 * time.Second},
+		{what: "the platform's flight on its way", after: h3FailureLatency + time.Millisecond, accepted: true},
 		{what: "the auth answer pending", peer: h3FakePeerConfig{serve: holdAuth}, after: time.Second, accepted: true},
 		{what: "no stream allowed", peer: h3FakePeerConfig{
 			quicConfig: &quic.Config{MaxIncomingStreams: -1, InitialPacketSize: H3InitialPacketByteCount},
@@ -335,12 +605,8 @@ func TestH3DialCancelInEachPhase(t *testing.T) {
 			time.Sleep(c.after)
 			synctest.Wait()
 			publishCount := fixture.publishCount.Load()
-			wantPublished := int64(0)
-			if c.what == "connected" {
-				wantPublished = 1
-			}
-			if publishCount != wantPublished {
-				t.Errorf("%s: published %d, want %d", c.what, publishCount, wantPublished)
+			if publishCount == 1 != (c.what == "connected") {
+				t.Errorf("%s: published %d", c.what, publishCount)
 			}
 			start := time.Now()
 			closeCtx, cancelClose := context.WithTimeout(context.Background(), time.Minute)
@@ -362,6 +628,49 @@ func TestH3DialCancelInEachPhase(t *testing.T) {
 			synctest.Wait()
 			if conn, _ := peer.last(); c.accepted && c.rule == nil && (conn == nil || conn.Context().Err() == nil) {
 				t.Errorf("%s: the platform still has the connection", c.what)
+			}
+		})
+	}
+}
+
+// A network change in each phase of a dial ends the attempt and dials again at
+// once, without the failure's backoff.
+func TestH3DialKickInEachPhaseRedialsAtOnce(t *testing.T) {
+	for _, c := range []struct {
+		what  string
+		serve func(peer *h3FakePeer, conn *quic.Conn)
+		dead  bool
+		after time.Duration
+	}{
+		{what: "a dead path", dead: true, after: 10 * time.Second},
+		{what: "the auth answer pending", serve: func(peer *h3FakePeer, conn *quic.Conn) {
+			_, authBytes := peer.readAuth(conn)
+			MessagePoolReturn(authBytes)
+			<-conn.Context().Done()
+		}, after: time.Second},
+		{what: "connected", after: time.Second},
+	} {
+		h3FailureTest(t, func(t *testing.T, network *h3FakeNetwork, authority *h3FailureAuthority) {
+			broken := atomic.Bool{}
+			broken.Store(true)
+			newH3FakePeer(t, network, authority, h3FakePeerConfig{serve: func(peer *h3FakePeer, conn *quic.Conn) {
+				if broken.Load() && c.serve != nil {
+					c.serve(peer, conn)
+					return
+				}
+				peer.serveSession(conn)
+			}})
+			network.setRule(func(h3FakePacket) bool { return !(broken.Load() && c.dead) })
+			fixture := newH3FailureFixture(t, network, authority, []netip.AddrPort{h3FailurePlatformV4})
+			time.Sleep(c.after)
+			synctest.Wait()
+			before := fixture.publishCount.Load()
+			broken.Store(false)
+			fixture.transport.Kick()
+			took := fixture.waitFor(10*time.Second, func() bool { return fixture.publishCount.Load() == before+1 })
+			// the kick's own jitter is at most 250 ms
+			if took < 0 || 250*time.Millisecond+100*time.Millisecond+4*h3FailureLatency < took {
+				t.Errorf("%s: connected %s after the kick", c.what, took)
 			}
 		})
 	}

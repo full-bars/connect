@@ -25,7 +25,9 @@ type MultiClientGeneratorClientArgs struct {
 	P2pOnly    bool
 	// The identity key seed of a reused identity, so its next Client
 	// re-registers the same key. In memory only; never persisted or logged.
-	clientKeySeed []byte
+	clientKeySeed              []byte
+	h1Preparation              *replacementH1Preparation
+	h1PreparationPolicyVersion uint64
 	// The destination's transport hint (EXTENDER.md K10), set for a window
 	// client of a pinned stay. In memory only.
 	transportHint *TransportHint
@@ -60,6 +62,7 @@ func DefaultApiMultiClientGeneratorSettings() *ApiMultiClientGeneratorSettings {
 		ReuseFixedDestinationIdentities: true,
 		DiscoveryIdentityParkMaxCount:   4,
 		DiscoveryIdentityParkMaxAge:     5 * time.Minute,
+		DestinationLocationMaxCount:     256,
 
 		// the platform acks a committed secret within a round trip or two; a
 		// slow api must not leave a setup hanging past an ordinary ping wait
@@ -134,6 +137,11 @@ type ApiMultiClientGeneratorSettings struct {
 	// Non-positive retires every discovery identity, as before. Captured at
 	// construction. See ip_remote_multi_client_identity_reuse.go.
 	DiscoveryIdentityParkMaxCount int
+	// DestinationLocationMaxCount bounds the discovered locations the generator
+	// keeps by destination, for the window identities recorded for them
+	// (WindowClientIdentity.Location); the oldest go first. A window asks for
+	// a few destinations at a time, so 256 covers every one it may dial.
+	DestinationLocationMaxCount int
 	// DiscoveryIdentityParkMaxAge retires a parked discovery identity that no
 	// candidate took in time, so an idle window holds no stale credentials.
 	// Five minutes is far inside the platform's idle reaping. Non-positive
@@ -401,6 +409,18 @@ type ApiMultiClientGenerator struct {
 	// (SetPostQuantumEncryption).
 	postQuantumEncryption atomic.Bool
 
+	// The exit class and carrier every request asks for, and the observer of
+	// what the answers say about them (ip_remote_multi_client_api_exit_filter.go).
+	exitFilter apiExitFilter
+
+	// While set, the generator gives no destination at all
+	// (ip_remote_multi_client_api_hold.go).
+	destinationHold atomic.Bool
+
+	// The locations discovery answered by destination, for the identities
+	// recorded for them (ip_remote_multi_client_api_location.go).
+	destinationLocations *destinationLocations
+
 	// The platform's override of the strict window handover, as the latest
 	// discovery answer carried it (StrictWindowHandoverOverride).
 	strictWindowHandoverOverride strictWindowHandoverOverride
@@ -532,6 +552,7 @@ func NewApiMultiClientGenerator(
 		platformTransportPolicyVer:     1,
 		api:                            api,
 		identityState:                  newWindowIdentityState(generatorCtx, nil),
+		destinationLocations:           newDestinationLocations(settings.DestinationLocationMaxCount),
 		transports:                     map[*Client]*apiWindowClientTransport{},
 		transportIdle:                  transportIdle,
 	}
@@ -892,6 +913,9 @@ func (self *ApiMultiClientGenerator) NextDestinationsContext(ctx context.Context
 // answer too. A destination the caller excludes (`excludeDestinations`, the
 // window's own) is only skipped: its restored identity stays pending.
 func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context, count int, excludeDestinations []MultiHopId, rankMode string, ipFamily IpFamilyFilter, providerSelect *FindProvidersSelect) (map[MultiHopId]DestinationStats, bool, error) {
+	if self.destinationHold.Load() {
+		return map[MultiHopId]DestinationStats{}, false, nil
+	}
 	excludeClientIds := self.ExcludeClientIds()
 	excludeDestinationsIds := [][]Id{}
 	for _, excludeDestination := range excludeDestinations {
@@ -984,8 +1008,10 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 			}
 		}
 	}
-	// the hops the confirmation answered modern; nil until it succeeds
+	// the hops the confirmation answered modern, and their locations; nil
+	// until it succeeds
 	var modernClientIds map[Id]bool
+	var confirmedLocations map[Id]*ProviderLocation
 	var confirmErr error
 	confirmDone := make(chan struct{})
 	if 0 < len(confirmClientIds) {
@@ -1011,11 +1037,18 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 					return nil, err
 				}
 				answeredClientIds := map[Id]bool{}
+				answeredLocations := map[Id]*ProviderLocation{}
 				for _, provider := range result.Providers {
 					if provider != nil {
 						answeredClientIds[provider.ClientId] = true
+						if provider.Location != nil {
+							// only the places the platform knows
+							// (provider_location_places.go)
+							answeredLocations[provider.ClientId] = provider.Location.withoutRepeatedPlaces()
+						}
 					}
 				}
+				confirmedLocations = answeredLocations
 				return answeredClientIds, nil
 			}, func(err error) (map[Id]bool, error) {
 				return nil, err
@@ -1052,7 +1085,7 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 			continue
 		}
 		if !requireModern {
-			destinations[destination] = DestinationStats{}
+			destinations[destination] = DestinationStats{Location: self.undiscoveredLocation(destination, nil)}
 			continue
 		}
 		if modernClientIds == nil {
@@ -1068,7 +1101,7 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 			}
 		}
 		if modern {
-			destinations[destination] = DestinationStats{}
+			destinations[destination] = DestinationStats{Location: self.undiscoveredLocation(destination, confirmedLocations)}
 		} else {
 			// a destination with no restored identity forgets nothing
 			self.identityState.ForgetRestored(destination)
@@ -1100,6 +1133,8 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 		return nil, false, confirmErr
 	}
 
+	// for the identities recorded for them (ip_remote_multi_client_api_location.go)
+	self.destinationLocations.putAll(destinations)
 	return destinations, selectorMode, nil
 }
 
@@ -1127,6 +1162,9 @@ func (self *ApiMultiClientGenerator) NextDestinationsForClientIdWithCapabilities
 // (nextDestinationsContext), so no route with an excluded hop is returned.
 func (self *ApiMultiClientGenerator) nextDestinationsForClientId(clientId Id, excludeDestinations []MultiHopId, rankMode string, providerSelect *FindProvidersSelect) (map[MultiHopId]DestinationStats, bool, error) {
 	destinations := map[MultiHopId]DestinationStats{}
+	if self.destinationHold.Load() {
+		return destinations, false, nil
+	}
 	excludeClientIds := self.ExcludeClientIds()
 	if slices.Contains(excludeClientIds, clientId) {
 		return destinations, false, nil
@@ -1156,6 +1194,7 @@ func (self *ApiMultiClientGenerator) nextDestinationsForClientId(clientId Id, ex
 			delete(destinations, destination)
 		}
 	}
+	self.destinationLocations.putAll(destinations)
 	return destinations, selectorMode, nil
 }
 
@@ -1219,8 +1258,12 @@ func (self *providerSelectorMode) get() (selectorMode bool, known bool) {
 // Sends one discovery request through the injected provider discovery when
 // there is one, else the api.
 func (self *ApiMultiClientGenerator) findProviders2(ctx context.Context, findProviders2 *FindProviders2Args) (*FindProviders2Result, error) {
+	findProviders2, exitFilter := self.exitFilter.stamp(findProviders2)
 	var result *FindProviders2Result
 	var err error
+	defer func() {
+		self.exitFilter.observe(exitFilter, findProviders2, result, err)
+	}()
 	if self.providerDiscovery != nil {
 		discoveryCtx, cancel := context.WithTimeout(ctx, self.clientStrategy.settings.RequestTimeout)
 		result, err = self.providerDiscovery.FindProviders2(discoveryCtx, self.api.ByJwt(), findProviders2)
@@ -1310,12 +1353,14 @@ func addProviderDestinations(destinations map[MultiHopId]DestinationStats, provi
 				}
 				overflowStep = max(0, provider.OverflowStep)
 			}
+			// the location names only the places the platform knows
+			// (provider_location_places.go)
 			destinations[destination] = DestinationStats{
 				EstimatedBytesPerSecond: provider.EstimatedBytesPerSecond,
 				Tier:                    provider.Tier,
 				NetworkOnly:             provider.NetworkOnly,
 				ReputationFailures:      normalizeProviderReputationFailures(provider.ReputationFailedNames),
-				Location:                provider.Location,
+				Location:                provider.Location.withoutRepeatedPlaces(),
 				LocationMatch:           LocationMatch(provider.Match).Normalize(),
 				IpFamily:                ipFamily,
 				Capabilities:            capabilities,
@@ -1333,6 +1378,26 @@ func (self *ApiMultiClientGenerator) NewClientArgs() (*MultiClientGeneratorClien
 // must not be able to park the sole candidate producer beyond its maintenance
 // budget.
 func (self *ApiMultiClientGenerator) NewClientArgsContext(ctx context.Context) (*MultiClientGeneratorClientArgs, error) {
+	var preparation *replacementH1Preparation
+	var preparationPolicyVersion uint64
+	switch prepare := ctx.Value(replacementH1PreparationKey{}).(type) {
+	case replacementH1MintPreparation:
+		_, _, version := self.platformTransportPolicy()
+		if prepare.socket.ctx.Err() == nil && prepare.socket.current() && prepare.policyVersion == version {
+			preparation, preparationPolicyVersion = prepare.socket, prepare.policyVersion
+		} else if ctx.Err() == nil {
+			preparation, preparationPolicyVersion = self.prepareReplacementH1ForMint(self.ctx)
+		}
+	case bool:
+		if prepare {
+			preparation, preparationPolicyVersion = self.prepareReplacementH1ForMint(self.ctx)
+		}
+	}
+	defer func() {
+		if preparation != nil {
+			preparation.cancel()
+		}
+	}()
 	auth := func() (string, error) {
 		// note the derived client id will be inferred by the api jwt
 		authNetworkClient := &AuthNetworkClientArgs{
@@ -1371,13 +1436,38 @@ func (self *ApiMultiClientGenerator) NewClientArgsContext(ctx context.Context) (
 			InstanceId: NewId(),
 			AppVersion: self.appVersion,
 		}
-		return &MultiClientGeneratorClientArgs{
-			ClientId:   byJwt.ClientId,
-			ClientAuth: clientAuth,
-		}, nil
+		args := &MultiClientGeneratorClientArgs{
+			ClientId: byJwt.ClientId, ClientAuth: clientAuth,
+		}
+		if ctx.Err() == nil {
+			args.h1Preparation = preparation
+			args.h1PreparationPolicyVersion = preparationPolicyVersion
+			preparation = nil
+		}
+		return args, nil
 	} else {
 		return nil, err
 	}
+}
+
+type replacementH1MintPreparation struct {
+	socket        *replacementH1Preparation
+	policyVersion uint64
+}
+
+func (self *ApiMultiClientGenerator) prepareReplacementH1ForMint(ctx context.Context) (*replacementH1Preparation, uint64) {
+	if self.sourceClientId == nil || self.clientCredentials != nil || self.settings == nil || self.newPlatformTransport != nil {
+		return nil, 0
+	}
+	mode, _, version := self.platformTransportPolicy()
+	if mode != TransportModeH1 {
+		return nil, 0
+	}
+	settings := self.newPlatformTransportSettings()
+	if !settings.EnableH1Plus || !settings.V2H1Auth || normalizeIpFamily(settings.IpFamily) != 0 {
+		return nil, 0
+	}
+	return self.clientStrategy.prepareReplacementH1(ctx, self.platformUrl, settings), version
 }
 
 func (self *ApiMultiClientGenerator) authNetworkClient(ctx context.Context, args *AuthNetworkClientArgs) (*AuthNetworkClientResult, error) {
@@ -1450,11 +1540,15 @@ func (self *ApiMultiClientGenerator) newClientArgsForDestinationContext(ctx cont
 		ByJwt:       args.ClientAuth.ByJwt,
 		InstanceId:  args.ClientAuth.InstanceId,
 		Destination: destination,
+		Location:    self.destinationLocations.get(destination),
 	})
 	return args, nil
 }
 
 func (self *ApiMultiClientGenerator) RemoveClientArgs(args *MultiClientGeneratorClientArgs) {
+	if args.h1Preparation != nil {
+		args.h1Preparation.cancel()
+	}
 	// Args that never reached a generated Client still own a platform identity.
 	// Admit their asynchronous removal before launch so CloseAndWait cannot
 	// cancel the API underneath it. If close already won, retain the historical
@@ -1668,6 +1762,23 @@ func (self *ApiMultiClientGenerator) ClientReadTimeout(client *Client) (time.Dur
 	return state.settings.ReadTimeout, true
 }
 
+// ClientMayHaveConnected implements MultiClientGeneratorCarrierWitness:
+// whether a platform transport of the client may have registered, and so
+// carried it to a provider. False only for a client this generator still
+// tracks whose every transport generation so far never registered, as one
+// waiting for a slot of its carrier budget never does: the same proof a
+// discovery identity's reuse rests on (RemoveClientWithArgs). A client it does
+// not track may have connected.
+func (self *ApiMultiClientGenerator) ClientMayHaveConnected(client *Client) bool {
+	self.transportLock.Lock()
+	defer self.transportLock.Unlock()
+	state := self.transports[client]
+	if state == nil {
+		return true
+	}
+	return state.replacedMayHaveConnected || windowTransportMayHaveConnected(state.current)
+}
+
 func (self *ApiMultiClientGenerator) NewClient(
 	ctx context.Context,
 	args *MultiClientGeneratorClientArgs,
@@ -1686,6 +1797,9 @@ func (self *ApiMultiClientGenerator) NewClientContext(
 	args *MultiClientGeneratorClientArgs,
 	clientSettings *ClientSettings,
 ) (*Client, error) {
+	if args.h1Preparation != nil {
+		defer args.h1Preparation.cancelIfUnowned()
+	}
 	if !self.transportCreation.begin() {
 		return nil, errors.New("platform transport creation is closed")
 	}
@@ -1758,7 +1872,12 @@ func (self *ApiMultiClientGenerator) NewClientContext(
 	if hint := args.transportHint; hint != nil && hint.ExtenderIp.IsValid() {
 		pinnedStrategy = self.clientStrategy.newPinnedExtenderClientStrategy(client.Ctx(), hint.ExtenderIp)
 	}
-	transport, _, policyVersion := self.createPlatformTransport(client, args.ClientAuth, settings, pinnedStrategy)
+	initialSettings := *settings
+	_, _, preparationPolicyVersion := self.platformTransportPolicy()
+	if args.h1PreparationPolicyVersion == preparationPolicyVersion {
+		initialSettings.h1Preparation = args.h1Preparation
+	}
+	transport, _, policyVersion := self.createPlatformTransport(client, args.ClientAuth, &initialSettings, pinnedStrategy)
 	auth := *args.ClientAuth
 	self.transportLock.Lock()
 	if self.transports == nil {

@@ -18,6 +18,7 @@ package connect
 // bypasses it with the rest of the public rules, so a user's own devices
 // still reach their own LAN.
 //
+// The guard covers what is the provider's own, not what is merely next to it.
 // What is local:
 //   - every public address on every interface, up or down (physical,
 //     tun/utun, tailscale, docker, wireguard and the rest);
