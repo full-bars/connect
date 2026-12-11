@@ -1689,6 +1689,16 @@ type ClientSettings struct {
 	EnableAckRouteWriteDiagnostics bool
 	// Set by a multi-client window before construction, never by packet callbacks.
 	ackRouteWriteFailureOwner *ackRouteWriteFailureCounters
+	// The owner's evidence about the device's own link, which the exit timers
+	// of a window client read (transfer_link_evidence.go). Set by a
+	// multi-client window before construction; nil keeps wall-time timers.
+	linkEvidence linkEvidenceFunction
+	// A gap between a carrier's reads longer than this ends its run of reads,
+	// so the carrier no longer counts as delivering
+	// (transfer_route_carrier_receive.go). Set by a multi-client window before
+	// construction (MultiClientSettings.CarrierReceiveRunBreak); non-positive
+	// leaves the carrier's reads out of the exit timers.
+	carrierReceiveRunBreak time.Duration
 
 	SendBufferSize    int
 	ForwardBufferSize int
@@ -1778,6 +1788,17 @@ type ClientSettings struct {
 	// Any of those outranks it: construction logs an error and publishes
 	// anyway. The zero value publishes.
 	SkipClientKeyPublication bool
+
+	// Publish the Ed25519 key without the post-quantum identity key beside it
+	// (`ClientKey.post_quantum_key`, PQ-IDENTITY.md §3.1). For a client no peer
+	// asks to prove a post-quantum identity, such as a window client, whose
+	// providers verify it with Ed25519 only: it saves the 7.3 KB binding and its
+	// ML-DSA signing on every registration. The platform then lists no
+	// post-quantum key for the client, so a peer that checks post-quantum
+	// identity reads it as classical, or refuses it in strict mode. A client
+	// whose encryption sessions are off never publishes the key. The zero value
+	// publishes.
+	SkipPostQuantumKeyPublication bool
 
 	// Keep the platform's ObservedAddresses out of the process's provider-local
 	// guard (transfer_observed_addresses.go): the address the platform sees
@@ -2238,6 +2259,10 @@ type Client struct {
 	// (transfer_window_latency.go).
 	pathLatencyLock sync.Mutex
 	pathLatencies   map[Id]*pathLatencyState
+	// When a frame from each peer last arrived, in unix nanos (an
+	// *atomic.Int64 by peer Id), for a client that follows peer progress
+	// (transfer_peer_progress.go). Written by the receive pump.
+	peerArrivals sync.Map
 
 	clientId  Id
 	clientTag string
@@ -2546,6 +2571,7 @@ func NewClientWithTag(
 	// route/contract/stream/peer and ICE work survive Client.Close, overlap a
 	// subsequent connect, and produce the macOS reconnect CPU/pause pattern.
 	routeManager := NewRouteManagerWithLogger(client.ctx, clientTag, log)
+	routeManager.carrierReceiveRunBreak = settings.carrierReceiveRunBreak
 	contractManager := NewContractManager(client.ctx, client, settings.ContractManagerSettings)
 	webRtcManager := NewWebRtcManager(client.ctx, NewClientSignalSender(client), settings.WebRtcSettings)
 	streamManager := NewStreamManager(client.ctx, client, webRtcManager, settings.StreamManagerSettings)
@@ -5238,6 +5264,10 @@ func (self *Client) run() {
 				continue
 			}
 
+			// the peer is there and its path delivers, an acknowledgement or a
+			// resend included (transfer_peer_progress.go)
+			self.notePeerArrival(source.SourceId)
+
 			if ack != nil {
 				c := func() bool {
 					defer MessagePoolReturn(transferFrameBytes)
@@ -5353,6 +5383,9 @@ func (self *Client) run() {
 							}
 							controlEpochId = parsed
 						}
+						// every delivery path records the peer's request for
+						// this side's post-quantum identity proof
+						session.observePostQuantumIdentityRequest(ec)
 						switch ec.ControlType {
 						case protocol.EncryptedControlType_EncryptedControlHandshake:
 							session.optimisticallyDeliverHandshakeForEpoch(ec.Payload, controlEpochId)
@@ -5373,8 +5406,11 @@ func (self *Client) run() {
 							// finally verified against this epoch's exporter,
 							// fails, and terminally tombstones a session the peer
 							// is still encrypting into (a permanent stall).
+							// The post-quantum proof rides with it for the same
+							// reason: a proof without it, in the one slot, fails a
+							// peer the platform lists with a post-quantum key.
 							if session.currentEpoch() != nil {
-								session.receivePeerIdentityProofForEpoch(ec.Payload, controlEpochId)
+								session.receivePeerIdentityProofControlForEpoch(ec.Payload, ec.GetPostQuantumIdentityProof(), controlEpochId)
 							}
 						}
 					}
@@ -5940,6 +5976,15 @@ type SendBufferSettings struct {
 
 	// on ack timeout, no longer attempt to retransmit and notify of ack failure
 	AckTimeout time.Duration
+	// A shorter send-ack lifetime that ends a window client's sequence only
+	// while its owner's evidence shows the device's link delivers
+	// (transfer_link_evidence.go): an exit silent while the tunnel receives
+	// from others has stopped, and leaves at this bound, counted from no
+	// earlier than the start of that run of traffic. Without that evidence the
+	// sequence keeps AckTimeout. It does not shorten an item an unreliable
+	// carrier extended (UnreliableAckTimeout). Zero, the default, or a value at
+	// or past AckTimeout leaves only AckTimeout.
+	WarmAckTimeout time.Duration
 	// UnreliableAckTimeout extends (never shortens) an item's delivery lifetime
 	// after it has used a carrier without payload retransmission. Zero preserves
 	// AckTimeout. The extension is sticky per item across route changes.
@@ -7971,6 +8016,11 @@ func newSendSequenceWithLogicalLane(
 		protocolAdmission: newSendPackAdmission(max(1, sequenceBufferSize)),
 		ackWindow:         newSequenceAckWindow(),
 		resendQueue:       newResendQueue(resendQueueBudget, resendQueueMinByteCount),
+		// each entry's earliest end, the short bound included
+		ackLifetimes: sendAckLifetimes{
+			timeout:     sendBufferSettings.AckTimeout,
+			warmTimeout: sendBufferSettings.WarmAckTimeout,
+		},
 		// Immutable before publication; legacy control leases reuse this wake.
 		retainedAdmissionWake:  make(chan struct{}, 1),
 		sendItems:              []*sendItem{},
@@ -9627,7 +9677,7 @@ func (self *SendSequence) resendIntervalForItem(
 // budgetDeferredResendTime computes the next try after retry budget denial.
 func (self *SendSequence) budgetDeferredResendTime(item *sendItem, now time.Time, retainPastAckTimeout bool) time.Time {
 	resendTime := now.Add(self.resendIntervalForItem(item, item.sendCount+1))
-	if deadline := self.ackLifetimeDeadline(item); !retainPastAckTimeout && resendTime.After(deadline) {
+	if deadline := self.ackLifetimeDeadline(item, now); !retainPastAckTimeout && resendTime.After(deadline) {
 		resendTime = deadline
 	}
 	return resendTime
@@ -10747,10 +10797,9 @@ sendSequenceLoop:
 				)
 				self.ackLifetimes.update(item)
 				retainPastAckTimeout := item.acks.retainPastAckTimeout()
-				itemAckTimeout := item.sendTime.Add(item.ackTimeout).Sub(sendTime)
-				if progressTimeout := self.ackProgressDeadline(item).Sub(sendTime); itemAckTimeout < progressTimeout {
-					itemAckTimeout = progressTimeout
-				}
+				// the lifetime the index judges, head progress and the
+				// window's link evidence included (ackLifetimeDeadline)
+				itemAckTimeout := self.ackLifetimeDeadline(item, sendTime).Sub(sendTime)
 				if self.sendBuffer != nil && self.sendBuffer.forceAckTimeoutForTest != nil &&
 					self.sendBuffer.forceAckTimeoutForTest(self.id()) {
 					itemAckTimeout = 0
@@ -10763,7 +10812,7 @@ sendSequenceLoop:
 						// index removal alone cannot retire callbacks/credit/pools.
 						continue sendSequenceLoop
 					}
-					if self.ackLifetimeDisposition(item, item.sendTime.Add(item.ackTimeout)) == errSendAckLifetime {
+					if self.ackLifetimeDisposition(item, sendTime.Add(itemAckTimeout)) == errSendAckLifetime {
 						self.expireSendItem(item, sendTime)
 						continue sendSequenceLoop
 					}
@@ -12048,6 +12097,19 @@ func (self *SendSequence) updateContractForMode(
 			return true
 		}
 
+		// This wait is one operation for its contract need: its requests carry
+		// the need's request id. Once it ends, with a contract, at its
+		// deadline, or with its sequence, the operation is over and its id
+		// with it, so a later wait for the same need is a new operation with a
+		// new id (ContractManagerSettings.CreateContractRequestIdTimeout).
+		needSeqIndex := self.contractSeqIndex
+		needKeys := map[ContractKey]bool{}
+		defer func() {
+			for needKey := range needKeys {
+				self.client.ContractManager().endCreateContractNeed(needKey, needSeqIndex)
+			}
+		}()
+
 		for {
 			if errors.Is(contractErr, errSendPackH1Envelope) {
 				return false
@@ -12080,6 +12142,7 @@ func (self *SendSequence) updateContractForMode(
 			// round-trip clears the degraded state.
 			degraded := self.backendDegraded()
 			if !degraded {
+				needKeys[metadata.key] = true
 				self.client.ContractManager().CreateContract(
 					metadata.key,
 					self.contractSeqIndex,
@@ -16141,7 +16204,14 @@ type ReceiveBufferSettings struct {
 	// Nil by default. Metadata-only diagnostic trace; must not block.
 	ProgressObserver func(TransferProgressEvent)
 	GapTimeout       time.Duration
-	IdleTimeout      time.Duration
+	// A shorter gap timeout that ends a window client's sequence only while
+	// its owner's evidence shows the device's link delivers
+	// (transfer_link_evidence.go): a hole an exit has not repaired while the
+	// tunnel receives from others is the exit's. Without that evidence the
+	// sequence keeps GapTimeout. Zero, the default, or a value at or past
+	// GapTimeout leaves only GapTimeout.
+	WarmGapTimeout time.Duration
+	IdleTimeout    time.Duration
 	// Physical escrow reserved before acknowledging a retained original. One
 	// exact same-identity promoted head may borrow it; nonpositive withholds
 	// those commitments. The default covers a 16-KiB proof root plus the inline
@@ -18632,7 +18702,7 @@ func (self *ReceiveSequence) Run() {
 					if gapHandoff.active && gapHandoff.next != self.nextSequenceNumber {
 						gapHandoff.active = false
 					}
-					itemGapDeadline := item.receiveTime.Add(self.receiveBufferSettings.GapTimeout)
+					itemGapDeadline := self.gapTimeoutDeadline(item.receiveTime, time.Now())
 					itemGapTimeout := time.Until(itemGapDeadline)
 					if itemGapTimeout <= 0 || gapHandoff.active {
 						if !gapHandoff.active {

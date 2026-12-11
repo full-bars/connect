@@ -56,6 +56,12 @@ import (
 // ticks, the address check and the holds count the time the host slept, from
 // the first minute it is awake after a sleep of fifteen minutes or more.
 //
+// Every post is one idempotent operation (api_idempotency.go), with a key of
+// its own that its requests carry while its outcome is unknown. A post that
+// failed, its deadline passed with no answer, is never sent again under its
+// key: the post after its hold, as every later post, is a new operation
+// (ExtenderActivatorSettings.IdempotentOperation).
+//
 // Every clock and every side effect is a settings seam -- `Now`, `PassAfter`,
 // `IpVersionSupported`, `IpVersionPublic`, `AddNetworkChangeListener` -- so
 // the whole loop is deterministic in tests.
@@ -320,8 +326,40 @@ func (self *ExtenderActivateResult) KeyHeldByAnotherNetwork() bool {
 // (S8). That can outlast the strategy's 15 s, which gave up on such an
 // activation before its answer came (support inbox 8791). ctx still ends the
 // post.
+//
+// The post is one operation, with an idempotency key of its own, whose
+// deadline is `requestTimeout` (postExtenderActivate).
 func PostExtenderActivate(
 	ctx context.Context,
+	clientStrategy *ClientStrategy,
+	apiUrl string,
+	byJwt string,
+	args *ExtenderActivateArgs,
+	requestTimeout time.Duration,
+) (*ExtenderActivateResult, error) {
+	idempotentOperation := DefaultIdempotentOperationSettings()
+	idempotentOperation.Timeout = requestTimeout
+	return postExtenderActivate(
+		ctx,
+		NewIdempotentOperation(idempotentOperation),
+		clientStrategy,
+		apiUrl,
+		byJwt,
+		args,
+		requestTimeout,
+	)
+}
+
+// PostExtenderActivate as `operation` (api_idempotency.go): the post's
+// requests carry its key, its transport's resends included, and a request
+// whose outcome is unknown (no answer, or the operator's answer that a copy of
+// it is in progress) is retried with the key until the operation's deadline,
+// so an operator that ran the post answers with what it did instead of probing
+// the host and spending the activation budgets again. The operation is the
+// post's alone: no other post carries its key.
+func postExtenderActivate(
+	ctx context.Context,
+	operation *IdempotentOperation,
 	clientStrategy *ClientStrategy,
 	apiUrl string,
 	byJwt string,
@@ -340,9 +378,9 @@ func PostExtenderActivate(
 	}
 	return HttpPostWithRawFunction(
 		ctx,
-		func(ctx context.Context, requestUrl string, requestBodyBytes []byte, byJwt string) ([]byte, error) {
+		operation.HttpPostRaw(func(ctx context.Context, requestUrl string, requestBodyBytes []byte, byJwt string) ([]byte, error) {
 			return httpPostWithStrategyRaw(ctx, clientStrategy, requestUrl, requestBodyBytes, byJwt, false, requestTimeout)
-		},
+		}),
 		apiUrl+ExtenderActivatePath,
 		args,
 		byJwt,
@@ -528,6 +566,18 @@ type ExtenderActivatorSettings struct {
 	// hello, which the strategy's bounds hold to theirs as any api call.
 	// Non-positive takes the default.
 	RequestTimeout time.Duration
+	// The idempotency of the activation posts (api_idempotency.go). Every post
+	// is one operation with a key of its own: its requests carry the key while
+	// the post's outcome is unknown, and are retried with it until the
+	// operation's deadline, so an operator that ran the post answers with what
+	// it did (postExtenderActivate). At the deadline the post has failed and
+	// its family waits out its hold. Nothing posts a failed operation's key
+	// again: the post after the hold, as every later post (the webrtc-less
+	// post after an operator that predates the carrier included), is a new
+	// operation with a new key, and the operator's model keeps that second
+	// activation safe. Nil takes DefaultIdempotentOperationSettings with the
+	// deadline at RequestTimeout, the post's own budget.
+	IdempotentOperation *IdempotentOperationSettings
 	// A resume from a sleep of at least ResumeMinSleep pulls the address
 	// check and the re-activation forward by the time slept, so each comes
 	// due as it would have had its timer run through the sleep: the loop's
@@ -988,6 +1038,11 @@ func NewExtenderActivator(
 	}
 	if copied.PacingLoadTimeout <= 0 {
 		copied.PacingLoadTimeout = extenderPacingLoadTimeout
+	}
+	if copied.IdempotentOperation == nil {
+		idempotentOperation := DefaultIdempotentOperationSettings()
+		idempotentOperation.Timeout = copied.RequestTimeout
+		copied.IdempotentOperation = idempotentOperation
 	}
 	if copied.Run == nil {
 		copied.Run = ExtenderProcessRun()
@@ -2176,8 +2231,12 @@ func (self *ExtenderActivator) activateUrl(
 		}
 	}})
 	jwt := self.byJwt()
-	result, err := PostExtenderActivate(
+	// this post is one operation, with a key no other post carries: a post
+	// that failed is never sent again under its key, and the next post, on
+	// the hold or any trigger, starts its own (IdempotentOperation)
+	result, err := postExtenderActivate(
 		ctx,
+		NewIdempotentOperation(self.settings.IdempotentOperation),
 		self.settings.ClientStrategy,
 		apiUrl,
 		jwt,
@@ -2208,7 +2267,7 @@ func (self *ExtenderActivator) activateUrl(
 		// spent nothing, so the same post goes again at once without the
 		// carrier, and no later post names it
 		self.webRtcUnknown.Store(true)
-		self.log.Infof("[extender]activate v%d: the operator predates the webrtc carrier, posting without it\n", ipVersion)
+		self.log.Infof("🌉 [extender]activate v%d: the operator predates the webrtc carrier, posting without it\n", ipVersion)
 		withoutWebRtc := extenderActivateWithoutWebRtc(carriers)
 		if message := extenderActivateCarrierFailure(withoutWebRtc); message != "" {
 			self.recordCarrierHeld(ipVersion, now, message)
@@ -2238,7 +2297,7 @@ func (self *ExtenderActivator) activateUrl(
 		// Silent from an operator that predates probe_steps.
 		self.logProbeSteps(ipVersion, result.ProbeSteps)
 		if 0 < len(result.ProbeSteps) {
-			self.log.Infof("[extender]activate v%d probe = %s\n", ipVersion, extenderActivateProbeStepsText(result.ProbeSteps))
+			self.log.Infof("🌉 [extender]activate v%d probe = %s\n", ipVersion, extenderActivateProbeStepsText(result.ProbeSteps))
 		}
 		self.recordFailure(ipVersion, now, message, true, duration)
 		if self.settings.OnRefused != nil {
@@ -2291,7 +2350,7 @@ func (self *ExtenderActivator) activateUrl(
 		self.log.Infof("🌉⚠️ [extender] %s is active, but the platform left out %s after its probes. Check the host firewall and any cloud security group; the next renewal will retry. Probe details: %s\n", extenderFamilyName(ipVersion), strings.Join(leftOut, ", "), activationLogText(text, jwt, apiUrl))
 		// an optional carrier the probe left out is not published, and the
 		// activation passing says nothing of it (C2a, connect#230)
-		self.log.Infof("[extender]activate v%d left out = %s\n", ipVersion, text)
+		self.log.Infof("🌉 [extender]activate v%d left out = %s\n", ipVersion, text)
 	}
 	if self.settings.OnActivated != nil {
 		self.settings.OnActivated(ipVersion, result)

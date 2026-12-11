@@ -133,7 +133,9 @@ func (a *sequenceExitAggregator) record(rec sequenceExitRecord) {
 func (a *sequenceExitAggregator) flush() {
 	a.mutex.Lock()
 	if a.timer != nil {
-		a.timer.Stop()
+		// Drop the timer without stopping it. A test inside a synctest bubble
+		// can create it, and a stop from outside that bubble is a fatal error.
+		// A timer that fires later flushes an empty buffer.
 		a.timer = nil
 	}
 	if len(a.groups) == 0 {
@@ -151,10 +153,8 @@ func (a *sequenceExitAggregator) flush() {
 
 func (a *sequenceExitAggregator) reset() {
 	a.mutex.Lock()
-	if a.timer != nil {
-		a.timer.Stop()
-		a.timer = nil
-	}
+	// The timer is dropped without a stop, as in flush.
+	a.timer = nil
 	a.groups = make(map[sequenceExitGroupKey]*sequenceExitGroup)
 	a.mutex.Unlock()
 }

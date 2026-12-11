@@ -102,4 +102,4 @@ replace github.com/urnetwork/glog => ../glog
 
 replace github.com/pion/sctp => ./sctp
 
-replace gvisor.dev/gvisor => ../gvisor
+replace gvisor.dev/gvisor => github.com/urnetwork/gvisor v0.0.0-20261206164923-0e19706f06fb

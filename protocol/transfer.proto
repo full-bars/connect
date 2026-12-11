@@ -8,6 +8,12 @@ option go_package = "github.com/urnetwork/connect/protocol";
 import "frame.proto";
 
 
+// changes 2026-12:
+// 1. request_id added to create contract. A backend that dedupes it answers
+//    a repeated request with the contract its first copy created. A repeat
+//    carries the first copy's content, except used_contract_ids.
+// 2. a create contract result with neither error nor contract answers a
+//    request whose request_id an earlier copy is still creating.
 // changes 2026-03:
 // 1. stream_version added to create contract.
 //    unset (default) disables streams on companion contracts
@@ -617,6 +623,25 @@ message CreateContract {
     // select or alter a route, contract, or encryption session. Presence
     // proves the sender can report the lane; absence remains unknown.
     optional SequenceRole sender_role = 9;
+
+    // ulid. Identity of one operation for one contract need: kept across the
+    // transport's resends of a request and the requester's retries of the
+    // need while their outcome is unknown, until the need gets a contract or
+    // an error, or reaches its deadline, which ends before the backend's
+    // record of the id expires; new for every other request. A backend that
+    // dedupes it keeps, per authenticated client and for a bounded time, the
+    // contract each id created, and answers a repeat with that contract
+    // instead of creating another. Empty keeps legacy semantics, where every
+    // request creates; older backends ignore the field.
+    // A request that repeats an id carries the same content as the id's first
+    // request, every field but `used_contract_ids`, which a retry may update.
+    // A backend that dedupes refuses an id repeated with other content as
+    // `Invalid`, and creates nothing for it.
+    // A second request for the same need under another id, or with none, such
+    // as a new operation after a failed one's deadline, makes a second
+    // contract: each is escrowed on its own, and one left unused expires and
+    // is closed by the backend, which returns its escrow.
+    bytes request_id = 10;
 }
 // the creator knows all the hops on the stream from the enumerated linpaths
 // when evaluating the completed contracts, the send and receive count involving the source_id
@@ -637,6 +662,9 @@ enum ContractError {
 }
 
 
+// A result with neither `error` nor `contract` answers a request whose
+// `request_id` an earlier copy is still creating: the requester asks again
+// with the same `request_id`. Only a request that carries one gets it.
 message CreateContractResult {
     optional ContractError error = 1;
     // the public contract to share with the transfer destination
@@ -807,7 +835,9 @@ enum EncryptedControlType {
     // out-of-band, not from the platform-authored contract). A valid
     // proof binds the negotiated TLS session keys to the sender's
     // long-lived identity, defeating an active MITM whose substituted
-    // TLS cert would produce a different exporter on each leg.
+    // TLS cert would produce a different exporter on each leg. When the
+    // peer asked, `post_quantum_identity_proof` carries the same binding
+    // under the sender's post-quantum identity key (PQ-IDENTITY.md).
     EncryptedControlIdentityProof = 2;
     // Undecryptable-wrap feedback (changes 2026-08): the receiver of a wrapped
     // frame that no local session/epoch can open sends this (no payload,
@@ -954,6 +984,33 @@ message EncryptedControl {
     // generation, and reset toward a newer one, instead of misjudging it.
     // Unset (legacy peers) keeps the pre-epoch behavior for that control.
     optional bytes epoch_id = 5;
+    // Set by a session that checks its peer's post-quantum identity
+    // (`EncryptionModeRequired`, connect PQ-IDENTITY.md §3.2) on every control
+    // it sends, the handshake bytes included, so the peer knows to attach its
+    // post-quantum proof before it sends its first identity proof. Not
+    // authenticated: stripping it fails the epoch, adding it costs bandwidth.
+    // Older peers ignore it.
+    bool post_quantum_identity_requested = 6;
+    // For `EncryptedControlIdentityProof`, sent when the peer asked
+    // (`post_quantum_identity_requested`): the sender's post-quantum identity
+    // key and its signature over the proof statement, beside the unchanged
+    // Ed25519 `payload`. Older peers ignore it.
+    PostQuantumIdentityProof post_quantum_identity_proof = 7;
+}
+
+
+// A peer's post-quantum identity proof (connect PQ-IDENTITY.md §3.3). The
+// verifier compares the key's hash (`ClientPostQuantumKeyHash`) with the hash
+// the platform lists beside the peer's Ed25519 key, then checks the signature.
+// The statement is fixed width: the tag
+// `urnetwork-sequence-post-quantum-identity-proof-v1`, a zero byte, the kind,
+// the signer's session role, the signer's and the verifier's client ids, the
+// epoch id (zero when unnamed) and the 32-byte TLS exporter the Ed25519 proof
+// signs. The ML-DSA context is the same tag.
+message PostQuantumIdentityProof {
+    ClientPostQuantumKeyKind kind = 1;
+    bytes public_key = 2;
+    bytes signature = 3;
 }
 
 

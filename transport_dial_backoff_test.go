@@ -198,7 +198,7 @@ func TestDialRetryAfterSourceAnchor(t *testing.T) {
 			t.Fatalf("could not find %s", signature)
 		}
 		// the wait also ends on a kick or a hold (waitDial)
-		if !strings.Contains(body, "self.dialRetryAfter(reconnect, err)") {
+		if !strings.Contains(body, "self.dialRetryAfter(reconnect, err)") && !strings.Contains(body, "self.dialRetryDelay(reconnect, err)") {
 			t.Errorf("%s does not back off after a failed dial", signature)
 		}
 	}

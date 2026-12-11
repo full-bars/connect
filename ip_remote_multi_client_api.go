@@ -42,6 +42,10 @@ type MultiClientGeneratorClientArgs struct {
 // the same ownership/authorization rules as the API. Implementations own
 // their parent credential; SetByJwt updates only the default HTTP authority.
 // A returned error never falls back to HTTP: a mint may already have committed.
+// Each mint is one operation (api_idempotency.go): its ctx carries a key of
+// its own (IdempotencyKeyFromContext), new for every mint, which an authority
+// that keeps the route's record of keys (the server's hosted authority)
+// records the mint under.
 type NetworkClientCredentials interface {
 	AuthNetworkClient(context.Context, *AuthNetworkClientArgs) (*AuthNetworkClientResult, error)
 	RemoveNetworkClient(context.Context, *RemoveNetworkClientArgs) (*RemoveNetworkClientResult, error)
@@ -115,6 +119,15 @@ func cloneUniqueApiExcludeClientIds(clientIds []Id) []Id {
 }
 
 type ApiMultiClientGeneratorSettings struct {
+	// Forces strict post-quantum identity (connect PQ-IDENTITY.md §3.6) for the
+	// window clients of a post-quantum profile: every Required window client
+	// refuses each peer without a post-quantum identity, and every
+	// post-quantum discovery request asks for listed providers only
+	// (`FindProviders2Args.RequirePostQuantumIdentity`). Off by default: the
+	// platform starts strict by itself once 80% of the seal-proven providers
+	// list a post-quantum key (owner decision D8), and its discovery answers say
+	// so (`FindProviders2Result.PostQuantumIdentityStrict`).
+	RequirePostQuantumIdentity bool
 	// ControlTelemetryProbe marks only this generator's OOB control POSTs.
 	// Captured at construction; telemetry only, untrusted by the server.
 	ControlTelemetryProbe bool
@@ -408,6 +421,17 @@ type ApiMultiClientGenerator struct {
 	// returned only once the platform confirms them modern
 	// (SetPostQuantumEncryption).
 	postQuantumEncryption atomic.Bool
+	// While set, with postQuantumEncryption, every such request also asks only
+	// for providers the platform lists with a post-quantum identity key
+	// (`FindProviders2Args.RequirePostQuantumIdentity`): the generator's
+	// settings force strict post-quantum identity
+	// (`ApiMultiClientGeneratorSettings.RequirePostQuantumIdentity`, PQ-IDENTITY.md §3.6).
+	postQuantumIdentity atomic.Bool
+	// The platform's word, from the latest answer to a post-quantum request,
+	// that strict post-quantum identity has started
+	// (`FindProviders2Result.PostQuantumIdentityStrict`). Each such answer sets
+	// or clears it; a failed request says nothing.
+	platformPostQuantumIdentity atomic.Bool
 
 	// The exit class and carrier every request asks for, and the observer of
 	// what the answers say about them (ip_remote_multi_client_api_exit_filter.go).
@@ -797,7 +821,18 @@ func (self *ApiMultiClientGenerator) SelectorMode() (selectorMode bool, known bo
 // request with the same requirement confirms every hop modern, and a restored
 // identity the platform does not confirm is forgotten
 // (nextDestinationsContext). Unset, they are returned with no request.
+//
+// When the generator's settings force strict post-quantum identity
+// (`ApiMultiClientGeneratorSettings.RequirePostQuantumIdentity`), each such
+// request also asks only for providers the platform lists with a post-quantum
+// identity key (`FindProviders2Args.RequirePostQuantumIdentity`).
+//
+// It reads nothing but the generator's own settings. Its caller may hold a
+// lock the client settings factory takes: the sdk's device builds its multi
+// client under its state lock, and that factory takes the same lock, so
+// calling the factory here deadlocked every post-quantum connect.
 func (self *ApiMultiClientGenerator) SetPostQuantumEncryption(postQuantumEncryption bool) {
+	self.postQuantumIdentity.Store(postQuantumEncryption && self.requiresPostQuantumIdentity())
 	self.postQuantumEncryption.Store(postQuantumEncryption)
 }
 
@@ -991,6 +1026,7 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 	// one read for both requests, so the undiscovered destinations and the
 	// discovered ones are judged under the same setting
 	requireModern := self.postQuantumEncryption.Load()
+	requirePostQuantumIdentity := requireModern && self.postQuantumIdentity.Load()
 
 	// Every hop of every undiscovered destination, once each. The restored
 	// identities are capped (maxRestoredWindowIdentityCount), so one request
@@ -1023,11 +1059,12 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 		// passed them here, as without the requirement. The platform still
 		// applies its own rules for named providers, as for a named redial.
 		confirmFindProviders2 := &FindProviders2Args{
-			Specs:                 confirmSpecs,
-			ExcludeClientIds:      []Id{},
-			Count:                 len(confirmSpecs),
-			RankMode:              rankMode,
-			RequireModernProvider: true,
+			Specs:                      confirmSpecs,
+			ExcludeClientIds:           []Id{},
+			Count:                      len(confirmSpecs),
+			RankMode:                   rankMode,
+			RequireModernProvider:      true,
+			RequirePostQuantumIdentity: requirePostQuantumIdentity,
 		}
 		go HandleError(func() {
 			defer close(confirmDone)
@@ -1062,14 +1099,15 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 	var discoveryErr error
 	if 0 < len(discoverySpecs) {
 		findProviders2 := &FindProviders2Args{
-			Specs:                 discoverySpecs,
-			ExcludeClientIds:      excludeClientIds,
-			ExcludeDestinations:   excludeDestinationsIds,
-			Count:                 count,
-			RankMode:              rankMode,
-			IpFamily:              ipFamily,
-			RequireModernProvider: requireModern,
-			Select:                cloneFindProvidersSelect(providerSelect),
+			Specs:                      discoverySpecs,
+			ExcludeClientIds:           excludeClientIds,
+			ExcludeDestinations:        excludeDestinationsIds,
+			Count:                      count,
+			RankMode:                   rankMode,
+			IpFamily:                   ipFamily,
+			RequireModernProvider:      requireModern,
+			RequirePostQuantumIdentity: requirePostQuantumIdentity,
+			Select:                     cloneFindProvidersSelect(providerSelect),
 		}
 		discoveryResult, discoveryErr = self.findProviders2(ctx, findProviders2)
 	}
@@ -1177,12 +1215,13 @@ func (self *ApiMultiClientGenerator) nextDestinationsForClientId(clientId Id, ex
 		Specs: []*ProviderSpec{
 			{ClientId: &clientId},
 		},
-		ExcludeClientIds:      excludeClientIds,
-		ExcludeDestinations:   excludeDestinationsIds,
-		Count:                 1,
-		RankMode:              rankMode,
-		RequireModernProvider: self.postQuantumEncryption.Load(),
-		Select:                cloneFindProvidersSelect(providerSelect),
+		ExcludeClientIds:           excludeClientIds,
+		ExcludeDestinations:        excludeDestinationsIds,
+		Count:                      1,
+		RankMode:                   rankMode,
+		RequireModernProvider:      self.postQuantumEncryption.Load(),
+		RequirePostQuantumIdentity: self.postQuantumEncryption.Load() && self.postQuantumIdentity.Load(),
+		Select:                     cloneFindProvidersSelect(providerSelect),
 	})
 	if err != nil {
 		return nil, false, err
@@ -1278,6 +1317,10 @@ func (self *ApiMultiClientGenerator) findProviders2(ctx context.Context, findPro
 		// every answer sets the override, or clears it; a failed request says
 		// nothing about it
 		self.strictWindowHandoverOverride.observe(result.WindowStrictHandover)
+		if findProviders2.RequireModernProvider {
+			// only an answer to a post-quantum request speaks for strict mode
+			self.platformPostQuantumIdentity.Store(result.PostQuantumIdentityStrict)
+		}
 	}
 	return result, err
 }
@@ -1470,13 +1513,22 @@ func (self *ApiMultiClientGenerator) prepareReplacementH1ForMint(ctx context.Con
 	return self.clientStrategy.prepareReplacementH1(ctx, self.platformUrl, settings), version
 }
 
+// One call is one mint and one operation (api_idempotency.go), with a key of
+// its own: the window's expansion, and each retry of a failed mint on the
+// window's timer, is a new operation. Over HTTP the api's call is the
+// operation, which retries with its key while its outcome is unknown, until
+// its deadline. In process the operation's key rides ctx to the authority,
+// which records the mint under it, and the call is sent once: no answer is lost
+// on the way back, and an ambiguous callback error is final for this attempt,
+// never a second public mint.
 func (self *ApiMultiClientGenerator) authNetworkClient(ctx context.Context, args *AuthNetworkClientArgs) (*AuthNetworkClientResult, error) {
 	if self.clientCredentials == nil {
 		return self.api.AuthNetworkClientSyncWithCtx(ctx, args)
 	}
-	// Match the HTTP strategy's finite outer request budget. An ambiguous
-	// callback error is final for this attempt, never a second public mint.
-	authCtx, cancel := context.WithTimeout(ctx, self.clientStrategy.settings.RequestTimeout)
+	operation := NewIdempotentOperation(self.api.idempotentOperationSettings)
+	// Match the HTTP strategy's finite outer request budget, which is the
+	// operation's deadline.
+	authCtx, cancel := context.WithTimeout(WithIdempotencyKey(ctx, operation.Key()), self.clientStrategy.settings.RequestTimeout)
 	defer cancel()
 	return self.clientCredentials.AuthNetworkClient(authCtx, args)
 }
@@ -1749,6 +1801,29 @@ func (self *ApiMultiClientGenerator) NewClientSettings() *ClientSettings {
 	return self.clientSettingsGenerator()
 }
 
+// Whether the generator's settings force strict post-quantum identity.
+func (self *ApiMultiClientGenerator) requiresPostQuantumIdentity() bool {
+	return self.settings != nil && self.settings.RequirePostQuantumIdentity
+}
+
+// The encryption settings a new window client runs with. Strict post-quantum
+// identity (PQ-IDENTITY.md §3.6) is the client settings' switch, the
+// generator settings' switch, or the platform's word on its latest answer to a
+// post-quantum request: the rule for when strict starts is the platform's to
+// apply. A Required window client made before the word keeps checking every
+// listed provider; other modes never check. The settings passed in are never
+// modified.
+func (self *ApiMultiClientGenerator) windowClientEncryptionSettings(encryption *EncryptionSettings) *EncryptionSettings {
+	if encryption == nil || encryption.Mode != EncryptionModeRequired || encryption.RequirePostQuantumIdentity ||
+		!(self.requiresPostQuantumIdentity() || self.platformPostQuantumIdentity.Load()) {
+		return encryption
+	}
+	// a copy: a generator may share the settings it hands out
+	strict := *encryption
+	strict.RequirePostQuantumIdentity = true
+	return &strict
+}
+
 // ClientReadTimeout reads the same copied settings used to construct this
 // client's platform carrier (and reused by migration generations). The
 // transport's setting, not a second MultiClient default, owns H1 liveness.
@@ -1760,6 +1835,29 @@ func (self *ApiMultiClientGenerator) ClientReadTimeout(client *Client) (time.Dur
 		return 0, false
 	}
 	return state.settings.ReadTimeout, true
+}
+
+// Implements MultiClientGeneratorCarrierRedial: closes the client's platform
+// connection and dials again at once, as a network change does
+// (PlatformTransport.Kick). False for a client this generator does not track
+// or whose transport cannot be kicked. Kick does not block, so it runs
+// outside transportLock.
+func (self *ApiMultiClientGenerator) RedialClientCarrier(client *Client) bool {
+	kickable := func() interface{ Kick() } {
+		self.transportLock.Lock()
+		defer self.transportLock.Unlock()
+		state := self.transports[client]
+		if state == nil || state.current == nil {
+			return nil
+		}
+		transport, _ := state.current.(interface{ Kick() })
+		return transport
+	}()
+	if kickable == nil {
+		return false
+	}
+	kickable.Kick()
+	return true
 }
 
 // ClientMayHaveConnected implements MultiClientGeneratorCarrierWitness:
@@ -1813,6 +1911,13 @@ func (self *ApiMultiClientGenerator) NewClientContext(
 	// window clients are the non-provider client connections that measure
 	// transport delay (DELAY.md D3)
 	clientSettings.TransportDelay = self.settings.TransportDelay
+	// A window client is the consumer of its relationship: its provider seals
+	// Opportunistic and checks it with Ed25519 alone, so no peer reads its
+	// post-quantum key. Leaving the key off keeps the 7.3 KB binding and its
+	// ML-DSA signing out of the registration a required client waits for below
+	// (PQ-IDENTITY.md §3.1). The window client still checks its provider's
+	// post-quantum identity under Required.
+	clientSettings.SkipPostQuantumKeyPublication = true
 	// A client whose sessions are required (a post-quantum window client)
 	// seals its traffic from the first application byte, and the provider can
 	// open it only with this client's identity key: from the contract the
@@ -1834,6 +1939,7 @@ func (self *ApiMultiClientGenerator) NewClientContext(
 		encryption.EncryptionControlUseCompanion = false
 		clientSettings.EncryptionSettings = &encryption
 	}
+	clientSettings.EncryptionSettings = self.windowClientEncryptionSettings(clientSettings.EncryptionSettings)
 	client := NewClient(ctx, args.ClientId, clientOob, clientSettings)
 	settings := self.newPlatformTransportSettings()
 	settings.TransportDelay = self.settings.TransportDelay
