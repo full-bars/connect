@@ -270,8 +270,9 @@ type DohSettings struct {
 	LocalExpiration    time.Duration
 	// MinCacheTtl floors the cache lifetime of a resolved record so very-low / zero-TTL records
 	// don't re-resolve (a full fan-out) on nearly every query. 0 disables the floor.
-	MinCacheTtl     time.Duration
-	CacheMaxEntries int
+	MinCacheTtl         time.Duration
+	CacheMaxEntries     int
+	disableStaleAnswers bool
 	// MaxConcurrentResolutions bounds in-flight resolutions (DohCache.resolveSem) so a burst
 	// or flood of distinct names cannot fan out unbounded. 0 uses a sane default.
 	MaxConcurrentResolutions int
@@ -1901,7 +1902,7 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 				hitResult = dohLookupResult{addrs: r.Addrs(), authoritative: true, blocked: r.Blocked, ttl: r.remainingTtl(now)}
 				return
 			}
-			if r.staleUsable(now) {
+			if !self.settings.disableStaleAnswers && r.staleUsable(now) {
 				// expired but inside the serve-stale bound: keep the entry (a later query may
 				// need it too) and remember its answer as the fallback for a failed resolve
 				staleAddrs = r.Addrs()

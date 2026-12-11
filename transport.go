@@ -806,6 +806,9 @@ type PlatformTransportSettings struct {
 	// identities. Nil retains the host UDP socket and physical-egress binding
 	// path. The platform transport owns and closes every returned endpoint.
 	H3PacketConnFactory func(context.Context) (net.PacketConn, error)
+	H3ProxyUDPAllowed   func() bool
+	H3ProxyUDPChanged   func() <-chan struct{}
+	H3ProxyRefused      func(string)
 	// Enables the RFC 9221 Transfer carrier only when the server accepts the
 	// same version on the authenticated control stream. A legacy peer retains
 	// the existing reliable-stream path on this same connection.
@@ -943,6 +946,7 @@ type PlatformTransportSettings struct {
 	// Nil outside package tests. Replaces plain-H3 name resolution so the
 	// family race can be driven against chosen addresses.
 	resolveH3AddrsForTest func(ctx context.Context, address string, ipFamily int) ([]*net.UDPAddr, error)
+	listenH3UDPForTest    func(string, *net.UDPAddr) (*net.UDPConn, error)
 	// Nil outside package tests. Called each time a mode runner parks on a
 	// client limit hold, right before it waits, so a test can hold the exact
 	// point after which no dial can happen until the hold changes.
@@ -1306,8 +1310,9 @@ type PlatformTransport struct {
 	h3BudgetReservation   *platformTransportBudgetReservation
 	// DNS translation and a selected outer extender draw from this bounded
 	// subdivision of h3BudgetReservation, never from unreserved process space.
-	h3NestedBudget *PlatformTransportBudget
-	h3Gate         *platformH3Gate
+	h3NestedBudget  *PlatformTransportBudget
+	h3Gate          *platformH3Gate
+	proxyH3Resolver *proxyH3Resolver
 	// h1's last dial on this network failed, which lets a dns carrier take the
 	// h3 gate from a blackholed dial (platform_h3_gate.go)
 	h1DialFailed atomic.Bool
@@ -2180,14 +2185,10 @@ func NewPlatformTransportWithTargetMode(
 			transport.targetMode = targetMode
 		}
 	}
-	if clientStrategy != nil && clientStrategy.ConnectSettings().ProxySettings != nil &&
-		clientStrategy.H3ExtenderConfig() == nil {
-		// a socks proxy carries no udp: an h3 mode would resolve the platform
-		// host on this host and open a socket of this host's, or of an
-		// endpoint factory, after a lookup outside the proxy; so no h3 mode is
-		// offered, and h1 carries the transport through the proxy. An
-		// extender-only strategy keeps h3: the extender resolves the name
-		// (net_proxy_packet_path.go)
+	if transport.usesProxyH3() {
+		transport.configureProxyH3()
+	}
+	if transport.usesProxyH3() && transport.proxyH3Resolver == nil {
 		for _, h3Mode := range []TransportMode{TransportModeH3, TransportModeH3Dns, TransportModeH3DnsPump} {
 			delete(transport.modePreferences, h3Mode)
 		}
@@ -2288,6 +2289,9 @@ func NewPlatformTransportWithTargetMode(
 	}
 	go HandleError(func() {
 		defer close(transport.done)
+		if transport.proxyH3Resolver != nil {
+			defer transport.proxyH3Resolver.close()
+		}
 		defer transport.unsubNetworkChange()
 		defer transport.unsubAlwaysUseExtenders()
 		transport.run()
@@ -2519,6 +2523,10 @@ func (self *PlatformTransport) startH3ModeGroup(modes []TransportMode, auto bool
 					continue
 				}
 			}
+			proxyChanged, ready := self.waitProxyH3UDP(self.ctx)
+			if !ready {
+				return
+			}
 			if reservation != nil && fallback != nil {
 				admitted, parked := fallback.acquire(self.ctx, reservation)
 				if parked {
@@ -2582,6 +2590,7 @@ func (self *PlatformTransport) startH3ModeGroup(modes []TransportMode, auto bool
 			}
 			preempted := false
 			heldNow := false
+			proxyRevoked := false
 			select {
 			case <-self.ctx.Done():
 			case <-groupDone:
@@ -2591,10 +2600,15 @@ func (self *PlatformTransport) startH3ModeGroup(modes []TransportMode, auto bool
 				heldNow = true
 			case <-quicHeld:
 				heldNow = true
+			case <-proxyChanged:
+				proxyRevoked = true
 			}
 			cancelGroup()
 			waitGroup.Wait()
-			if self.ctx.Err() != nil || (!preempted && !heldNow) {
+			if proxyRevoked {
+				self.proxyH3Resolver.closeIdleConnections()
+			}
+			if self.ctx.Err() != nil || (!preempted && !heldNow && !proxyRevoked) {
 				return
 			}
 			// Routes and sockets are gone before the accounting lease is

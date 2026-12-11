@@ -1399,6 +1399,9 @@ func (self *PlatformTransport) openH3PacketConn(
 	serverName string,
 	udpAddr *net.UDPAddr,
 ) (net.PacketConn, net.Addr, bool, error) {
+	if err := self.checkProxyH3Admission(); err != nil {
+		return nil, nil, false, err
+	}
 	if self.settings.H3PacketConnFactory != nil {
 		packetConn, err := self.settings.H3PacketConnFactory(ctx)
 		return packetConn, nil, false, err
@@ -1448,7 +1451,11 @@ func (self *PlatformTransport) openH3PacketConn(
 		return nil, nil, false, ErrExtenderPacketCarrierUnavailable
 	}
 	udpNetwork, wildcard := udpWildcardForFamily(udpAddrFamily(udpAddr))
-	udpConn, err := net.ListenUDP(udpNetwork, wildcard)
+	listenUDP := net.ListenUDP
+	if self.settings.listenH3UDPForTest != nil {
+		listenUDP = self.settings.listenH3UDPForTest
+	}
+	udpConn, err := listenUDP(udpNetwork, wildcard)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -2050,6 +2057,16 @@ func (self *FamilyPlatformTransportGroup) CloseAndWait(ctx context.Context) erro
 // first address of its family; a family-agnostic one keeps the strategy's
 // existing single pick.
 func (self *PlatformTransport) resolveSingleControlUDPAddr(ctx context.Context, address string) (*net.UDPAddr, error) {
+	if self.usesProxyH3() {
+		if err := self.checkProxyH3Admission(); err != nil {
+			return nil, err
+		}
+		resolved, err := self.proxyH3Resolver.resolve(ctx, address, self.ipFamily)
+		if err != nil && ctx.Err() == nil {
+			self.refuseProxyH3(proxyH3ResolverFailed)
+		}
+		return resolved, err
+	}
 	if self.pinned() {
 		udpAddrs, err := self.clientStrategy.resolveControlUDPAddrs(ctx, address, self.ipFamily)
 		if err != nil {
@@ -2205,6 +2222,9 @@ func (self *PlatformTransport) h3DialCandidatesWithResolver(
 	serverName string,
 	resolve func(context.Context, string, int) ([]*net.UDPAddr, error),
 ) ([]*net.UDPAddr, h3PacketConnWrapper, error) {
+	if err := self.checkProxyH3Admission(); err != nil {
+		return nil, nil, err
+	}
 	plain := func(_ context.Context, packetConn net.PacketConn) (net.PacketConn, error) {
 		return packetConn, nil
 	}
@@ -2308,7 +2328,7 @@ func (self *PlatformTransport) h3DialCandidatesWithResolver(
 			return udpAddrs, plain, nil
 		}
 		address := net.JoinHostPort(host, strconv.Itoa(ports[0]))
-		if self.settings.resolveH3AddrsForTest != nil {
+		if self.settings.resolveH3AddrsForTest != nil && !self.usesProxyH3() {
 			udpAddrs, err := self.settings.resolveH3AddrsForTest(ctx, address, self.ipFamily)
 			return udpAddrs, plain, err
 		}
@@ -2407,6 +2427,9 @@ func (self *PlatformTransport) dialH3(
 	slowMultiple int,
 	confirm bool,
 ) (*h3DialAttempt, error) {
+	if err := self.checkProxyH3Admission(); err != nil {
+		return nil, err
+	}
 	quicTicket, admitted := self.quicHoldAdmit(ctx, ptMode, udpAddr)
 	if !admitted {
 		return nil, errQuicHeld
