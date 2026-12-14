@@ -2889,6 +2889,13 @@ func (self *PlatformTransport) logAuthError(clientId Id, mode TransportMode, err
 	}
 }
 
+// h1DirectEligible reports whether this transport is eligible to run H3 beside
+// H1, so its H1 traffic counts in h1DirectStats for H3TxSharePercent.
+func (self *PlatformTransport) h1DirectEligible() bool {
+	return self.targetMode == TransportModeH3 ||
+		(self.targetMode == TransportModeAuto && self.modePreference(TransportModeH3) != modePreferenceNone)
+}
+
 // runH1 carries the transport on h1 until ctx ends. The main runner passes the
 // transport's own context; the h1 fallback of an h3 target passes its own,
 // which it cancels once the target carries traffic
@@ -3488,8 +3495,24 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			releaseRelayedConnection := self.holdRelayedConnection(dialRelayed)
 			releaseH1ConnectionStats := self.settings.H1ConnectionStats.connected(ws)
 			h1Progress := newH1PhysicalProgress(self.settings.ProgressObserver, clientId, ws)
+			h1Framed := false
 			if framed, ok := unobservedH1MessageConn(ws).(*FramedMessageConn); ok {
 				framed.progress = h1Progress
+				h1Framed = true
+			}
+			h1Carried := h1ModeStats.counters(h1Framed)
+			h1Direct := self.h1DirectEligible()
+			recordH1Tx := func(byteCount int) {
+				h1Carried.addTx(byteCount)
+				if h1Direct {
+					h1DirectStats.addTx(byteCount)
+				}
+			}
+			recordH1Rx := func(byteCount int) {
+				h1Carried.addRx(byteCount)
+				if h1Direct {
+					h1DirectStats.addRx(byteCount)
+				}
 			}
 			self.setRegistered(true)
 			// a move's replacement arrived at its target once its connection
@@ -3604,10 +3627,12 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					return writeMessage(message, lane)
 				}
 				writePayload := func(message []byte, lane *platformH1RetainedLane) error {
+					byteCount := len(message)
 					if err := write(message, lane); err != nil {
 						return err
 					}
 					writeCounter.Add(1)
+					recordH1Tx(byteCount)
 					return nil
 				}
 				// Writing the start or stop echo moves the writer into or out of
@@ -3627,21 +3652,22 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					pinger.wrote(time.Now())
 					return nil
 				}
-				writeSendMessage := func(message []byte, priority bool) error {
+				writeSendMessage := func(message []byte, priority bool) (int, error) {
 					lane := sendLane
 					if priority {
 						lane = priorityLane
 					}
-					if len(message) <= 16 {
-						self.log.Infof("[ts]send message must be >16 bytes (%d)\n", len(message))
+					byteCount := len(message)
+					if byteCount <= 16 {
+						self.log.Infof("[ts]send message must be >16 bytes (%d)\n", byteCount)
 						returnH1RetainedMessage(message, lane)
-						return nil
+						return 0, nil
 					}
 					if err := writeMessage(message, lane); err != nil {
-						return err
+						return 0, err
 					}
 					writeCounter.Add(1)
-					return nil
+					return byteCount, nil
 				}
 
 				writeBatchConn, _ :=
@@ -3663,20 +3689,32 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 						return true, err
 					}
 					if writeBatchConn == nil {
-						return true, writeSendMessage(firstMessage, firstPriority)
+						byteCount, writeErr := writeSendMessage(firstMessage, firstPriority)
+						if writeErr == nil && byteCount > 0 {
+							recordH1Tx(byteCount)
+						}
+						return true, writeErr
 					}
 
 					writeBatchConn.BeginWriteBatch()
 					h1Progress.beginWebSocketBatch()
 					defer h1Progress.finishWebSocketBatch()
-					if err = writeSendMessage(firstMessage, firstPriority); err != nil {
+					var batchPayloadBytes [platformWebSocketWriteBatchMaxMessages]int
+					batchPayloadCount := 0
+					firstLen := len(firstMessage)
+					firstBytes, writeErr := writeSendMessage(firstMessage, firstPriority)
+					if writeErr != nil {
 						writeBatchConn.AbortWriteBatch()
-						return true, err
+						return true, writeErr
+					}
+					if firstBytes > 0 {
+						batchPayloadBytes[batchPayloadCount] = firstBytes
+						batchPayloadCount++
 					}
 
 					sendOpen = true
 					batchMessageCount := 1
-					batchMessageByteCount := len(firstMessage)
+					batchMessageByteCount := firstLen
 					priorityMessageCount := 0
 					if firstPriority {
 						priorityMessageCount = 1
@@ -3705,12 +3743,18 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 							sendOpen = false
 							break drainReady
 						}
-						if err = writeSendMessage(message, priority); err != nil {
+						msgLen := len(message)
+						msgBytes, writeErr := writeSendMessage(message, priority)
+						if writeErr != nil {
 							writeBatchConn.AbortWriteBatch()
-							return true, err
+							return true, writeErr
+						}
+						if msgBytes > 0 {
+							batchPayloadBytes[batchPayloadCount] = msgBytes
+							batchPayloadCount++
 						}
 						batchMessageCount += 1
-						batchMessageByteCount += len(message)
+						batchMessageByteCount += msgLen
 						if priority {
 							priorityMessageCount += 1
 						} else {
@@ -3725,6 +3769,10 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 						// be recovered; the transfer sequence retains each
 						// item and retries it over the replacement route.
 						self.log.Infof("[ts]%s-> batch flush error = %s\n", clientId, err)
+					} else {
+						for _, byteCount := range batchPayloadBytes[:batchPayloadCount] {
+							recordH1Tx(byteCount)
+						}
 					}
 					return
 				}
@@ -3961,6 +4009,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 							}
 							continue
 						}
+						byteCount := len(message)
 						open, delivered := self.offerReceive(
 							handleCtx.Done(),
 							TransportModeH1,
@@ -3977,6 +4026,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 						}
 						if delivered {
 							readCounter.Add(1)
+							recordH1Rx(byteCount)
 						}
 						if delivered && self.log.V(2).Enabled() {
 							self.log.Infof("[tr]%s<-\n", clientId)
