@@ -3651,7 +3651,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					firstPriority bool,
 				) (sendOpen bool, err error) {
 					if framed, ok := unobservedH1MessageConn(ws).(*FramedMessageConn); ok {
-						return writeH1FramedReadyBatch(handleCtx, framed, send, ackPrioritySend, firstMessage, firstPriority, self.settings.WriteTimeout, func() { writeCounter.Add(1) }, self.h1RetainedBudget)
+						return writeH1FramedReadyBatch(handleCtx, framed, send, ackPrioritySend, firstMessage, firstPriority, self.settings.WriteTimeout, func(int) { writeCounter.Add(1) }, self.h1RetainedBudget)
 					}
 					// One native deadline bounds the entire ready batch.
 					if err := ws.SetWriteDeadline(time.Now().Add(self.settings.WriteTimeout)); err != nil {

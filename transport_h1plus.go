@@ -8,7 +8,7 @@ import (
 // The custom carrier drains the same ACK/ordinary lanes and limits as H1 WS,
 // then encodes their ready payloads once through Framer's shared scratch API.
 // One native write deadline bounds the whole batch.
-func writeH1FramedReadyBatch(ctx context.Context, writer *FramedMessageConn, send, prioritySend <-chan []byte, first []byte, firstPriority bool, timeout time.Duration, onSent func(), retained ...*platformH1RetainedBudget) (open bool, err error) {
+func writeH1FramedReadyBatch(ctx context.Context, writer *FramedMessageConn, send, prioritySend <-chan []byte, first []byte, firstPriority bool, timeout time.Duration, onSent func(int), retained ...*platformH1RetainedBudget) (open bool, err error) {
 	var owned [platformWebSocketWriteBatchMaxMessages][]byte
 	var priorityOwned [platformWebSocketWriteBatchMaxMessages]bool
 	owned[0] = first
@@ -74,8 +74,8 @@ func writeH1FramedReadyBatch(ctx context.Context, writer *FramedMessageConn, sen
 		return open, err
 	}
 	if onSent != nil {
-		for range n {
-			onSent()
+		for _, message := range payloads[:n] {
+			onSent(len(message))
 		}
 	}
 	return open, nil

@@ -49,7 +49,7 @@ func TestWriteH1FramedReadyBatchAckFairnessAndOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 	sent := 0
-	open, err := writeH1FramedReadyBatch(context.Background(), conn, ordinary, priority, h1PlusOwnedTestMessage(0, 64), true, time.Second, func() { sent++ })
+	open, err := writeH1FramedReadyBatch(context.Background(), conn, ordinary, priority, h1PlusOwnedTestMessage(0, 64), true, time.Second, func(int) { sent++ })
 	if err != nil || !open || sent != platformWebSocketWriteBatchMaxMessages || raw.writeCalls != 1 {
 		t.Fatalf("ready flush: open=%v err=%v sent=%d writes=%d", open, err, sent, raw.writeCalls)
 	}
@@ -102,7 +102,7 @@ func TestWriteH1FramedReadyBatchByteBoundAndReadyOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	sent := 0
-	_, err = writeH1FramedReadyBatch(context.Background(), conn, ordinary, nil, h1PlusOwnedTestMessage(0, 1200), false, time.Second, func() { sent++ })
+	_, err = writeH1FramedReadyBatch(context.Background(), conn, ordinary, nil, h1PlusOwnedTestMessage(0, 1200), false, time.Second, func(int) { sent++ })
 	if err != nil || sent != 11 || raw.writeCalls != 1 || len(ordinary) != 10 {
 		t.Fatalf("1200-byte ready batch changed12KiB threshold: sent=%d writes=%d queued=%d err=%v", sent, raw.writeCalls, len(ordinary), err)
 	}
@@ -167,7 +167,7 @@ func TestWriteH1FramedReadyBatchCancellationFailureAndClosedLane(t *testing.T) {
 				h1PlusDrainTestOwnedMessages(ordinary)
 			}
 			sent := 0
-			open, err := writeH1FramedReadyBatch(ctx, conn, ordinary, nil, first, false, time.Second, func() { sent++ })
+			open, err := writeH1FramedReadyBatch(ctx, conn, ordinary, nil, first, false, time.Second, func(int) { sent++ })
 			if !errors.Is(err, wantErr) {
 				t.Fatalf("err=%v want=%v", err, wantErr)
 			}
@@ -197,5 +197,54 @@ func TestDefaultPlatformTransportSettingsEnableH1Plus(t *testing.T) {
 	}
 	if !DefaultPlatformTransportSettingsWithMemoryTarget(mib(64)).EnableH1Plus {
 		t.Fatal("memory-targeted platform settings opted out of H1+")
+	}
+}
+
+func TestWriteH1FramedReadyBatchReportsPayloadByteCounts(t *testing.T) {
+	baseline := MessagePoolOutstandingCount()
+	ordinary := make(chan []byte, 4)
+	defer h1PlusDrainTestOwnedMessages(ordinary)
+	ordinary <- h1PlusOwnedTestMessage(1, 128)
+	ordinary <- h1PlusOwnedTestMessage(2, 16) // ignored short frame
+	ordinary <- h1PlusOwnedTestMessage(3, 300)
+
+	raw := newH1UpgradeScriptConn(nil)
+	conn, err := NewFramedMessageConn(raw, H1FramerProtocol, 1200, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []int
+	open, err := writeH1FramedReadyBatch(context.Background(), conn, ordinary, nil, h1PlusOwnedTestMessage(0, 24), false, time.Second, func(n int) {
+		got = append(got, n)
+	})
+	if err != nil || !open {
+		t.Fatalf("batch write failed: open=%v err=%v", open, err)
+	}
+	want := []int{24, 128, 300}
+	if len(got) != len(want) {
+		t.Fatalf("reported lengths = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("reported lengths = %v, want %v", got, want)
+		}
+	}
+
+	// Failed flush reports zero payloads.
+	rawErr := newH1UpgradeScriptConn(nil)
+	rawErr.writeErr = errors.New("synthetic flush error")
+	connErr, err := NewFramedMessageConn(rawErr, H1FramerProtocol, 1200, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var failedGot []int
+	_, err = writeH1FramedReadyBatch(context.Background(), connErr, nil, nil, h1PlusOwnedTestMessage(4, 64), false, time.Second, func(n int) {
+		failedGot = append(failedGot, n)
+	})
+	if err == nil || len(failedGot) != 0 {
+		t.Fatalf("failed batch: err=%v reported=%v", err, failedGot)
+	}
+	if MessagePoolOutstandingCount() != baseline {
+		t.Fatal("framed batch leaked pooled messages")
 	}
 }
