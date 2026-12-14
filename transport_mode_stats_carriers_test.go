@@ -3,6 +3,9 @@ package connect
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	quic "github.com/urnetwork/quic-go"
 )
 
 func TestTransportModeStatsH1WebSocketCarriedBytes(t *testing.T) {
@@ -323,5 +327,221 @@ func TestTransportModeStatsH1PlusCarriedBytes(t *testing.T) {
 	if after.H1FramesRx-before.H1FramesRx != 1 || after.H1BytesRx-before.H1BytesRx != wantRxBytes {
 		t.Fatalf("h1 total rx delta mismatch: frames=%d bytes=%d",
 			after.H1FramesRx-before.H1FramesRx, after.H1BytesRx-before.H1BytesRx)
+	}
+}
+
+func TestTransportModeStatsH3StreamCarriedBytes(t *testing.T) {
+	const ipVersion = 4
+	certPem, keyPem, err := selfSign(
+		[]string{testLoopbackIp(ipVersion)},
+		testLoopbackIp(ipVersion),
+		time.Minute,
+		24*time.Hour,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := tls.X509KeyPair(certPem, keyPem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(certPem) {
+		t.Fatal("could not pin fixture certificate")
+	}
+
+	const nextProto = "urnetwork-h3-stream-stats-test"
+	listener, err := quic.ListenAddrEarly(
+		testLoopbackHostPort(ipVersion, 0),
+		&tls.Config{
+			Certificates: []tls.Certificate{cert},
+			NextProtos:   []string{nextProto},
+		},
+		&quic.Config{MaxIdleTimeout: 30 * time.Second},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	framerSettings := DefaultFramerSettings(int(DefaultClientSettings().MinimumMessageLenLimit()))
+	framer := NewFramer(framerSettings)
+
+	tx1 := bytes.Repeat([]byte("g"), 61)
+	tx2 := bytes.Repeat([]byte("h"), 211)
+	rx1 := bytes.Repeat([]byte("i"), 97)
+
+	serverGot := make(chan []byte, 4)
+	serverErrors := make(chan error, 4)
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		conn, acceptErr := listener.Accept(ctx)
+		if acceptErr != nil {
+			serverErrors <- acceptErr
+			return
+		}
+		defer conn.CloseWithError(0, "test done")
+		stream, acceptErr := conn.AcceptStream(ctx)
+		if acceptErr != nil {
+			serverErrors <- acceptErr
+			return
+		}
+		authReq, readErr := framer.Read(stream)
+		if readErr != nil {
+			serverErrors <- readErr
+			return
+		}
+		writeErr := framer.Write(stream, authReq)
+		MessagePoolReturn(authReq)
+		if writeErr != nil {
+			serverErrors <- writeErr
+			return
+		}
+		if writeErr := framer.Write(stream, rx1); writeErr != nil {
+			serverErrors <- writeErr
+			return
+		}
+		for range 2 {
+			msg, rErr := framer.Read(stream)
+			if rErr != nil {
+				serverErrors <- rErr
+				return
+			}
+			serverGot <- bytes.Clone(msg)
+			MessagePoolReturn(msg)
+		}
+		<-ctx.Done()
+	}()
+
+	routeManager := NewRouteManager(ctx, "h3-stream-stats")
+	clientReceived := make(chan []byte, 4)
+	reader := routeManager.OpenMultiRouteReader(DestinationId(NewId()))
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for {
+			msg, readErr := reader.Read(ctx, time.Second)
+			if msg != nil {
+				clientReceived <- bytes.Clone(msg)
+				MessagePoolReturn(msg)
+			}
+			if readErr != nil {
+				return
+			}
+		}
+	}()
+	defer func() {
+		routeManager.CloseMultiRouteReader(reader)
+		<-readerDone
+	}()
+
+	settings := testingPlatformTransportSettings()
+	settings.H3Port = listener.Addr().(*net.UDPAddr).Port
+	settings.resolveH3AddrsForTest = testingH3LoopbackResolver(ipVersion, settings.H3Port)
+	settings.QuicTlsConfig = &tls.Config{
+		RootCAs:    roots,
+		NextProtos: []string{nextProto},
+	}
+	settings.FramerSettings = framerSettings
+	settings.EnableH3Datagrams = false
+	settings.PingTimeout = 30 * time.Second
+	sendRoutes := make(chan Route, 1)
+	settings.SendRouteObserver = func(_ Transport, route Route, connected bool) {
+		if connected {
+			select {
+			case sendRoutes <- route:
+			default:
+			}
+		}
+	}
+
+	clientId := NewId()
+	before := TransportModeStats()
+	transport := NewPlatformTransportWithTargetMode(
+		ctx,
+		NewClientStrategyWithDefaults(ctx),
+		routeManager,
+		"https://"+testLoopbackHost(ipVersion),
+		&ClientAuth{ByJwt: lateLocalJwt(t, clientId), InstanceId: NewId(), AppVersion: "testing"},
+		TransportModeH3,
+		settings,
+	)
+	defer transport.Close()
+
+	select {
+	case <-sendRoutes:
+	case sErr := <-serverErrors:
+		t.Fatal(sErr)
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for H3 stream connect: %v", ctx.Err())
+	}
+
+	if live := TransportModeStats(); live.H3Up <= before.H3Up {
+		t.Fatalf("H3Up did not rise while connected: before=%d live=%d", before.H3Up, live.H3Up)
+	}
+
+	select {
+	case got := <-clientReceived:
+		if !bytes.Equal(got, rx1) {
+			t.Fatalf("h3 stream rx mismatch: got %d bytes, want %d", len(got), len(rx1))
+		}
+	case sErr := <-serverErrors:
+		t.Fatal(sErr)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for H3 stream rx payload")
+	}
+
+	writer := routeManager.OpenMultiRouteWriter(DestinationId(NewId()))
+	defer routeManager.CloseMultiRouteWriter(writer)
+	for _, payload := range [][]byte{tx1, tx2} {
+		if err := writer.Write(ctx, MessagePoolCopy(payload), time.Second); err != nil {
+			t.Fatalf("failed to write H3 stream tx payload: %v", err)
+		}
+	}
+	for _, want := range [][]byte{tx1, tx2} {
+		select {
+		case got := <-serverGot:
+			if !bytes.Equal(got, want) {
+				t.Fatalf("server got %d bytes, want %d", len(got), len(want))
+			}
+		case sErr := <-serverErrors:
+			t.Fatal(sErr)
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for server to receive H3 stream tx payload")
+		}
+	}
+
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer closeCancel()
+	if err := transport.CloseAndWait(closeCtx); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	<-serverDone
+
+	after := TransportModeStats()
+	wantTxBytes := uint64(len(tx1) + len(tx2))
+	wantRxBytes := uint64(len(rx1))
+	if after.H3Attempts-before.H3Attempts < 1 || after.H3Connects-before.H3Connects < 1 {
+		t.Fatalf("h3 lifecycle counts did not advance: before=%+v after=%+v", before, after)
+	}
+	if after.H3Up != before.H3Up {
+		t.Fatalf("H3Up did not return to baseline after close: before=%d after=%d", before.H3Up, after.H3Up)
+	}
+	if after.H3FramesTx-before.H3FramesTx != 2 || after.H3BytesTx-before.H3BytesTx != wantTxBytes {
+		t.Fatalf("h3 stream tx delta: frames=%d bytes=%d, want frames=2 bytes=%d",
+			after.H3FramesTx-before.H3FramesTx,
+			after.H3BytesTx-before.H3BytesTx,
+			wantTxBytes)
+	}
+	if after.H3FramesRx-before.H3FramesRx != 1 || after.H3BytesRx-before.H3BytesRx != wantRxBytes {
+		t.Fatalf("h3 stream rx delta: frames=%d bytes=%d, want frames=1 bytes=%d",
+			after.H3FramesRx-before.H3FramesRx,
+			after.H3BytesRx-before.H3BytesRx,
+			wantRxBytes)
 	}
 }

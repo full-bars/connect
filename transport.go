@@ -4135,6 +4135,7 @@ func (self *PlatformTransport) runH3(
 	// the paths the QUIC hold judges are named by the platform host; an error
 	// here is the dial's own to return
 	quicServerName, _ := connectHost(self.platformUrl)
+	counters := h3CountersFor(ptMode)
 
 	for {
 		// parked until the dial's pacing (transport_refusal_hold.go)
@@ -4249,6 +4250,7 @@ func (self *PlatformTransport) runH3(
 		}
 
 		connect := func(attemptCtx context.Context) (*ConnStream, error) {
+			counters.attempts.Add(1)
 			// quicConfig := &quic.Config{
 			// 	HandshakeIdleTimeout: self.settings.QuicConnectTimeout + self.settings.QuicHandshakeTimeout,
 			// }
@@ -4578,6 +4580,9 @@ func (self *PlatformTransport) runH3(
 				hadConnection = true
 				continue
 			}
+			if ctx.Err() == nil && !attemptCanceled && !kickedDuringDial && !heldDuringDial {
+				counters.connectFailures.Add(1)
+			}
 			// a canceled dial is local teardown -- this transport or its owner
 			// shutting down mid-connect -- not a backend signal. Without this
 			// carve-out, closing a multi-client window cancels many transports
@@ -4640,6 +4645,7 @@ func (self *PlatformTransport) runH3(
 		// this connection from here, and this one takes the gate over from the
 		// connection it dialed beside, once that has closed
 		attemptConnected()
+		counters.connects.Add(1)
 		connectedTime := time.Now()
 		// this mode carrying is what lets the network hold another QUIC mode
 		// (transport_h3_path_hold.go)
@@ -4672,6 +4678,13 @@ func (self *PlatformTransport) runH3(
 
 			self.setModeAvailable(ptMode, true)
 			defer self.setModeAvailable(ptMode, false)
+			counters.up.Add(1)
+			defer func() {
+				counters.up.Add(-1)
+				if ctx.Err() == nil && !closedByHold.Load() && !self.kicked(kickGeneration) {
+					counters.drops.Add(1)
+				}
+			}()
 
 			handleCtx, handleCancel := context.WithCancel(attemptCtx)
 			defer handleCancel()
@@ -5031,6 +5044,7 @@ func (self *PlatformTransport) runH3(
 					for _, message := range messages {
 						if 0 < len(message) {
 							payloadCount += 1
+							counters.addTx(len(message))
 						}
 					}
 					writeCounter.Add(uint64(len(messages)))
@@ -5263,6 +5277,7 @@ func (self *PlatformTransport) runH3(
 				if delayH3 != nil {
 					handoffStartTime = time.Now()
 				}
+				byteCount := len(message)
 				open, delivered := self.offerReceive(
 					handleCtx.Done(),
 					ptMode,
@@ -5274,6 +5289,9 @@ func (self *PlatformTransport) runH3(
 					delayH3.NoteHandoff(reliability, time.Since(handoffStartTime))
 				}
 				if delivered {
+					if reliability == CarrierReliabilityReliable {
+						counters.addRx(byteCount)
+					}
 					if self.settings.afterH3ReceiveEnqueueForTest != nil {
 						self.settings.afterH3ReceiveEnqueueForTest(message)
 					}
