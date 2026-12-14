@@ -70,13 +70,14 @@ func writeH1FramedReadyBatch(ctx context.Context, writer *FramedMessageConn, sen
 	if err = writer.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
 		return open, err
 	}
-	if err = writer.WriteMessages(payloads[:n]); err != nil {
-		return open, err
-	}
+	written, writeErr := writer.writeMessages(payloads[:n])
 	if onSent != nil {
-		for _, message := range payloads[:n] {
+		for _, message := range payloads[:written] {
 			onSent(len(message))
 		}
+	}
+	if writeErr != nil {
+		return open, writeErr
 	}
 	return open, nil
 }

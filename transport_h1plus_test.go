@@ -17,6 +17,24 @@ func h1PlusOwnedTestMessage(label byte, size int) []byte {
 	return message
 }
 
+// h1SecondWriteFailConn fails one physical write of the framed connection
+// without writing it. The writes before it reached the wire.
+type h1SecondWriteFailConn struct {
+	*h1UpgradeScriptConn
+	failCall int
+	calls    int
+}
+
+var errH1SecondWrite = errors.New("synthetic second physical write failure")
+
+func (c *h1SecondWriteFailConn) Write(p []byte) (int, error) {
+	c.calls++
+	if c.calls == c.failCall {
+		return 0, errH1SecondWrite
+	}
+	return c.h1UpgradeScriptConn.Write(p)
+}
+
 func h1PlusDrainTestOwnedMessages(channel <-chan []byte) {
 	for {
 		select {
@@ -246,5 +264,51 @@ func TestWriteH1FramedReadyBatchReportsPayloadByteCounts(t *testing.T) {
 	}
 	if MessagePoolOutstandingCount() != baseline {
 		t.Fatal("framed batch leaked pooled messages")
+	}
+}
+
+// One WriteMessages batch can need two physical writes. When the second fails,
+// the first chunk is already on the wire: its payloads must be reported and the
+// failed chunk's must not.
+func TestWriteH1FramedReadyBatchCountsTheChunkBeforeALaterWriteFailure(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	const size = 8*DefaultMtu + 768
+	priority, ordinary := make(chan []byte, 40), make(chan []byte, 4)
+	defer h1PlusDrainTestOwnedMessages(priority)
+	defer h1PlusDrainTestOwnedMessages(ordinary)
+	for index := range 40 {
+		priority <- h1PlusOwnedTestMessage(byte(index+1), 64)
+	}
+	for index := range 4 {
+		ordinary <- h1PlusOwnedTestMessage(byte(0xa0+index), size)
+	}
+	raw := newH1UpgradeScriptConn(nil)
+	rawFail := &h1SecondWriteFailConn{h1UpgradeScriptConn: raw, failCall: 2}
+	maximum := int(DefaultClientSettings().MinimumMessageLenLimit())
+	conn, err := NewFramedMessageConn(rawFail, H1FramerProtocol, maximum, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []int
+	_, err = writeH1FramedReadyBatch(context.Background(), conn, ordinary, priority, h1PlusOwnedTestMessage(0, 64), true, time.Second, func(n int) {
+		got = append(got, n)
+	})
+	if !errors.Is(err, errH1SecondWrite) {
+		t.Fatalf("err = %v, want the second physical write failure", err)
+	}
+	if rawFail.calls != 2 || raw.writeCalls != 1 {
+		t.Fatalf("physical writes = %d, successful = %d, want 2 and 1", rawFail.calls, raw.writeCalls)
+	}
+	// The batch is 18 payloads: the first physical write carries 17 (sixteen
+	// ACKs and the first large frame) and the second only the last large frame.
+	if len(got) != 17 {
+		t.Fatalf("reported payloads = %v, want the 17 of the chunk that reached the wire", got)
+	}
+	byteCount := 0
+	for _, n := range got {
+		byteCount += n
+	}
+	if byteCount != 16*64+size {
+		t.Fatalf("reported bytes = %d, want %d", byteCount, 16*64+size)
 	}
 }

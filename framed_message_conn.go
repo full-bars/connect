@@ -250,13 +250,21 @@ func (c *FramedMessageConn) WriteMessage(kind int, message []byte) error {
 // WriteMessages validates the complete batch before output and performs one
 // payload copy into each bounded ready flush. The caller retains all inputs.
 func (c *FramedMessageConn) WriteMessages(messages [][]byte) error {
+	_, err := c.writeMessages(messages)
+	return err
+}
+
+// writeMessages writes the batch and reports how many messages the flushes that
+// completed carried. A flush that fails carries none of its messages here: the
+// flushes before it reached the wire, and their messages count.
+func (c *FramedMessageConn) writeMessages(messages [][]byte) (int, error) {
 	for _, message := range messages {
 		if c.maximum < len(message) {
-			return fmt.Errorf("framed stream message limit exceeded (%d)", c.maximum)
+			return 0, fmt.Errorf("framed stream message limit exceeded (%d)", c.maximum)
 		}
 	}
 	if len(messages) == 0 {
-		return nil
+		return 0, nil
 	}
 	if c.storage == nil {
 		c.storage = make([]byte, 16*1024)
@@ -265,6 +273,7 @@ func (c *FramedMessageConn) WriteMessages(messages [][]byte) error {
 	if c.delayWrite != nil {
 		frameOverhead += transportDelayHeaderByteCount
 	}
+	written := 0
 	for len(messages) != 0 {
 		count, bytes := 1, len(messages[0])+frameOverhead
 		for count < len(messages) && bytes <= len(c.storage)-frameOverhead && len(messages[count]) <= len(c.storage)-bytes-frameOverhead {
@@ -294,16 +303,17 @@ func (c *FramedMessageConn) WriteMessages(messages [][]byte) error {
 				c.stats.writeErrors.Add(1)
 			}
 			c.Conn.Close()
-			return err
+			return written, err
 		}
 		if c.stats != nil {
 			c.stats.flushes.Add(1)
 			c.stats.messages.Add(uint64(count))
 			c.stats.bytes.Add(uint64(bytes - frameOverhead*count))
 		}
+		written += count
 		messages = messages[count:]
 	}
-	return nil
+	return written, nil
 }
 
 func (c *FramedMessageConn) recordReadError(err error) {
