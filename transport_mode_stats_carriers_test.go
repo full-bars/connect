@@ -165,3 +165,163 @@ func TestTransportModeStatsH1WebSocketCarriedBytes(t *testing.T) {
 			after.H1FramesRx-before.H1FramesRx, after.H1BytesRx-before.H1BytesRx)
 	}
 }
+
+func TestTransportModeStatsH1PlusCarriedBytes(t *testing.T) {
+	resetH1UpgradeTestState(t)
+
+	tx1 := bytes.Repeat([]byte("d"), 53)
+	tx2 := bytes.Repeat([]byte("e"), 199)
+	rx1 := bytes.Repeat([]byte("f"), 89)
+
+	serverGot := make(chan []byte, 4)
+	serverDone := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Upgrade") != H1FramerProtocol {
+			http.Error(w, "expected h1+", http.StatusBadRequest)
+			return
+		}
+		raw, err := AcceptFramedUpgrade(w, r, H1FramerProtocol, time.Second)
+		if err != nil {
+			return
+		}
+		conn, err := NewFramedMessageConn(raw, H1FramerProtocol, 65535, nil)
+		if err != nil {
+			raw.Close()
+			return
+		}
+		defer conn.Close()
+		defer close(serverDone)
+
+		if err := conn.WriteMessage(websocket.BinaryMessage, rx1); err != nil {
+			return
+		}
+		for range 2 {
+			_, msg, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			serverGot <- bytes.Clone(msg)
+		}
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	strategySettings := DefaultClientStrategySettings()
+	strategySettings.EnableNormal = true
+	strategySettings.EnableResilient = false
+	strategy := NewClientStrategy(ctx, strategySettings)
+	defer strategy.Close()
+
+	routeManager := NewRouteManager(ctx, "h1-plus-stats")
+	clientReceived := make(chan []byte, 4)
+	receiveSub := routeManager.OpenMultiRouteReader(DestinationId(NewId()))
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for {
+			msg, err := receiveSub.Read(ctx, time.Second)
+			if msg != nil {
+				clientReceived <- bytes.Clone(msg)
+				MessagePoolReturn(msg)
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	defer func() {
+		routeManager.CloseMultiRouteReader(receiveSub)
+		<-readerDone
+	}()
+
+	settings := testingPlatformTransportSettings()
+	settings.EnableH1Plus = true
+	settings.H1Upgrade = testingH1UpgradeWithoutProbe()
+	settings.ReconnectTimeout = time.Millisecond
+
+	before := TransportModeStats()
+	transport := NewPlatformTransportWithTargetMode(
+		ctx,
+		strategy,
+		routeManager,
+		"ws"+strings.TrimPrefix(server.URL, "http"),
+		&ClientAuth{ByJwt: "testing", InstanceId: NewId()},
+		TransportModeH1,
+		settings,
+	)
+	defer transport.Close()
+
+	if !waitForCondition(5*time.Second, func() bool { return transport.IsConnected() }) {
+		t.Fatal("H1+ transport did not connect")
+	}
+
+	select {
+	case got := <-clientReceived:
+		if !bytes.Equal(got, rx1) {
+			t.Fatalf("rx payload mismatch: got %d bytes, want %d", len(got), len(rx1))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for H1+ rx payload")
+	}
+
+	sendWriter := routeManager.OpenMultiRouteWriter(DestinationId(NewId()))
+	defer routeManager.CloseMultiRouteWriter(sendWriter)
+	for _, payload := range [][]byte{tx1, tx2} {
+		if err := sendWriter.Write(ctx, MessagePoolCopy(payload), time.Second); err != nil {
+			t.Fatalf("failed to write %d-byte tx payload: %v", len(payload), err)
+		}
+	}
+	for _, want := range [][]byte{tx1, tx2} {
+		select {
+		case got := <-serverGot:
+			if !bytes.Equal(got, want) {
+				t.Fatalf("server got %d bytes, want %d", len(got), len(want))
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for server to receive H1+ tx payload")
+		}
+	}
+
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer closeCancel()
+	if err := transport.CloseAndWait(closeCtx); err != nil {
+		t.Fatal(err)
+	}
+	<-serverDone
+
+	after := TransportModeStats()
+	wantTxBytes := uint64(len(tx1) + len(tx2))
+	wantRxBytes := uint64(len(rx1))
+	if after.H1PlusFramesTx-before.H1PlusFramesTx != 2 ||
+		after.H1PlusBytesTx-before.H1PlusBytesTx != wantTxBytes {
+		t.Fatalf("h1+ tx delta: frames=%d bytes=%d, want frames=2 bytes=%d",
+			after.H1PlusFramesTx-before.H1PlusFramesTx,
+			after.H1PlusBytesTx-before.H1PlusBytesTx,
+			wantTxBytes)
+	}
+	if after.H1PlusFramesRx-before.H1PlusFramesRx != 1 ||
+		after.H1PlusBytesRx-before.H1PlusBytesRx != wantRxBytes {
+		t.Fatalf("h1+ rx delta: frames=%d bytes=%d, want frames=1 bytes=%d",
+			after.H1PlusFramesRx-before.H1PlusFramesRx,
+			after.H1PlusBytesRx-before.H1PlusBytesRx,
+			wantRxBytes)
+	}
+	if after.H1WebSocketFramesTx != before.H1WebSocketFramesTx || after.H1WebSocketFramesRx != before.H1WebSocketFramesRx {
+		t.Fatalf("h1+ traffic leaked into WebSocket: before=%+v after=%+v", before, after)
+	}
+	if after.H1FramesTx-before.H1FramesTx != 2 || after.H1BytesTx-before.H1BytesTx != wantTxBytes {
+		t.Fatalf("h1 total tx delta mismatch: frames=%d bytes=%d",
+			after.H1FramesTx-before.H1FramesTx, after.H1BytesTx-before.H1BytesTx)
+	}
+	if after.H1FramesRx-before.H1FramesRx != 1 || after.H1BytesRx-before.H1BytesRx != wantRxBytes {
+		t.Fatalf("h1 total rx delta mismatch: frames=%d bytes=%d",
+			after.H1FramesRx-before.H1FramesRx, after.H1BytesRx-before.H1BytesRx)
+	}
+}
