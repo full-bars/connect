@@ -4695,7 +4695,10 @@ func (self *PlatformTransport) runH3(
 			disconnected := counters.connected()
 			defer func() {
 				disconnected()
-				if ctx.Err() == nil && !closedByHold.Load() && !self.kicked(kickGeneration) {
+				// a takeover by a better mode or family is deliberate, not a
+				// lost connection
+				if ctx.Err() == nil && !closedByHold.Load() && !self.kicked(kickGeneration) &&
+					!errors.Is(context.Cause(attemptCtx), errH3Superseded) {
 					counters.drops.Add(1)
 				}
 			}()

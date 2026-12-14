@@ -247,6 +247,70 @@ func testPlatformH3GateLive(t *testing.T, forceFirstRegistration bool) {
 	}
 }
 
+// A connection a takeover replaced was ended deliberately, not lost: the drop
+// counter counts connections that failed, so an h3dns carrier's end for a
+// connected direct H3 must leave it alone.
+func TestPlatformH3GateTakeoverIsNotADrop(t *testing.T) {
+	old := MemoryBudget()
+	defer SetMemoryBudget(old)
+	SetMemoryBudget(mib(32))
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	port, serverErrors := newMobileMemoryQuicEcho(t, ctx, TransportModeH3Dns)
+	settings := testingDefaultPlatformTransportSettingsWithMemoryTarget(mib(20))
+	settings.AltUrl = fmt.Sprintf("https://127.0.0.1:%d", port)
+	settings.DnsPort, settings.H3Port = port, port
+	settings.DnsTlds = [][]byte{[]byte("memory.example.")}
+	settings.QuicTlsConfig = &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"memory-matrix"}} // loopback-only fixture
+	settings.ModeInitialDelay = 0
+	settings.PingTimeout = 30 * time.Second
+	settings.H3BudgetFallbackTimeout = -1
+	strategy := NewClientStrategyWithDefaults(ctx)
+	defer strategy.Close()
+	routeManager := NewRouteManager(ctx, "h3-gate-live-drop")
+	transport := NewPlatformTransportWithTargetMode(ctx, strategy, routeManager, "https://127.0.0.1",
+		&ClientAuth{ByJwt: "gate", InstanceId: NewId(), AppVersion: "test"}, TransportModeH3Dns, settings)
+	defer func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanupCancel()
+		if err := transport.CloseAndWait(cleanupCtx); err != nil {
+			t.Error(err)
+		}
+	}()
+	for !transport.IsConnected() {
+		connected := transport.ConnectedNotify()
+		if transport.IsConnected() {
+			break
+		}
+		select {
+		case <-connected:
+		case err := <-serverErrors:
+			t.Fatal(err)
+		case <-ctx.Done():
+			t.Fatal("the h3dns carrier did not connect")
+		}
+	}
+	gate := transport.h3Gate
+	dropsBefore := h3DnsCounters.drops.Load()
+	direct := waitPlatformH3GateLease(t, acquirePlatformH3GateTest(ctx, gate, TransportModeH3), "direct H3 beside the connected h3dns carrier")
+	defer direct.release()
+	taken := make(chan struct{})
+	go func() {
+		defer close(taken)
+		direct.connected()
+	}()
+	select {
+	case <-taken:
+	case <-time.After(platformH3GateTestTimeout):
+		t.Fatal("the connected better family did not end the h3dns carrier")
+	}
+	// connected returns once the h3dns runner has released the gate, after its
+	// deferred drop check
+	if got := h3DnsCounters.drops.Load(); got != dropsBefore {
+		t.Fatalf("the takeover counted as a drop: h3dns drops %d -> %d", dropsBefore, got)
+	}
+}
+
 // Waits for the original DNS dial to register. Subscribe before sampling so
 // a notification concurrent with the read cannot be missed.
 func waitGateLiveTestRegistration(

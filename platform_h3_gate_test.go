@@ -296,6 +296,61 @@ func TestPlatformH3GateEndsASupersededConnectionForABetterFamily(t *testing.T) {
 	dns.release()
 }
 
+// Both deliberate ends of a connection for a takeover, a better mode carrying
+// the transport and a better family connected beside it, cancel the lease with
+// a cause the connection can recognise, so neither reads as a drop.
+func TestPlatformH3GateTakeoverCausesAreRecognisable(t *testing.T) {
+	gate, waiting := newPlatformH3GateTest()
+	ampleBudget := gate.owner.settings.PlatformTransportBudget
+
+	// a better mode carries the transport while a better family waits. A zero
+	// budget refuses the beside claim, so the better family stays a waiter and
+	// reads the active mode change.
+	gate.owner.settings.PlatformTransportBudget = NewPlatformTransportBudget(0, 0)
+	dns := acquireFreePlatformH3Gate(t, gate, TransportModeH3Dns)
+	dns.connected()
+	directAcquired := acquirePlatformH3GateTest(t.Context(), gate, TransportModeH3)
+	waitPlatformH3GateTest(t, waiting, TransportModeH3)
+	gate.owner.setActiveMode(TransportModeH1)
+	select {
+	case <-dns.ctx.Done():
+	case <-time.After(platformH3GateTestTimeout):
+		t.Fatal("the superseded connection kept the gate from a better family")
+	}
+	if !errors.Is(context.Cause(dns.ctx), errH3Superseded) {
+		t.Fatalf("the better mode's takeover cancels with %v, want the takeover cause", context.Cause(dns.ctx))
+	}
+	dns.release()
+	waitPlatformH3GateLease(t, directAcquired, "direct H3 after the superseded connection").release()
+
+	// a better family connected beside the connection
+	gate.owner.setActiveMode(TransportModeNone)
+	gate.owner.settings.PlatformTransportBudget = ampleBudget
+	dns = acquireFreePlatformH3Gate(t, gate, TransportModeH3Dns)
+	dns.connected()
+	direct := waitPlatformH3GateLease(t, acquirePlatformH3GateTest(t.Context(), gate, TransportModeH3), "direct H3 beside the connected dns carrier")
+	directConnected := make(chan struct{})
+	go func() {
+		defer close(directConnected)
+		direct.connected()
+	}()
+	select {
+	case <-dns.ctx.Done():
+	case <-time.After(platformH3GateTestTimeout):
+		t.Fatal("the connected better family did not supersede the connection")
+	}
+	if !errors.Is(context.Cause(dns.ctx), errH3Superseded) {
+		t.Fatalf("the better family's takeover cancels with %v, want the takeover cause", context.Cause(dns.ctx))
+	}
+	dns.release()
+	select {
+	case <-directConnected:
+	case <-time.After(platformH3GateTestTimeout):
+		t.Fatal("direct H3 did not take the gate over")
+	}
+	direct.release()
+}
+
 // A lower family that loses its connection while a better one dials beside it
 // has the gate back at once, without waiting for that dial; the better dial
 // goes on, and supersedes the lower one's next dial once it connects.

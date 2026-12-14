@@ -2,6 +2,7 @@ package connect
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -86,6 +87,11 @@ func (self *platformH3Lease) stallTime() (stallTime time.Time, ok bool) {
 	}
 	return self.clock.silentSince().Add(self.stallTimeout), true
 }
+
+// errH3Superseded cancels the active connection for a deliberate takeover: a
+// better mode carries the transport, or a better family connected beside it.
+// The connection's runner tells this apart from a lost connection.
+var errH3Superseded = errors.New("h3 connection superseded")
 
 func newPlatformH3Gate(owner *PlatformTransport) *platformH3Gate {
 	return &platformH3Gate{
@@ -183,7 +189,9 @@ func (self *platformH3Gate) endSupersededConnectionLocked(mode TransportMode) ch
 	}
 	superseded, modeNotify := self.owner.standDown(self.active.mode)
 	if superseded {
-		self.active.cancel(nil)
+		// the takeover is deliberate, so the connection's runner must not
+		// count its end as a drop
+		self.active.cancel(errH3Superseded)
 		return nil
 	}
 	return modeNotify
@@ -336,7 +344,9 @@ func (self *platformH3Gate) connected(attemptCtx context.Context, lease *platfor
 			}
 			besideClaim = self.promoteLocked()
 			if self.beside == lease {
-				self.active.cancel(nil)
+				// the better family connected: the takeover is deliberate,
+				// not a drop
+				self.active.cancel(errH3Superseded)
 				notify = self.notify
 			}
 		}()

@@ -194,7 +194,8 @@ type TransportModeStatsSnapshot struct {
 	H3Attempts        uint64
 	H3Connects        uint64
 	H3ConnectFailures uint64
-	// H3Drops counts H3 connections that ended after they were up.
+	// H3Drops counts H3 connections that ended after they were up, other than
+	// one a better mode or family deliberately took over.
 	H3Drops uint64
 	// H3Up is the number of H3 connections up now.
 	H3Up int64
