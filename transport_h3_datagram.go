@@ -408,6 +408,7 @@ type H3DatagramStats struct {
 	hybridStreamQueueWaitCount           atomic.Uint64
 	hybridStreamQueueWaitDuration        atomic.Uint64
 	hybridStreamQueueOversizeCount       atomic.Uint64
+	mirror                               *H3DatagramStats
 }
 
 // Snapshot returns counters from all connection generations sharing this
@@ -462,6 +463,53 @@ func (self *H3DatagramStats) RecordStreamSent(messageByteCount int) {
 	}
 	self.streamSentMessageCount.Add(1)
 	self.streamSentMessageByteCount.Add(uint64(messageByteCount))
+	if self.mirror != nil {
+		self.mirror.RecordStreamSent(messageByteCount)
+	}
+}
+
+func (self *H3DatagramStats) addSentMessage(byteCount int) {
+	self.sentMessageCount.Add(1)
+	self.sentMessageByteCount.Add(uint64(byteCount))
+	if self.mirror != nil {
+		self.mirror.addSentMessage(byteCount)
+	}
+}
+
+func (self *H3DatagramStats) addSendError() {
+	self.sendErrorCount.Add(1)
+	if self.mirror != nil {
+		self.mirror.addSendError()
+	}
+}
+
+func (self *H3DatagramStats) addReceivedMessage(byteCount int) {
+	self.receivedMessageCount.Add(1)
+	self.receivedMessageByteCount.Add(uint64(byteCount))
+	if self.mirror != nil {
+		self.mirror.addReceivedMessage(byteCount)
+	}
+}
+
+func (self *H3DatagramStats) addMalformedFragment() {
+	self.malformedFragmentCount.Add(1)
+	if self.mirror != nil {
+		self.mirror.addMalformedFragment()
+	}
+}
+
+func (self *H3DatagramStats) addDuplicateFragment() {
+	self.duplicateFragmentCount.Add(1)
+	if self.mirror != nil {
+		self.mirror.addDuplicateFragment()
+	}
+}
+
+func (self *H3DatagramStats) addChecksumFailure() {
+	self.checksumFailureCount.Add(1)
+	if self.mirror != nil {
+		self.mirror.addChecksumFailure()
+	}
 }
 
 func (self *H3DatagramStats) RecordStreamReceived(messageByteCount int) {
@@ -759,8 +807,7 @@ func (self *H3DatagramFragmenter) send(
 		self.stats.sentFragmentCount.Add(1)
 		self.stats.sentByteCount.Add(uint64(len(datagram)))
 	}
-	self.stats.sentMessageCount.Add(1)
-	self.stats.sentMessageByteCount.Add(uint64(len(message)))
+	self.stats.addSentMessage(len(message))
 	return fragmentCount, nil
 }
 
@@ -781,7 +828,7 @@ func (self *H3DatagramFragmenter) Send(
 ) (fragmentCount int, err error) {
 	fragmentCount, err = self.send(message, nil, maxDatagramByteCount, send)
 	if err != nil {
-		self.stats.sendErrorCount.Add(1)
+		self.stats.addSendError()
 	}
 	return fragmentCount, err
 }
@@ -855,7 +902,7 @@ func (self *H3DatagramFragmenter) sendHybrid(
 	if !errors.As(err, &tooLargeErr) ||
 		int(tooLargeErr.MaxDatagramPayloadSize) <= H3DatagramHeaderByteCount ||
 		maxDatagramByteCount <= int(tooLargeErr.MaxDatagramPayloadSize) {
-		self.stats.sendErrorCount.Add(1)
+		self.stats.addSendError()
 		return false, nextMaxDatagramByteCount, 0, err
 	}
 	nextMaxDatagramByteCount = int(tooLargeErr.MaxDatagramPayloadSize)
@@ -871,7 +918,7 @@ func (self *H3DatagramFragmenter) sendHybrid(
 		return true, nextMaxDatagramByteCount, 0, nil
 	}
 	if err != nil {
-		self.stats.sendErrorCount.Add(1)
+		self.stats.addSendError()
 		return false, nextMaxDatagramByteCount, 0, err
 	}
 	return false, nextMaxDatagramByteCount, fragmentCount, nil
@@ -1053,7 +1100,7 @@ func (self *H3DatagramReassembler) accept(datagram []byte, now time.Time, header
 	if len(datagram) <= H3DatagramHeaderByteCount ||
 		!bytes.Equal(datagram[0:3], h3DatagramMagic[:]) ||
 		datagram[3] != byte(H3DatagramProtocolVersion) {
-		self.stats.malformedFragmentCount.Add(1)
+		self.stats.addMalformedFragment()
 		return nil
 	}
 
@@ -1070,7 +1117,7 @@ func (self *H3DatagramReassembler) accept(datagram []byte, now time.Time, header
 		fragmentCount < 1 || self.settings.MaxFragmentCount < fragmentCount ||
 		fragmentCount <= fragmentIndex || offset < 0 || totalByteCount <= offset ||
 		totalByteCount-offset < len(payload) {
-		self.stats.malformedFragmentCount.Add(1)
+		self.stats.addMalformedFragment()
 		return nil
 	}
 	// Offsets cover the header, then the message. A fragment's leading bytes
@@ -1186,15 +1233,15 @@ func (self *H3DatagramReassembler) accept(datagram []byte, now time.Time, header
 			return nil
 		}
 		if duplicate {
-			self.stats.duplicateFragmentCount.Add(1)
+			self.stats.addDuplicateFragment()
 			return nil
 		}
 		if malformed {
-			self.stats.malformedFragmentCount.Add(1)
+			self.stats.addMalformedFragment()
 			return nil
 		}
 		if checksumFailure {
-			self.stats.checksumFailureCount.Add(1)
+			self.stats.addChecksumFailure()
 			return nil
 		}
 		if limitRefusal {
@@ -1202,8 +1249,7 @@ func (self *H3DatagramReassembler) accept(datagram []byte, now time.Time, header
 			return nil
 		}
 		if message != nil {
-			self.stats.receivedMessageCount.Add(1)
-			self.stats.receivedMessageByteCount.Add(uint64(len(message)))
+			self.stats.addReceivedMessage(len(message))
 			return message
 		}
 		if !needsPendingMessage {
@@ -1258,7 +1304,7 @@ func (self *H3DatagramReassembler) accept(datagram []byte, now time.Time, header
 				return nil
 			}
 			if candidateDuplicate {
-				self.stats.duplicateFragmentCount.Add(1)
+				self.stats.addDuplicateFragment()
 				return nil
 			}
 			if candidateLimitRefusal {

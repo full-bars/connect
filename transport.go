@@ -2081,7 +2081,7 @@ func NewPlatformTransportWithTargetMode(
 	}
 	h3DatagramStats := settings.H3DatagramStats
 	if h3DatagramStats == nil {
-		h3DatagramStats = &H3DatagramStats{}
+		h3DatagramStats = &H3DatagramStats{mirror: processH3DatagramStats()}
 	}
 	transport := &PlatformTransport{
 		ctx:    cancelCtx,
@@ -4251,6 +4251,9 @@ func (self *PlatformTransport) runH3(
 
 		connect := func(attemptCtx context.Context) (*ConnStream, error) {
 			counters.attempts.Add(1)
+			if self.settings.EnableH3Datagrams {
+				h3DatagramOffered.Add(1)
+			}
 			// quicConfig := &quic.Config{
 			// 	HandshakeIdleTimeout: self.settings.QuicConnectTimeout + self.settings.QuicHandshakeTimeout,
 			// }
@@ -4429,6 +4432,9 @@ func (self *PlatformTransport) runH3(
 				)
 				if responseErr != nil {
 					return nil, responseErr
+				}
+				if useH3Datagrams {
+					h3DatagramAccepted.Add(1)
 				}
 				useTransportDelay, responseErr = negotiateTransportDelayH3AuthResponse(
 					authMessage,
@@ -5246,6 +5252,7 @@ func (self *PlatformTransport) runH3(
 									return
 								}
 								if !useStream {
+									counters.addTx(len(message))
 									if self.settings.H3SendLaneObserver != nil {
 										self.settings.H3SendLaneObserver(message, true)
 									}
@@ -5288,10 +5295,11 @@ func (self *PlatformTransport) runH3(
 				if delayH3 != nil {
 					delayH3.NoteHandoff(reliability, time.Since(handoffStartTime))
 				}
+				if !delivered && open && reliability == CarrierReliabilityUnreliable {
+					h3DatagramDrops.Add(1)
+				}
 				if delivered {
-					if reliability == CarrierReliabilityReliable {
-						counters.addRx(byteCount)
-					}
+					counters.addRx(byteCount)
 					if self.settings.afterH3ReceiveEnqueueForTest != nil {
 						self.settings.afterH3ReceiveEnqueueForTest(message)
 					}
