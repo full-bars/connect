@@ -3264,7 +3264,10 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			if rateLimited {
 				self.noteH1DialDue(h1DialGeneration, time.Now().Add(retryDelay))
 			}
-			switch self.waitDial(ctx, afterDelay(retryDelay), kickGeneration) {
+			finishRetry := self.settings.H1ConnectionStats.trackRetry(retryDelay)
+			waitResult := self.waitDial(ctx, afterDelay(retryDelay), kickGeneration)
+			finishRetry()
+			switch waitResult {
 			case dialWaitClosed:
 				return
 			case dialWaitKicked:
@@ -4588,6 +4591,7 @@ func (self *PlatformTransport) runH3(
 			}
 			if ctx.Err() == nil && !attemptCanceled && !kickedDuringDial && !heldDuringDial {
 				counters.connectFailures.Add(1)
+				counters.noteError(err)
 			}
 			// a canceled dial is local teardown -- this transport or its owner
 			// shutting down mid-connect -- not a backend signal. Without this
@@ -4620,7 +4624,11 @@ func (self *PlatformTransport) runH3(
 			if platformDialRefused(err) || refusal != 0 {
 				runner.set(platformRunnerRefused)
 			}
-			switch self.waitDial(ctx, self.dialRetryAfter(reconnect, err), kickGeneration) {
+			retryDelay := self.dialRetryDelay(reconnect, err)
+			finishRetry := counters.trackRetry(retryDelay)
+			waitResult := self.waitDial(ctx, afterDelay(retryDelay), kickGeneration)
+			finishRetry()
+			switch waitResult {
 			case dialWaitClosed:
 				return
 			case dialWaitKicked:
@@ -4684,9 +4692,9 @@ func (self *PlatformTransport) runH3(
 
 			self.setModeAvailable(ptMode, true)
 			defer self.setModeAvailable(ptMode, false)
-			counters.up.Add(1)
+			disconnected := counters.connected()
 			defer func() {
-				counters.up.Add(-1)
+				disconnected()
 				if ctx.Err() == nil && !closedByHold.Load() && !self.kicked(kickGeneration) {
 					counters.drops.Add(1)
 				}

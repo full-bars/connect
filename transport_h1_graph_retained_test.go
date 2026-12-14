@@ -153,11 +153,12 @@ func TestPlatformH1GraphRetainedReceiveFitsAdmission(t *testing.T) {
 					default:
 						t.Fatal("actual constructor did not finish its synthetic upgrade")
 					}
-					expectedConnections := H1ConnectionStatsSnapshot{WebSocketConnectionCount: 1}
+					wantWs, wantPlus := int64(1), int64(0)
 					if plus {
-						expectedConnections = H1ConnectionStatsSnapshot{H1PlusConnectionCount: 1}
+						wantWs, wantPlus = 0, 1
 					}
-					if !transport.IsConnected() || settings.H1ConnectionStats.Snapshot() != expectedConnections {
+					gotConns := settings.H1ConnectionStats.Snapshot()
+					if !transport.IsConnected() || gotConns.WebSocketConnectionCount != wantWs || gotConns.H1PlusConnectionCount != wantPlus {
 						t.Fatal("actual constructor did not publish the requested carrier")
 					}
 					receive := func() Route {

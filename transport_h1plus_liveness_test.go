@@ -361,12 +361,13 @@ func newH1LivenessFixtureWithRoutes(t *testing.T, pausePeer bool, writeTimeout t
 // Readiness is checked at both the live carrier and actual route publication.
 func (self *h1LivenessFixture) assertConnected(t *testing.T) {
 	t.Helper()
-	connectionStats := H1ConnectionStatsSnapshot{H1PlusConnectionCount: 1}
+	wantWs, wantPlus := int64(0), int64(1)
 	if self.webSocket {
-		connectionStats = H1ConnectionStatsSnapshot{WebSocketConnectionCount: 1}
+		wantWs, wantPlus = 1, 0
 	}
+	got := self.connectionStats.Snapshot()
 	if !self.transport.IsConnected() || !self.routes.HasActiveTransport() ||
-		self.connectionStats.Snapshot() != connectionStats ||
+		got.WebSocketConnectionCount != wantWs || got.H1PlusConnectionCount != wantPlus ||
 		self.registered.Load() != 1 || self.withdrawn.Load() != 0 {
 		t.Fatal("healthy H1+ carrier was not registered exactly once")
 	}
@@ -375,8 +376,9 @@ func (self *h1LivenessFixture) assertConnected(t *testing.T) {
 // Terminal lifecycle must retire routes and close the socket, not just log.
 func (self *h1LivenessFixture) assertWithdrawn(t *testing.T) {
 	t.Helper()
+	got := self.connectionStats.Snapshot()
 	if self.transport.IsConnected() || self.routes.HasActiveTransport() ||
-		self.connectionStats.Snapshot() != (H1ConnectionStatsSnapshot{}) || self.withdrawn.Load() != 1 {
+		got.WebSocketConnectionCount != 0 || got.H1PlusConnectionCount != 0 || self.withdrawn.Load() != 1 {
 		t.Error("failed H1+ carrier retained an active route or connection statistic")
 	}
 	select {

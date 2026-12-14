@@ -93,7 +93,7 @@ func TestPlatformTransportH1ConnectionStatsNegotiationAndFallback(t *testing.T) 
 			if !waitForCondition(5*time.Second, func() bool { return transport.IsConnected() }) {
 				t.Fatal("custom connection did not register its routes")
 			}
-			if got := stats.Snapshot(); got != (H1ConnectionStatsSnapshot{H1PlusConnectionCount: 1}) {
+			if got := stats.Snapshot(); got.WebSocketConnectionCount != 0 || got.H1PlusConnectionCount != 1 || got.H1PlusOldest.IsZero() {
 				t.Fatalf("custom connection stats: %+v", got)
 			}
 			rejectCustom.Store(true)
@@ -103,7 +103,8 @@ func TestPlatformTransportH1ConnectionStatsNegotiationAndFallback(t *testing.T) 
 				t.Fatal("fallback did not select a WebSocket")
 			}
 			if !waitForCondition(5*time.Second, func() bool {
-				return stats.Snapshot() == (H1ConnectionStatsSnapshot{WebSocketConnectionCount: 1})
+				got := stats.Snapshot()
+				return got.WebSocketConnectionCount == 1 && got.H1PlusConnectionCount == 0 && !got.WebSocketOldest.IsZero() && got.H1PlusOldest.IsZero()
 			}) {
 				t.Fatalf("fallback left stale H1+ activity: %+v", stats.Snapshot())
 			}
@@ -128,11 +129,11 @@ func TestH1ConnectionStatsMixedWindowAndSharedGenerations(t *testing.T) {
 	closePlain := stats.connected(&websocket.Conn{})
 	closeFirst := stats.connected(framed)
 	closeReplacement := stats.connected(framed)
-	if got := stats.Snapshot(); got != (H1ConnectionStatsSnapshot{WebSocketConnectionCount: 1, H1PlusConnectionCount: 2}) {
+	if got := stats.Snapshot(); got.WebSocketConnectionCount != 1 || got.H1PlusConnectionCount != 2 || got.WebSocketOldest.IsZero() || got.H1PlusOldest.IsZero() {
 		t.Fatal(got)
 	}
 	closeFirst()
-	if got := stats.Snapshot(); got != (H1ConnectionStatsSnapshot{WebSocketConnectionCount: 1, H1PlusConnectionCount: 1}) {
+	if got := stats.Snapshot(); got.WebSocketConnectionCount != 1 || got.H1PlusConnectionCount != 1 || got.WebSocketOldest.IsZero() || got.H1PlusOldest.IsZero() {
 		t.Fatal(got)
 	}
 	closeReplacement()
