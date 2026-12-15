@@ -371,4 +371,3 @@ func TestExtenderActivateCarrierRefusalKeepsGoValuesAndJson(t *testing.T) {
 		}
 	}
 }
-

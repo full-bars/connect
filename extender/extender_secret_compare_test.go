@@ -91,4 +91,3 @@ func TestAllowedSecretRefusesPartialSignatures(t *testing.T) {
 		}
 	}
 }
-
