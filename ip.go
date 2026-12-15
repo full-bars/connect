@@ -3301,14 +3301,7 @@ func (self *UdpBuffer[BufferId]) udpSend(
 					defer self.mutex.Unlock()
 					sequence.Close()
 					// clean up
-					if sequence == self.sequences[bufferId] {
-						delete(self.sequences, bufferId)
-						sourceSequences := self.sourceSequences[sequence.source]
-						delete(sourceSequences, bufferId)
-						if 0 == len(sourceSequences) {
-							delete(self.sourceSequences, sequence.source)
-						}
-					}
+					self.removeSequenceWithLock(bufferId, sequence)
 					sequence.detachMemoryIndex()
 				}()
 				sequence.Run()
@@ -3346,16 +3339,25 @@ func (self *UdpBuffer[BufferId]) udpSend(
 		accepted = success
 		return success, nil
 	} else if sequence == createdSequence {
-		// the flow this datagram opened has closed; drop the datagram
+		// the flow this datagram opened has closed; retire it and drop the datagram
+		self.mutex.Lock()
+		self.removeSequenceWithLock(bufferId, sequence)
+		self.mutex.Unlock()
 		return false, err
 	} else {
-		// sequence closed
-		sequence = initSequence(sequence)
-		if sequence == nil {
+		// sequence closed, retry against a fresh one
+		retrySequence := initSequence(sequence)
+		if retrySequence == nil {
 			return false, nil
 		}
 		var err error
-		accepted, err = sequence.send(sendItem, timeout)
+		accepted, err = retrySequence.send(sendItem, timeout)
+		if err != nil && retrySequence == createdSequence {
+			// the replacement flow this retry opened has closed too; retire it
+			self.mutex.Lock()
+			self.removeSequenceWithLock(bufferId, retrySequence)
+			self.mutex.Unlock()
+		}
 		return accepted, err
 	}
 }
