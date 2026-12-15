@@ -209,6 +209,26 @@ class SpecTest(unittest.TestCase):
         defaults = settings["get"]["responses"]["200"]["content"]["application/json"]["examples"]["defaults"]["value"]
         self.assertEqual([], defaults["charging"])
 
+    def test_gamma_purchases_document_outcome_unknown_after_a_lost_commit(self):
+        # server controller/gamma_controller.go gammaPurchaseStart.issue: a
+        # purchase whose commit reply was lost reads whether it committed, and
+        # answers idempotency_outcome_unknown itself, with a key or without
+        # one, when it cannot
+        paths = self.spec["paths"]
+        for path in ("/pay/gamma/intent", "/pay/gift/gamma-intent"):
+            with self.subTest(path=path):
+                post = paths[path]["post"]
+                description = " ".join(post["description"].split())
+                self.assertIn("the request reads whether", description)
+                self.assertIn("409 `idempotency_outcome_unknown`", description)
+                self.assertIn("with a key or without one", description)
+                self.assertEqual(
+                    "#/components/responses/IdempotencyConflict",
+                    post["responses"]["409"]["$ref"],
+                )
+        key = " ".join(self.spec["components"]["parameters"]["IdempotencyKey"]["description"].split())
+        self.assertIn("answers it only when the database's reply to its own commit was lost", key)
+
     def test_sn_artifact_documents_the_final_404(self):
         # server api/handlers/sn_handlers.go SnArtifact: a hash the store holds
         # no payout artifact under is 404, not 502. The v1 carry sweep's root
@@ -233,6 +253,31 @@ class SpecTest(unittest.TestCase):
         self.assertIn("renews the caller's own session", description)
         self.assertIn("leaves the code unused", description)
         self.assertIn("never refused here", description)
+
+    def test_adopt_routes_take_the_adopt_secret(self):
+        # server model/device_association_model.go: adopt-status, like
+        # confirm-adopt and remove-adopt-code, answers only with the
+        # adopt_secret create-adopt-code returned; a missing or wrong one
+        # gets "Invalid adopt code."
+        schemas = self.spec["components"]["schemas"]
+        for name in (
+            "DeviceAdoptStatusArgs",
+            "DeviceConfirmAdoptArgs",
+            "DeviceRemoveAdoptCodeArgs",
+        ):
+            with self.subTest(schema=name):
+                args = schemas[name]
+                self.assertIn("adopt_code", args["required"])
+                self.assertIn("adopt_secret", args["required"])
+                self.assertEqual("string", args["properties"]["adopt_secret"]["type"])
+        status = self.spec["paths"]["/device/adopt-status"]["post"]
+        self.assertEqual(
+            "#/components/schemas/DeviceAdoptStatusArgs",
+            status["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        )
+        description = " ".join(status["description"].split())
+        self.assertIn("adopt_secret", description)
+        self.assertIn('"Invalid adopt code."', description)
 
     def test_hosted_proxy_residential_lock_and_strict_mode(self):
         # server model/proxy_exit_class_model.go and the unique-exit strict
@@ -370,6 +415,72 @@ class SpecTest(unittest.TestCase):
         for claim in ("offline for more than 120 seconds", "at once"):
             self.assertNotIn(claim, replace)
 
+    def test_strict_held_exit_keeps_its_slot_for_a_day(self):
+        # server 5c05bf51a (model proxyExitSlotCountsSql,
+        # UniqueExitSettings.StrictHeldReserve, owner decision 2026-12-13): a
+        # strict proxy's held exit that its device had confirmed counts toward
+        # its provider's 3 slots for 24 hours from when it went down
+        # (failing_since), so other networks' draws cannot fill the provider
+        # and the same address can reopen. Past the day it takes no slot, and
+        # it reopens only if its address answers while the provider has a slot
+        # free. Before, a held exit took no slot, and the text did not say.
+        schemas = self.spec["components"]["schemas"]
+        proxy_config = schemas["AuthNetworkClientArgs"]["properties"]["proxy_config"]["properties"]
+
+        def description(node):
+            return " ".join(node["description"].split())
+
+        state = description(schemas["ProxyExit"]["properties"]["state"])
+        self.assertIn(
+            "While a `strict` proxy's confirmed exit is down, the proxy keeps "
+            "its slot on that exit (a provider serves at most 3 unique-exit "
+            "proxies) for up to 24 hours from when the exit was marked "
+            "failing, so no other proxy can take the slot and the same IP can "
+            "reopen. After that the slot is released: the proxy goes back to "
+            "`assigned` only if the exit still has a slot free when it answers "
+            "again.",
+            state,
+        )
+        replace = description(proxy_config["unique_exit_replace"])
+        self.assertIn(
+            "While its confirmed exit is down, the proxy keeps its slot on that "
+            "exit for up to 24 hours from when it went down, so no other proxy "
+            "can take the slot and the same IP can start again. After that the "
+            "slot is released, and the proxy starts again only if the exit "
+            "still has a slot free.",
+            replace,
+        )
+        # the slot count the text names is the provider cap unique_exit states
+        self.assertIn(
+            "Each provider serves at most 3 unique-exit proxies across all networks",
+            description(proxy_config["unique_exit"]),
+        )
+
+    def test_unlocked_unique_exits_prefer_non_residential_exits(self):
+        # server 338de64a0 (model drawUniqueExitCandidates, owner decision
+        # 2026-12-13): a unique exit drawn without exit_class, a hosted
+        # proxy's or a device's own, takes the exits the residential lock
+        # admits last, and a residential one only when too few others
+        # qualify. Before, the text said only that any exit was allowed.
+        schemas = self.spec["components"]["schemas"]
+        proxy_config = schemas["AuthNetworkClientArgs"]["properties"]["proxy_config"]["properties"]
+
+        def description(node):
+            return " ".join(node["description"].split())
+
+        self.assertIn(
+            "Absent allows any exit, but a `unique_exit` proxy then prefers "
+            "exits that are not residential and takes a residential one only "
+            "when no other exit is available.",
+            description(proxy_config["exit_class"]),
+        )
+        self.assertIn(
+            "Absent, the exit is drawn from providers that are not residential "
+            "first, and is a residential one only when no other exit is "
+            "available.",
+            description(schemas["ClientExitArgs"]["properties"]["exit_class"]),
+        )
+
     def test_find_providers2_refuses_exit_class_as_auth_client_does(self):
         # server api/handlers findProviders2WithExitClassGate and
         # model.FindProviders2ExitClassRefusal: a caller not on UR Pro gets a
@@ -447,6 +558,64 @@ class SpecTest(unittest.TestCase):
             "it answers every request from modern providers only",
             description(self.spec["paths"]["/network/find-provider-locations"]["post"]),
         )
+
+    def test_verify_evidence_indexes_need_sign_in(self):
+        # server api/handlers/verify_handlers.go: the operator's monitor or an
+        # admitted validator; originals for the monitor only
+        paths = self.spec["paths"]
+        schemes = self.spec["components"]["securitySchemes"]
+        self.assertEqual("X-UR-Validator-Class", schemes["ValidatorClass"]["name"])
+        self.assertEqual("header", schemes["ValidatorClass"]["in"])
+        for path in ("/verify/stats", "/verify/proofs"):
+            with self.subTest(path=path):
+                operation = paths[path]["get"]
+                self.assertEqual(
+                    [{"OperatorSecret": []}, {"BearerAuth": [], "ValidatorClass": []}],
+                    operation["security"],
+                )
+                self.assertIn("401", operation["responses"])
+        proofs = paths["/verify/proofs"]["get"]
+        self.assertIn("403", proofs["responses"])
+        self.assertIn("originals", [parameter["name"] for parameter in proofs["parameters"]])
+
+    def test_wallet_histories_need_sign_in(self):
+        # server api/handlers/sn_wallet_history_readers.go: the operator's
+        # monitor or an admitted validator (owner decision 53, 2026-12-12)
+        paths = self.spec["paths"]
+        for path in (
+            "/sn/wallet/consent/history",
+            "/sn/wallet/network-consent/history",
+            "/sn/wallet/hotkey-consent/history",
+            "/sn/wallet/hotkey-delegation/history",
+        ):
+            with self.subTest(path=path):
+                operation = paths[path]["post"]
+                self.assertEqual(
+                    [{"OperatorSecret": []}, {"BearerAuth": [], "ValidatorClass": []}],
+                    operation["security"],
+                )
+                self.assertIn("401", operation["responses"])
+                self.assertIn("503", operation["responses"])
+                self.assertIn("private, no-store", " ".join(operation["description"].split()))
+                self.assertNotIn("no authentication", operation["description"].lower())
+
+    def test_attempt_artifact_reads_sign_in(self):
+        # server api/handlers/sn_attempt_artifact_readers.go: the operator's
+        # monitor or an admitted validator once st.yml closes the reads
+        # (owner decision 51, 2026-12-12)
+        operations = self.spec["paths"]["/sn/attempt-artifact"]
+        for method in ("get", "head"):
+            with self.subTest(method=method):
+                operation = operations[method]
+                self.assertEqual(
+                    [{"OperatorSecret": []}, {"BearerAuth": [], "ValidatorClass": []}],
+                    operation["security"],
+                )
+                self.assertIn("401", operation["responses"])
+                description = " ".join(operation["description"].split())
+                self.assertIn("private, no-store", " ".join(operations["get"]["description"].split()))
+                self.assertIn("attempt_artifact_reads", " ".join(operations["get"]["description"].split()))
+                self.assertNotIn("public, immutable", description)
 
     def test_local_references_resolve(self):
         def visit(value):

@@ -17,7 +17,9 @@ package connect
 //   - no provider is blamed or cooled off when the device's own carrier
 //     registered late (TestCellularLateCarrierBlamesNoProvider);
 //   - after a handover the OS reports, the flow is back within a bound
-//     (TestCellularHandoverRecoversWithinItsBudget);
+//     (TestCellularHandoverRecoversWithinItsBudget), and so is a provider's
+//     Pack the outage lost, though too few Packs follow it to prove the gap
+//     (TestCellularHandoverRecoversAProviderPackTheOutageLost);
 //   - a radio that slept wakes without a verdict against any exit
 //     (TestCellularSleepingRadioWakesWithoutAVerdict);
 //   - time to connect and to the first byte stay within their budgets
@@ -41,15 +43,21 @@ package connect
 // fix: see the pending section at the end of this file.
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 )
 
 // The seeds every case runs, each a different draw of the same link. Fixed,
-// so each run of the suite meets exactly the losses of the one before it.
+// and a seed's draws are keyed by what each packet is and the train it leaves
+// in, so every run of a case meets the same losses for the same packets in the
+// same trains, in whatever order the bubble's goroutines run
+// (cellular_link_model_test.go, Determinism).
 var cellularSeeds = []uint64{1, 2}
 
 // The app windows' exit timers (sdk app_window_exit_timers.go): connect's
@@ -374,6 +382,156 @@ func TestCellularHandoverRecoversWithinItsBudget(t *testing.T) {
 	}
 }
 
+// The provider's writes of the Packs that carry payload, each passed on to
+// the source client unchanged and in order: when the provider wrote the Pack,
+// and when it wrote each resend of it. Safe for concurrent use.
+type cellularProviderWrites struct {
+	payload []byte
+
+	stateLock sync.Mutex
+	writes    []time.Time
+	// closes and is replaced at every write
+	changed chan struct{}
+}
+
+func newCellularProviderWrites(payload []byte) *cellularProviderWrites {
+	return &cellularProviderWrites{
+		payload: payload,
+		changed: make(chan struct{}),
+	}
+}
+
+// Implements reraceProviderRelay.
+func (self *cellularProviderWrites) relay(ctx context.Context, provider <-chan []byte, source chan<- []byte) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case frame := <-provider:
+			if bytes.Contains(frame, self.payload) {
+				func() {
+					self.stateLock.Lock()
+					defer self.stateLock.Unlock()
+					self.writes = append(self.writes, time.Now())
+					close(self.changed)
+					self.changed = make(chan struct{})
+				}()
+			}
+			select {
+			case <-ctx.Done():
+				MessagePoolReturn(frame)
+				return
+			case source <- frame:
+			}
+		}
+	}
+}
+
+// The writes so far, and a channel that closes at the next one.
+func (self *cellularProviderWrites) snapshot() ([]time.Time, <-chan struct{}) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return slices.Clone(self.writes), self.changed
+}
+
+// A handover loses a Pack the provider wrote toward the device, and every
+// resend of it until the carriers are back, each resend a doubled wait after
+// the last. The app's next segment is then answered with one Pack, too few
+// later Packs to prove the gap by Transfer's three later deliveries
+// (SendBufferSettings.SelectiveAckGapThreshold). The lost packet, and the
+// answer behind it, still reach the app within the handover's recovery budget
+// once the carriers are back: the device's network change tells the provider
+// that it wrote the Pack toward the device's old path, so one later delivery
+// proves the Pack lost (SendBufferSettings.PeerNetworkChangeGapThreshold).
+// Before, the Pack waited out the provider's next resend, and the outage here
+// ends just after a resend whose next is at least the budget away, or the
+// longest resend interval away, the worst phase a handover can meet. The
+// providers stand for other devices, so none of them hears the device's
+// network change itself. The link draws no random loss, so the outage makes
+// the only hole and every run meets the same exchange.
+func TestCellularHandoverRecoversAProviderPackTheOutageLost(t *testing.T) {
+	for _, base := range cellularProfiles() {
+		profile := base.withoutRandomLoss()
+		for _, seed := range cellularSeeds {
+			GetMessagePoolAggregateStats()
+			synctest.Test(t, func(t *testing.T) {
+				payload := []byte("written into the outage")
+				writes := newCellularProviderWrites(payload)
+				specs := cellularThreeExits()
+				for i := range specs {
+					specs[i].providerSettings = func(settings *ClientSettings) {
+						settings.SkipNetworkQualityListener = true
+					}
+				}
+				specs[0].providerRelay = writes
+				harness, link := newCellularWindowHarness(t, profile, seed, specs, cellularAppWindowSettings(3))
+				t.Cleanup(func() { link.setRoutesDown(false) })
+				before := linkOutageTestChannels(harness)
+				tcp, a, _ := cellularFlowOnA(t, harness, profile, 44005)
+				// the acknowledgements of the first exchange are in
+				harness.sleep(cellularExchangeBound(profile))
+				budget := cellularHandoverRecoveryBudget(profile)
+
+				link.setRoutesDown(true)
+				harness.multiClient.NotifyNetworkChanged()
+				harness.inject("a", reraceTcpPacket(
+					tcp.Reverse(),
+					tcpFlagAck|tcpFlagPsh,
+					reraceServerIsn+1,
+					tcp.SequenceNumber+1+uint32(len("first")),
+					payload,
+				))
+				// a resend after a wait of at least half the budget backs off
+				// to at least the budget, or to the longest resend interval
+				outageEnd := time.Now().Add(time.Minute)
+				for {
+					written, changed := writes.snapshot()
+					if n := len(written); 2 <= n && budget/2 <= written[n-1].Sub(written[n-2]) {
+						break
+					}
+					select {
+					case <-changed:
+					case <-time.After(time.Until(outageEnd)):
+						t.Fatalf("%s, seed %d: the provider wrote the Pack %d times in a minute of outage", profile.name, seed, len(written))
+					}
+				}
+				// the outage takes the resend just written, and then ends
+				harness.sleep(time.Millisecond)
+				link.setRoutesDown(false)
+				harness.multiClient.NotifyNetworkChanged()
+				back := time.Now()
+				harness.send(reraceSegment(tcp, uint32(len("first")), []byte("second")))
+
+				deadline := back.Add(time.Minute)
+				var arrived time.Time
+				for arrived.IsZero() {
+					for _, packet := range harness.delivered(tcp) {
+						if _, packetPayload, err := ParseIpPathWithPayload(packet.packet); err == nil && bytes.Equal(packetPayload, payload) {
+							arrived = packet.at
+						}
+					}
+					if arrived.IsZero() {
+						if deadline.Before(time.Now()) {
+							t.Fatalf("%s, seed %d: the provider's packet the outage lost never reached the app", profile.name, seed)
+						}
+						harness.sleep(10 * time.Millisecond)
+					}
+				}
+				if recovery := arrived.Sub(back); budget < recovery {
+					t.Errorf("%s, seed %d: the provider's packet the outage lost reached the app %s after the carriers were back, budget %s", profile.name, seed, recovery, budget)
+				} else {
+					t.Logf("%s, seed %d: the provider's packet the outage lost reached the app %s after the carriers were back, budget %s", profile.name, seed, recovery, budget)
+				}
+				harness.sleep(time.Until(back.Add(30 * time.Second)))
+				linkOutageTestAssertSurvived(t, harness, before, tcp, a, fmt.Sprintf("a handover that lost a provider's Pack on %s, seed %d", profile.name, seed))
+				if echoes := linkOutageTestEchoCount(harness, tcp); echoes != 3 {
+					t.Errorf("%s, seed %d: %d of the flow's 3 provider packets reached the app", profile.name, seed, echoes)
+				}
+			})
+		}
+	}
+}
+
 // A radio that sleeps after 5 s idle wakes in 1-2 s for its next packet. A
 // window left idle for two minutes keeps every exit and cools no provider
 // off, though its idle traffic meets the wake-ups: its idle pings wait 40 s
@@ -442,9 +600,13 @@ type cellularFirstByteBudget struct {
 // median 0.83 s (p95 1.3 s, at most 1.8 s) and to the first byte a median
 // 1.9 s (p95 2.9 s, at most 5.5 s); on very poor, a median 2.1 s (p95 6.1 s,
 // at most 10 s) and 5.5 s (p95 11 s, at most 12.2 s). On very poor the median
-// of 16 seeds strays by a second from run to run, as the order of a window's
-// frames moves their draws. Each median budget is about 1.5 to 2 times its
-// measure, and each limit about twice the worst seed's.
+// of 16 seeds then strayed by a second from run to run, as the order of a
+// window's frames moved their draws. Since a frame's draws are keyed by what
+// it carries (2026-12-12), the very poor median of the 16 seeds over 20 runs
+// is 3.05-3.08 s to connect and 5.7-6.2 s to the first byte, which the
+// frames' order still moves by moving their arrivals. Each median budget is
+// about 1.5 to 2 times its measure, and each limit about twice the worst
+// seed's.
 func cellularFirstByteBudgets() []cellularFirstByteBudget {
 	return []cellularFirstByteBudget{
 		{
