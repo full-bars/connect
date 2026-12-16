@@ -90,8 +90,8 @@ func TestControlDialNetworkNeverNarrowsAnIPLiteral(t *testing.T) {
 			defer SetControlIpFamilyPolicy(IpFamilyAuto)
 			if test.demote != 0 {
 				SetControlIpFamilyPolicy(IpFamilyAuto)
-				if got := controlFamilyDemote(test.demote); got != (test.demote != 4) {
-					t.Fatalf("demote ipv%d = %v, fork never demotes ipv4", test.demote, got)
+				if !controlFamilyDemote(test.demote) {
+					t.Fatal("expected the demotion to take")
 				}
 				SetControlIpFamilyPolicy(test.policy)
 			}
@@ -393,10 +393,9 @@ func TestProbeFamilySupportIgnoresTheDesktopAppTunnels(t *testing.T) {
 				}
 				// demoting a family takes the other one's word that it works
 				other := 10 - row.family
-				wantDemotion := row.want && other != 4 // the fork never demotes IPv4
-				if got := controlFamilyDemote(other); got != wantDemotion {
+				if got := controlFamilyDemote(other); got != row.want {
 					t.Errorf("%s, %s up: controlFamilyDemote(%d) = %v, want %v",
-						test.name, tunnelName, other, got, wantDemotion)
+						test.name, tunnelName, other, got, row.want)
 				}
 				controlFamilyClear()
 			}
@@ -528,16 +527,12 @@ func TestControlIpFamilyPolicyIgnoresDemotion(t *testing.T) {
 
 func TestControlFamilyDemoteNarrowsToTheOtherFamily(t *testing.T) {
 	tests := []struct {
-		name     string
-		demote   int
-		wantTake bool
-		want     string
+		name   string
+		demote int
+		want   string
 	}{
-		{"demote 6 narrows to tcp4", 6, true, "tcp4"},
-		// IPv4 is never demoted: the call is refused and the dial keeps Happy
-		// Eyeballs' family-agnostic network. IPv6 remains a per-dial fallback,
-		// not something a timeout can steer the process onto.
-		{"demote 4 is refused", 4, false, "tcp"},
+		{"demote 6 narrows to tcp4", 6, "tcp4"},
+		{"demote 4 narrows to tcp6", 4, "tcp6"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -546,8 +541,8 @@ func TestControlFamilyDemoteNarrowsToTheOtherFamily(t *testing.T) {
 			controlFamilyClear()
 			defer controlFamilyClear()
 
-			if took := controlFamilyDemote(test.demote); took != test.wantTake {
-				t.Fatalf("controlFamilyDemote(%d) = %v, want %v", test.demote, took, test.wantTake)
+			if !controlFamilyDemote(test.demote) {
+				t.Fatal("expected the demotion to take")
 			}
 			network, err := controlDialNetwork("tcp", "api.example:443")
 			if err != nil {
@@ -556,7 +551,7 @@ func TestControlFamilyDemoteNarrowsToTheOtherFamily(t *testing.T) {
 			if network != test.want {
 				t.Fatalf("got %q, want %s", network, test.want)
 			}
-			if test.wantTake && controlFamilyStatus() == "" {
+			if controlFamilyStatus() == "" {
 				t.Fatal("expected a non-empty status while a demotion is live")
 			}
 		})
@@ -740,7 +735,6 @@ func TestControlFamilyStrikeCoalesceWindowFollowsItsSetting(t *testing.T) {
 // demotion is dropped and nothing is demoted in its place. In both orders, at
 // the instant of the first strike and long after it while it is still live.
 func TestControlFamilyNeverDemotesBothFamilies(t *testing.T) {
-	t.Skip("fork rule 67fe4d5b6 (never demote IPv4): this upstream test needs IPv4 to be demotable; revisit if the owner drops that rule")
 	settings := defaultControlFamilyLedgerSettings()
 	restore := swapControlFamilyProbe(func(int) bool { return true })
 	defer restore()
@@ -891,22 +885,19 @@ func TestPickControlUDPAddrHonorsPolicyAndDemotion(t *testing.T) {
 	}
 
 	// a demotion moves the pick off the demoted family
-	if !controlFamilyDemote(6) {
-		t.Fatalf("IPv6 must still be demotable in favour of IPv4")
-	}
+	controlFamilyDemote(6)
 	if got := pickControlIPAddr(addrs); !got.IP.Equal(v4.IP) {
 		t.Fatalf("got %v, want the IPv4 address once IPv6 is demoted", got.IP)
 	}
 	controlFamilyClear()
 
-	// IPv4 is what the fleet runs on while the dual-stack rollout is early, and
-	// it is never demoted: the call is refused and the pick stays IPv4 even
-	// with a viable IPv6 address.
-	if controlFamilyDemote(4) {
-		t.Fatalf("IPv4 must never be demoted")
-	}
-	if got := pickControlIPAddr(addrs); !got.IP.Equal(v4.IP) {
-		t.Fatalf("got %v, want the IPv4 address: IPv4 must never be demoted", got.IP)
+	// demoting the OTHER family is the assertion that actually distinguishes
+	// the demotion branch from the IPv4-first Auto default above: Auto alone
+	// already answers v4, so demote(6)+want=v4 above cannot fail if the
+	// demotion branch is deleted. demote(4) must move the pick to v6.
+	controlFamilyDemote(4)
+	if got := pickControlIPAddr(addrs); !got.IP.Equal(v6.IP) {
+		t.Fatalf("got %v, want the IPv6 address once IPv4 is demoted", got.IP)
 	}
 	controlFamilyClear()
 
@@ -1043,7 +1034,6 @@ func TestADemotionIsRevalidatedOnUseNotOnlyWhenRecorded(t *testing.T) {
 }
 
 // An IPv6 demotion is revalidated when the other family disappears.
-// The fork never demotes IPv4 by design, even on a dual-stack path.
 func TestALiveDemotionIsRevalidatedAgainstTheOtherFamily(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -1061,18 +1051,10 @@ func TestALiveDemotionIsRevalidatedAgainstTheOtherFamily(t *testing.T) {
 
 			// learned where the guard permits it: both families present
 			restoreDualStack := swapControlFamilyProbe(func(int) bool { return true })
-			demoted := controlFamilyDemote(test.demote)
-			restoreDualStack()
-			// The fork never demotes IPv4 by design.
-			if test.demote == 4 {
-				if demoted || controlFamilyDemotedFamily() != 0 {
-					t.Fatal("IPv4 must never be demoted")
-				}
-				return
-			}
-			if !demoted {
+			if !controlFamilyDemote(test.demote) {
 				t.Fatalf("precondition: demoting ipv%d on a dual-stack path was refused", test.demote)
 			}
+			restoreDualStack()
 
 			// the device moves to a path carrying ONLY the demoted family
 			restore := swapControlFamilyProbe(func(family int) bool {
