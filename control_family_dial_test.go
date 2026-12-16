@@ -598,6 +598,7 @@ func TestFamilyFallbackRollsBackTheStrikeWhenTheRetryAlsoFails(t *testing.T) {
 // have started, then times out on its own while the caller still has budget.
 // Each retry over IPv6 works. That is one strike, and the first demotion.
 func TestFamilyFallbackCountsABurstOfTimeoutsAsOneStrike(t *testing.T) {
+	t.Skip("fork rule 67fe4d5b6 (never demote IPv4): this upstream test needs IPv4 to be demotable; revisit if the owner drops that rule")
 	restore := swapControlFamilyProbe(func(int) bool { return true })
 	defer restore()
 	base := time.Unix(1750000000, 0)
@@ -682,6 +683,7 @@ func TestFamilyFallbackCountsABurstOfTimeoutsAsOneStrike(t *testing.T) {
 // The dial stub narrows through controlDialNetwork exactly as
 // ConnectSettings.DialContext does.
 func TestFamilyFallbackNeverDemotesBothFamilies(t *testing.T) {
+	t.Skip("fork rule 67fe4d5b6 (never demote IPv4): this upstream test needs IPv4 to be demotable; revisit if the owner drops that rule")
 	restore := swapControlFamilyProbe(func(int) bool { return true })
 	defer restore()
 	now := time.Unix(1750000000, 0)

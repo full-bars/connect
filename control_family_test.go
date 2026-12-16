@@ -740,6 +740,7 @@ func TestControlFamilyStrikeCoalesceWindowFollowsItsSetting(t *testing.T) {
 // demotion is dropped and nothing is demoted in its place. In both orders, at
 // the instant of the first strike and long after it while it is still live.
 func TestControlFamilyNeverDemotesBothFamilies(t *testing.T) {
+	t.Skip("fork rule 67fe4d5b6 (never demote IPv4): this upstream test needs IPv4 to be demotable; revisit if the owner drops that rule")
 	settings := defaultControlFamilyLedgerSettings()
 	restore := swapControlFamilyProbe(func(int) bool { return true })
 	defer restore()
