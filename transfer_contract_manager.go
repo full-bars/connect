@@ -255,6 +255,11 @@ type ContractManagerStats struct {
 	// ContractManagerSettings.CreateContractRateLimitBackoffMin.
 	CreateContractRateLimitHoldCount int64
 	CreateContractRateLimitDropCount int64
+	// Out-of-balance holds begun, and the contract keys whose requests a hold
+	// dropped, each counted once per hold. See
+	// ContractManagerSettings.OutOfBalanceHoldMin.
+	OutOfBalanceHoldCount int64
+	OutOfBalanceDropCount int64
 	// contract id -> byte count
 	ContractOpenByteCounts map[Id]ByteCount
 	// contract id -> contract key
@@ -269,6 +274,8 @@ func NewContractManagerStats() *ContractManagerStats {
 		ContractCloseCount:               0,
 		CreateContractRateLimitHoldCount: 0,
 		CreateContractRateLimitDropCount: 0,
+		OutOfBalanceHoldCount:            0,
+		OutOfBalanceDropCount:            0,
 		ContractOpenByteCounts:           map[Id]ByteCount{},
 		ContractOpenKeys:                 map[Id]ContractKey{},
 		ContractCloseByteCount:           0,
@@ -415,6 +422,13 @@ func DefaultContractManagerSettingsWithBufferSize(bufferSize int) *ContractManag
 		CompanionRefusalHoldMin:         30 * time.Second,
 		CompanionRefusalHoldMax:         5 * time.Minute,
 		CompanionRefusalMaxDestinations: 1024,
+
+		// a payer out of balance is asked again once, 3.75-6.25 s after the
+		// answer, then at steps of about 10, 20 and 40 s and once a minute
+		// after, where each need asked every 1 to 5 s; a restored balance is
+		// found within one step
+		OutOfBalanceHoldMin: 5 * time.Second,
+		OutOfBalanceHoldMax: 60 * time.Second,
 
 		// a need's deadline, as a sequence's contract wait
 		// (SendBufferSettings.CreateContractTimeout, 30 s); the platform's
@@ -596,6 +610,38 @@ type ContractManagerSettings struct {
 	// Test hook for the hold's jitter draw. Nil uses math/rand.
 	companionRefusalRandomForTest func(n int64) int64
 
+	// The requests a client pays for are its non-companion requests: the
+	// platform escrows public, network and friends-and-family contracts from
+	// the source's network. One of them answered InsufficientBalance says the
+	// client's payer has nothing left, and every other one gets the same answer
+	// until the balance changes. Each need's contract wait still asked every 1
+	// to 5 s for its 30 s budget, about eight requests a need, each a control
+	// request the platform answers after its client state query and a balance
+	// proof.
+	//
+	// After that answer the client holds the requests it pays for for a hold
+	// of d, drawn with CreateContractRateLimitJitter, where d starts at
+	// OutOfBalanceHoldMin and doubles with each further such answer up to
+	// OutOfBalanceHoldMax. When the hold ends, the next request it pays for
+	// goes alone, as the probe, and the rest wait for its answer: another
+	// InsufficientBalance holds the next step; a contract ends the hold; any
+	// other outcome ends it too, since it says nothing about the balance. A
+	// contract granted to any request the client pays for ends the hold at
+	// once. An answer to a request sent before the running hold began steps
+	// nothing. Companion requests are neither held nor hold: another network
+	// can pay for them. See transfer_contract_balance_hold.go.
+	//
+	// Nothing disconnects and no status changes: sequences wait out their
+	// budget and fail as they did with the answers, and the out-of-balance
+	// status the client reported stands until a contract or the probe's next
+	// answer. A restored balance is found at the next probe, within a step,
+	// rather than at a need's next retry. A non-positive OutOfBalanceHoldMin
+	// holds nothing.
+	OutOfBalanceHoldMin time.Duration
+	OutOfBalanceHoldMax time.Duration
+	// Test hook for the hold's jitter draw. Nil uses math/rand.
+	outOfBalanceRandomForTest func(n int64) int64
+
 	// Every contract request carries a request id (CreateContract.request_id)
 	// that a platform which dedupes it answers a repeat of with the contract
 	// the first copy created. An id belongs to one operation: a contract need
@@ -755,6 +801,13 @@ type ContractManager struct {
 	// Protected by mutex. The no-permission streak of each destination refused
 	// on its companion lane. See CompanionRefusalHoldMin.
 	companionRefusals map[Id]*companionRefusal
+	// Protected by mutex. The hold of the requests this client pays for after
+	// an out-of-balance answer. See OutOfBalanceHoldMin.
+	outOfBalance outOfBalanceHold
+	// The end of the running out-of-balance hold's step, nil or zero when none
+	// runs. Written under mutex; read without it by a send sequence's
+	// successor check on every write (outOfBalanceHeld).
+	outOfBalanceHoldUntil atomic.Pointer[time.Time]
 	// Protected by mutex. The request id of each contract need whose request is
 	// in flight, or got no answer, kept outside the queue generations, which a
 	// need outlives between its retries. See CreateContractRequestIdTimeout.
@@ -2083,12 +2136,27 @@ func (self *ContractManager) CreateContract(contractKey ContractKey, contractSeq
 
 // CreateContract, reporting whether a request for the contract is in flight
 // afterwards: this one, or an identical pending one it joined. False when
-// nothing was sent: the manager is closed, a rate-limit hold or a companion
-// refusal hold is running, the queue generation is drained, or the frame could
-// not be built. A caller
+// nothing was sent: the manager is closed, a rate-limit hold, a companion
+// refusal hold or an out-of-balance hold is running, the queue generation is
+// drained, the frame could not be built, or the destination is this client
+// itself. A caller
 // that marks the contract requested must not do so on false, or a request a
 // hold dropped is never made.
+//
+// A client never asks for a contract to itself. Its sends to itself stay in
+// the client (the loopback in `enqueueSendPack`), so such a contract carries
+// nothing, and the platform refuses it as Invalid (a self-pair names one
+// client as both parties, and no close of that client can settle it). A
+// sequence toward this client's own id reaches here only around the
+// loopback: the encrypted control carrier of a peer session packs straight
+// into the send buffer (`SendBuffer.SendEncryptedControl`).
 func (self *ContractManager) createContract(contractKey ContractKey, contractSeqIndex uint64, minByteCount ByteCount) bool {
+	if destinationId := contractKey.Destination.DestinationId; destinationId != (Id{}) && destinationId == self.client.ClientId() {
+		if self.client.log.V(1).Enabled() {
+			self.client.log.Infof("[contract]no contract to self %s\n", contractKey.Destination.DestinationId)
+		}
+		return false
+	}
 	// The external OOB owns transport and frame buffers; this manager owns its
 	// callback until it has consumed or closed every returned reservation. The
 	// generator joins the Client before closing OOB admission, so retaining this
@@ -2097,6 +2165,9 @@ func (self *ContractManager) createContract(contractKey ContractKey, contractSeq
 	// lock that starts a hold, so a refusal can tell a request admitted before
 	// the latest hold from one admitted after it
 	var sentHoldGeneration uint64
+	// a request the client pays for, as the out-of-balance hold admitted it
+	paidByClient := outOfBalancePaidByClient(contractKey) && 0 < self.settings.OutOfBalanceHoldMin
+	var balanceAdmission outOfBalanceAdmission
 	admitted := func() bool {
 		self.mutex.Lock()
 		defer self.mutex.Unlock()
@@ -2117,7 +2188,14 @@ func (self *ContractManager) createContract(contractKey ContractKey, contractSeq
 			}
 			return false
 		}
+		if paidByClient {
+			var ok bool
+			if balanceAdmission, ok = self.admitOutOfBalanceWithLock(contractKey, now); !ok {
+				return false
+			}
+		}
 		if !self.workers.start() {
+			self.withdrawOutOfBalanceProbeWithLock(balanceAdmission)
 			return false
 		}
 		// asked for again: no longer a refused key
@@ -2140,6 +2218,8 @@ func (self *ContractManager) createContract(contractKey ContractKey, contractSeq
 		transferByteCount: self.contractByteCount(contractKey, contractSeqIndex, minByteCount),
 	}
 	if begun, pending := contractQueue.beginCreate(request); !begun {
+		// joined one in flight, whose answer the hold reads as admitted
+		self.withdrawOutOfBalanceProbe(balanceAdmission)
 		self.closeContractQueue(contractKey, contractQueue)
 		self.workers.finish()
 		return pending
@@ -2221,6 +2301,7 @@ func (self *ContractManager) createContract(contractKey ContractKey, contractSeq
 			// stays kept for the need's next request.
 			self.finishCreateContractRequestId(request, requestId, false)
 		}
+		self.withdrawOutOfBalanceProbe(balanceAdmission)
 		finish()
 		self.client.log.Infof("[contract]could not create contract frame = %s", err)
 		return false
@@ -2236,6 +2317,13 @@ func (self *ContractManager) createContract(contractKey ContractKey, contractSeq
 		[]*protocol.Frame{frame},
 		func(resultFrames []*protocol.Frame, err error) {
 			defer finish()
+			if paidByClient {
+				// read before finish admits the need's next request, which then
+				// finds the hold this answer starts, steps or ends
+				defer func() {
+					self.noteOutOfBalanceAnswer(balanceAdmission, createContractBalanceAnswer(resultFrames, err), time.Now())
+				}()
+			}
 			if identified {
 				// Answered by a result with a contract or an error, or by one
 				// the out-of-band control discarded after closing its
@@ -2765,6 +2853,8 @@ func (self *ContractManager) LocalStats() *ContractManagerStats {
 		ContractCloseCount:               self.localStats.ContractCloseCount,
 		CreateContractRateLimitHoldCount: self.localStats.CreateContractRateLimitHoldCount,
 		CreateContractRateLimitDropCount: self.localStats.CreateContractRateLimitDropCount,
+		OutOfBalanceHoldCount:            self.localStats.OutOfBalanceHoldCount,
+		OutOfBalanceDropCount:            self.localStats.OutOfBalanceDropCount,
 		ContractOpenByteCounts:           maps.Clone(self.localStats.ContractOpenByteCounts),
 		ContractOpenKeys:                 maps.Clone(self.localStats.ContractOpenKeys),
 		// ContractOpenDestinationIds: maps.Clone(self.localStats.ContractOpenDestinationIds),

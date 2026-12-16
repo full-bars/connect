@@ -67,10 +67,15 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		QuicUnansweredProbeTimeout:    2 * time.Minute,
 		QuicUnansweredProbeMaxTimeout: 30 * time.Minute,
 
-		HelloRetryTimeout: 5 * time.Second,
+		HelloRetryTimeout:     5 * time.Second,
+		SerialRetryMinTimeout: 500 * time.Millisecond,
+		SerialRetryMaxTimeout: 5 * time.Second,
 		// API calls return JSON/control data rather than streamed payloads;
 		// larger payloads must use an explicitly streaming transport
 		MaxHttpResponseBodyBytes: 2 * 1024 * 1024,
+		// reserved only from an owner's body ledger (see the fields)
+		ResponseBodyReserveByteCount: 64 * 1024,
+		ResponseBodyLedgerFraction:   0.5,
 
 		GetRetryCount:               1,
 		GetRetryStatusCodes:         []int{http.StatusBadGateway, http.StatusServiceUnavailable},
@@ -112,6 +117,12 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		settings.WebSocketWriteBufferSize = MemoryScaledCount(4*1024, 2*1024)
 		settings.Http2MaxDecoderHeaderTableSize = MemoryScaledCount(4*1024, 2*1024)
 		settings.Http2MaxEncoderHeaderTableSize = MemoryScaledCount(4*1024, 2*1024)
+		// On iOS's 28-MiB target 448 KiB a connection and 224 KiB a stream.
+		// While an owner's body share is set (SetResponseBodyBudget) each
+		// stream's window is further at most the connection's over the
+		// share's reads that can stop mid body and one more
+		// (responseBodyWaitingReadCount): on iOS 448 KiB over 9, 49.8 KiB, so
+		// eight stopped streams leave the overflow turn's holder its window.
 		settings.Http2MaxReceiveBufferPerConnection = int(
 			MemoryScaledByteCount(mib(1), kib(256)),
 		)
@@ -295,15 +306,72 @@ type ClientStrategySettings struct {
 
 	HelloRetryTimeout time.Duration
 
+	// The pace at which an HttpSerial request (an api POST) is sent again
+	// after a round of its attempts got no answer: each failed, such as on a
+	// connection that a server, or a proxy or middlebox before it, closed or
+	// reset without answering. A round sends the request on the routes that
+	// delivered; when none answers, a parallel hello finds the routes that
+	// do, and the next round sends the request again on them.
+	//
+	// The first resend goes out at once, as the hello finds a route: the
+	// resend of a request written into a socket that had gone dark, or whose
+	// answer was lost, which the request's idempotency key makes safe to
+	// repeat (api_idempotency.go). Each later round starts no sooner than
+	// this after the start of the round before it, doubled per round up to
+	// SerialRetryMaxTimeout, so a round whose attempts already took as long
+	// waits no more. Without it, a server that answers the hello and drops
+	// the request was sent the request and a hello as fast as the client
+	// could send them, over a thousand times a second, for the whole request
+	// budget (CODESTYLE.md, "Load and recovery").
+	//
+	// Half a second: well above a round on a healthy path, a dial and a
+	// round trip, and short against the request budget (RequestTimeout), so
+	// a server that drops requests for a moment, as one restarting does, is
+	// sent the request again soon after it answers again. The pace is
+	// a strict floor without jitter (NewPacedReconnect), as the operation's
+	// retries are (IdempotentOperationSettings), since what drives the
+	// rounds is the far side's drops, which an attacker can make.
+	// Non-positive sends every round at once.
+	SerialRetryMinTimeout time.Duration
+	// The longest pause between the starts of two rounds that send a request
+	// again (SerialRetryMinTimeout). Five seconds, the hello's own retry
+	// pause (HelloRetryTimeout): a server that keeps dropping a request is
+	// sent it in at most seven rounds of a 15 s request budget, and one that
+	// answers again is sent it within this. Less than SerialRetryMinTimeout
+	// keeps every pause at SerialRetryMinTimeout.
+	SerialRetryMaxTimeout time.Duration
+
 	// MaxHttpResponseBodyBytes is the largest response body the strategy will
 	// materialize in memory. Values <= 0 use the default
 	// (DefaultClientStrategySettings) so a partial settings struct cannot
 	// accidentally restore an unbounded io.ReadAll.
 	MaxHttpResponseBodyBytes int64
+	// What a read of a response body with no Content-Length reserves from the
+	// owner's body ledger before it reads (SetResponseBodyBudget,
+	// net_http_body_ledger.go); past it the read grows with reservations that
+	// do not wait, and a growth the share refuses waits for the share's
+	// overflow turn, which one read at a time holds to read on past the
+	// share. 64 KiB: a page of JSON, past which a read may wait for the turn.
+	// Non-positive reserves only the read's first buffer, 512 bytes.
+	ResponseBodyReserveByteCount ByteCount
+	// The share of the owner's body ledger (SetResponseBodyBudget) that the
+	// response bodies being read hold together, and so each one at most: the
+	// rest stays for the ledger's other holders, such as the owner's carrier
+	// dials, which always keep room. A Content-Length past the share reserves
+	// the share, and the rest is counted; a body of unknown length grows
+	// within it, and past it only while it holds the share's overflow turn,
+	// one read at a time, so the reads hold at most the share and one body
+	// (MaxHttpResponseBodyBytes) past it. Half: on iOS 512 KiB of the
+	// device's 1-MiB connect ledger, with two h1 dials' worth left beside it.
+	// Non-positive uses the default; 1 or more, the whole ledger.
+	ResponseBodyLedgerFraction float64
 
 	// Embedded low-memory transports set explicit connection-resident buffer
 	// and HTTP/2 dynamic-table/receive-window bounds. Zero preserves the
-	// library defaults, which is the desktop/server behavior.
+	// library defaults, which is the desktop/server behavior. While an
+	// owner's body share is set, the stream window is at most the
+	// connection's over the share's reads that can stop mid body and one more
+	// (net_http_body_ledger.go, responseBodyWaitingReadCount).
 	HttpReadBufferSize                 int
 	HttpWriteBufferSize                int
 	WebSocketReadBufferSize            int
@@ -518,6 +586,11 @@ type ClientStrategy struct {
 	log                Logger
 
 	settings *ClientStrategySettings
+	// the owner's ledger of the API response bodies being read with the
+	// strategy's share of it, and the body capacity reads held past it
+	// (net_http_body_ledger.go)
+	responseBodyBudget            atomic.Pointer[responseBodyLedgerShare]
+	responseBodyOverflowByteCount atomic.Int64
 	// A copy of the settings as the caller passed them, which a direct-only
 	// strategy derived from this one is built from (newDirectClientStrategy).
 	// `settings` will not do: there the internal DoH resolver wraps the
@@ -927,6 +1000,9 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 	for _, dialer := range newAltDialers(clientStrategy, settings) {
 		dialers[dialer] = true
 	}
+	for dialer := range dialers {
+		dialer.responseBodyShare = &clientStrategy.responseBodyBudget
+	}
 	// the delivery-verified per-network ranking layer, set up once the dialer
 	// set is complete and before any external callback can read it. The config
 	// hash baseline is the live dialer set plus the tls fingerprint, so a later
@@ -1306,6 +1382,7 @@ func (self *ClientStrategy) SetVlessConfigs(vlessConfigs []*VlessConfig) {
 		changed := len(retiredDialers) != 0
 		for _, vlessConfig := range vlessConfigs {
 			if dialer := newVlessClientDialer(self.settings, vlessConfig); dialer != nil {
+				dialer.responseBodyShare = &self.responseBodyBudget
 				self.dialers[dialer] = true
 				changed = true
 			}
@@ -2137,6 +2214,14 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 				WroteHeaders: func() { roundConnected.Store(true) },
 			})
 		}
+		// a platform transport's dial: the attempt holds its memory in the
+		// dial's ledger while it dials, waiting its turn while the ledger is
+		// full (net_http_dial_attempt_memory.go)
+		releaseMemory, ok := dialAttemptMemoryFrom(evalCtx).acquire(evalCtx)
+		if !ok {
+			return nil
+		}
+		defer releaseMemory()
 		return eval(evalCtx, dialer)
 	}
 
@@ -2211,7 +2296,16 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 			lateAttempts = append(lateAttempts, attempt)
 			latePending += 1
 			go HandleError(func() {
-				result := eval(attempt.ctx, dialer)
+				// as every attempt, it holds its memory in a platform
+				// transport dial's ledger (net_http_dial_attempt_memory.go)
+				result := func() *evalResult {
+					releaseMemory, ok := dialAttemptMemoryFrom(attempt.ctx).acquire(attempt.ctx)
+					if !ok {
+						return nil
+					}
+					defer releaseMemory()
+					return eval(attempt.ctx, dialer)
+				}()
 				if result == nil {
 					result = &evalResult{err: errLastResortNoResult}
 				}
@@ -2712,6 +2806,11 @@ func (self *ClientStrategy) serialEval(ctx context.Context, eval func(ctx contex
 // or the longer budget of a request's own (httpSerial). The hellos it races
 // keep the strategy's.
 //
+// A round of attempts that gets no answer is followed by a parallel hello and
+// another round, the first at once and each later one paced from the start of
+// the round before it (SerialRetryMinTimeout), so a far side that answers the
+// hello and drops the request is not sent both in a loop.
+//
 // `hedge`: the request is safe to send again on another route after an
 // attempt may have written it (httpRequestHedgeable), so an attempt on a
 // route that has been silent runs under the silent-route hedge
@@ -2942,6 +3041,11 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 	// delivery evidence for future races.
 	var discoveredDialer *clientDialer
 	retirementRefreshed := false
+	// The rounds that attempted the request and got no answer, and the least
+	// time from the start of the next such round to the round after it
+	// (SerialRetryMinTimeout).
+	unansweredRoundCount := 0
+	retryTimeout := self.settings.SerialRetryMinTimeout
 	// keep trying as long as there is time left
 	for {
 		select {
@@ -2949,6 +3053,9 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 			return nil
 		default:
 		}
+		// the round's start, which its pause before the next round runs from
+		roundPace := NewPacedReconnect(retryTimeout)
+		roundAttempted := false
 
 		self.collapseExtenderDialers()
 
@@ -3002,6 +3109,7 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 			if copiedDialers[dialer] {
 				continue
 			}
+			roundAttempted = true
 
 			attemptCtx, attemptCancel := attemptContext(
 				handleCtx,
@@ -3067,6 +3175,21 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 			case <-handleCtx.Done():
 				return nil
 			case <-reconnect.After():
+			}
+		}
+		if roundAttempted {
+			unansweredRoundCount += 1
+			// The first resend goes out at once, on the route the hello
+			// finds. Every later round waits out its pace from the start of
+			// this one, before the hello, so a server that answers the hello
+			// and drops the request gets neither in a loop.
+			if 1 < unansweredRoundCount && 0 < self.settings.SerialRetryMinTimeout {
+				select {
+				case <-handleCtx.Done():
+					return nil
+				case <-roundPace.After():
+				}
+				retryTimeout = min(2*retryTimeout, max(retryTimeout, self.settings.SerialRetryMaxTimeout))
 			}
 		}
 
@@ -3211,7 +3334,7 @@ func (self *ClientStrategy) HttpParallel(request *http.Request) (*httpResult, er
 		dialer.Update(handleCtx, err)
 		timing.observe(dialer, err)
 
-		result := newEvalResultFromHttpResponse(response, err, self.settings.MaxHttpResponseBodyBytes)
+		result := newEvalResultFromHttpResponseWithLedger(response, err, self.settings.MaxHttpResponseBodyBytes, self.responseBodyLedger())
 		result.dialer = dialer
 		result.httpPool = httpPool
 		return causes.track(result)
@@ -3319,7 +3442,8 @@ func (self *ClientStrategy) httpSerial(
 	// 1. try all dialers that previously worked sequentially
 	// 2. retest and expand dialers using get of the hello request.
 	//    This is a basic ping to the server, which is run in parallel.
-	// 3. continue from 1 until timeout
+	// 3. continue from 1 until timeout: the first time at once, and after
+	//    that paced (SerialRetryMinTimeout)
 	// A request that is safe to send again (a GET, or a keyed POST with
 	// HedgeKeyedPosts) that 1 writes to a route gone silent gets a copy on
 	// the next route once its head start passes unanswered
@@ -3426,7 +3550,7 @@ func (self *ClientStrategy) httpSerial(
 		dialer.Update(handleCtx, err)
 		timing.observe(dialer, err)
 
-		result := newEvalResultFromHttpResponse(response, err, self.settings.MaxHttpResponseBodyBytes)
+		result := newEvalResultFromHttpResponseWithLedger(response, err, self.settings.MaxHttpResponseBodyBytes, self.responseBodyLedger())
 		result.dialer = dialer
 		result.httpPool = httpPool
 		result.authProgress = authProgress
@@ -3471,7 +3595,7 @@ func (self *ClientStrategy) httpSerial(
 		dialer.Update(handleCtx, err)
 		timing.observe(dialer, err)
 
-		result := newEvalResultFromHttpResponse(response, err, self.settings.MaxHttpResponseBodyBytes)
+		result := newEvalResultFromHttpResponseWithLedger(response, err, self.settings.MaxHttpResponseBodyBytes, self.responseBodyLedger())
 		result.dialer = dialer
 		result.httpPool = httpPool
 		return causes.track(result)
@@ -3928,6 +4052,7 @@ func (self *ClientStrategy) expandExtenderDialers() (expandedDialers []*clientDi
 			visitedExtenderIpProfiles[ipProfile] = true
 			dialer := newExtenderClientDialer(self.settings, extenderConfig, self.extenderEvidence)
 			expandedDialers = append(expandedDialers, dialer)
+			dialer.responseBodyShare = &self.responseBodyBudget
 			self.dialers[dialer] = true
 		}
 		if len(expandedDialers) != 0 {
@@ -4010,6 +4135,7 @@ func (self *ClientStrategy) expandPinnedExtenderDialers() (expandedDialers []*cl
 		for _, extenderConfig := range extenderConfigs {
 			dialer := newExtenderClientDialer(self.settings, extenderConfig, self.extenderEvidence)
 			expandedDialers = append(expandedDialers, dialer)
+			dialer.responseBodyShare = &self.responseBodyBudget
 			self.dialers[dialer] = true
 		}
 		if len(expandedDialers) != 0 {
@@ -4281,6 +4407,11 @@ type clientDialer struct {
 	httpClient      *http.Client
 	httpPool        *clientHttpPool
 	websocketDialer *websocket.Dialer
+	// the strategy's body share, which bounds the HTTP/2 stream receive
+	// window of the api client this dialer builds
+	// (responseBodyHttp2StreamWindowByteCount); nil outside a strategy. Set
+	// before the dialer joins the strategy and never changed.
+	responseBodyShare *atomic.Pointer[responseBodyLedgerShare]
 	// Retired dialers can still be held by an evaluation snapshot. They may
 	// finish an acquired request, but must never construct another HTTP pool.
 	retired bool
@@ -4465,6 +4596,11 @@ func (self *clientDialer) newHttpClientWithLock(
 		transport.HTTP2.MaxEncoderHeaderTableSize = self.settings.Http2MaxEncoderHeaderTableSize
 		transport.HTTP2.MaxReceiveBufferPerConnection = self.settings.Http2MaxReceiveBufferPerConnection
 		transport.HTTP2.MaxReceiveBufferPerStream = self.settings.Http2MaxReceiveBufferPerStream
+	}
+	// streams stopped mid body while their answers wait for the body share
+	// leave the turn's holder its window (net_http_body_ledger.go)
+	if streamWindowByteCount, ok := self.responseBodyHttp2StreamWindowByteCount(); ok {
+		transport.HTTP2.MaxReceiveBufferPerStream = int(streamWindowByteCount)
 	}
 	// Plain http:// has no tls dialer through which to reach ConnectSettings.
 	// Always install its DialContext seam so an explicit caller dial remains

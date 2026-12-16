@@ -3464,9 +3464,50 @@ paths:
         - Provide status
 
         `proxy_client` is never present on this list.
+
+        Read it a page at a time with `limit` and `cursor`: the devices in
+        `client_id` order, at most `limit` a page. Pass the returned
+        `next_cursor` as `cursor` to read the next page; it is absent on the
+        last page. A walk from the first page reads each device once: a device
+        added behind the cursor during the walk is read by the next walk, and a
+        device removed ahead of it is not read. Read one device with
+        `client_id`: the list holds that device alone, or no device when the
+        network has no such device (a child client, an inactive or removed
+        client, or another network's client).
+
+        A request with none of `client_id`, `limit` and `cursor` (an empty
+        value is absent) answers the whole list in one answer, with no
+        `next_cursor`, for the app versions that page nothing. An app's answer
+        can be read under a body cap, such as the 2 MiB the iOS network
+        extension reads while the VPN tunnel is up, so new clients read a page
+        or one device.
       operationId: networkClients
       security:
         - BearerAuth: []
+      parameters:
+        - in: query
+          name: client_id
+          schema:
+            type: string
+            format: uuid
+          required: false
+          description: |
+            One device of the network to read. Not with `limit` or `cursor`.
+        - in: query
+          name: cursor
+          schema:
+            type: string
+          required: false
+          description: The `next_cursor` from the previous page; omit for the first page.
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+          required: false
+          description: The page size.
       responses:
         "200":
           description: OK.
@@ -3474,6 +3515,15 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/NetworkClientsResult"
+        "400":
+          description: |
+            `limit` is out of range or not a number, `cursor` is not one this
+            list returned, `client_id` is not a uuid, or `client_id` comes with
+            `limit` or `cursor`. Plain text body.
+          content:
+            text/plain:
+              schema:
+                type: string
         "403":
           $ref: "#/components/responses/EmbedClientJwtRefused"
 
@@ -3910,11 +3960,18 @@ paths:
         no answer, and a live tunnel on it is told so and closed within
         seconds. The proxy itself keeps working for HTTP, HTTPS and SOCKS,
         and can get a new profile with `/network/proxy/openvpn-profile`.
-        Revoking is idempotent and has no rate limit. A `client_id` that is
-        not a hosted proxy of the network answers 200 with `error.message`
-        "Not a proxy of this network."; a `profile_id` that names no live
-        profile of the proxy, "Not an OpenVPN profile of this proxy." The
-        response is `Cache-Control: no-store`.
+        Revoking is idempotent and has no rate limit, and takes no
+        idempotency key: a call sent again, after its answer was lost,
+        answers as the call before it did and changes nothing. A
+        `profile_id` the proxy's revoke already revoked is named again in
+        `revoked_profile_ids`; without `profile_id`, a proxy left with no
+        profile names the profiles its last revoke revoked. A `client_id`
+        that is not a hosted proxy of the network answers 200 with
+        `error.message` "Not a proxy of this network."; a `profile_id` that
+        was never a profile of the proxy, or that ended other than by this
+        route's revoke (replaced, `revoke_previous` or expired), "Not an
+        OpenVPN profile of this proxy." The response is
+        `Cache-Control: no-store`.
       operationId: networkProxyOpenVpnProfileRevoke
       security:
         - BearerAuth: []
@@ -6474,8 +6531,12 @@ paths:
         `GammaDepositDailySpendCapMismatch`). The mint is the only step
         outside this API, and the only signature: the bearer token is the only
         authentication, since whoever mints into this account's hotkey pays
-        for this account. The same hotkey serves every later purchase; each
-        purchase has its own 32-byte `reference`, which names it here and in
+        for this account. The purchase spends the account's deposit, so an
+        Embed network's client JWT, which its operator hands to the users of
+        its app, is refused (403); a network JWT or an API key is served, and
+        so is a client JWT of any other network. The same hotkey serves
+        every later purchase; each purchase has its own 32-byte
+        `reference`, which names it here and in
         its status (a spend on chain carries none).
 
         Once the deposit can pay (its spendable gamma covers the price), the
@@ -6670,6 +6731,8 @@ paths:
           $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/EmbedClientJwtRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -8636,9 +8699,39 @@ paths:
       summary: Account Get Points
       description: |
         Retrieves account points earned. Eventually, users will be able to convert points for tokens
+
+        Read them a page at a time with `limit` and `cursor`, at most `limit`
+        a page, in a stable order (by event, then by the time each point was
+        earned). Pass the returned `next_cursor` as `cursor` to read the next
+        page; it is absent on the last page. A walk from the first page reads
+        each point once. Sums over the points do not depend on their order.
+
+        A request with neither `limit` nor `cursor` (an empty value is absent)
+        answers every point in one answer, with no `next_cursor`, for the app
+        versions that page nothing. That answer also carries the deprecated
+        `account_points`, the same rows as `network_points`; a page does not.
+        An app's answer can be read under a body cap, such as the 2 MiB the
+        iOS network extension reads while the VPN tunnel is up, so new clients
+        read pages.
       operationId: accountGetPoints
       security:
         - BearerAuth: []
+      parameters:
+        - in: query
+          name: cursor
+          schema:
+            type: string
+          required: false
+          description: The `next_cursor` from the previous page; omit for the first page.
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 100
+          required: false
+          description: The page size.
       responses:
         "200":
           description: OK.
@@ -8646,6 +8739,14 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AccountPointsResult"
+        "400":
+          description: |
+            `limit` is out of range or not a number, or `cursor` is not one
+            this list returned. Plain text body.
+          content:
+            text/plain:
+              schema:
+                type: string
 
   /account/payments:
     get:
@@ -9087,7 +9188,10 @@ paths:
       summary: Stripe Payment Intent
       description: |
         When paying for a subscription with Stripe, create the payment intents,
-        ephemeral key, and customer id needed to complete the purchase.
+        ephemeral key, and customer id needed to complete the purchase. The
+        ephemeral key is the network's Stripe customer's, so an Embed
+        network's client JWT is refused (403); a network JWT, an API key and
+        a client JWT of any other network are served.
         A legacy guest network (no sign-in method) is refused with
         `error.code` `guest_sign_in_required` (PurchaseError); a payment that
         could not be started with `start_failed`.
@@ -9115,6 +9219,8 @@ paths:
                 $ref: "#/components/schemas/StripeCreatePaymentIntentResult"
         "400":
           $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "403":
+          $ref: "#/components/responses/EmbedClientJwtRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -9310,7 +9416,8 @@ paths:
         transfer is credited, `paid` once the data is on the network, `expired`
         when the intent passed `expires_at` unpaid, `unknown` for a reference
         that is not a data pack intent (plan intents made by a signed-in wallet
-        are not reported here). Unauthenticated, per-ip rate limited.
+        are not reported here). The answer names no network. Unauthenticated,
+        per-ip rate limited.
       operationId: payDataSolanaStatus
       security: []
       requestBody:
@@ -10595,7 +10702,8 @@ paths:
         Buy gift codes with Gamma: makes the order and a Gamma purchase for
         its total, paid from the signed-in account's SN25 gamma deposit,
         exactly as /pay/gamma/intent sells a plan or a data pack. It takes
-        the same bearer (a network JWT or an API key), and a guest account
+        the same bearer (a network JWT or an API key; an Embed network's
+        client JWT is refused with 403, as there), and a guest account
         may buy, since the codes are the delivery. The request is that of
         /pay/gift/crypto-intent without `asset`: the order's fields, and
         `bittensor_footer`, which adds a "Made with Bittensor" line to the
@@ -10671,14 +10779,29 @@ paths:
         still being processed; try again in a few minutes) or
         `start_failed`.
 
+        Its answer commits with the order's purchase, as /pay/gamma/intent's
+        does. A repeat of a key whose request made the order gets the order,
+        with its `order_token`, however that request ended; a repeat of a key
+        whose request ended without an answer and made no purchase runs again
+        once that request's 2 minute claim ends, rather than being answered
+        `idempotency_outcome_unknown`; a copy that ran past its claim while a
+        repeat took the key over rolls its purchase back and is answered 503
+        with a plain text body, and the repeat's answer stands.
+
         When the database's reply to the commit of the order's purchase is
         lost, the request reads whether it committed, as /pay/gamma/intent
         does: it answers the order when it did, and `start_failed` when it did
         not. When it cannot read that either, it answers 409
         `idempotency_outcome_unknown`, with a key or without one: the order
-        may have been made, so report the operation as failed. A new gift
-        purchase voids its purchase while it is still open, as it voids any
-        open gift purchase of the account.
+        may have been made, so report the operation as failed. A repeat of the
+        key gets the order when it was made, and runs again once the request's
+        2 minute claim ends when it was not. An app left without the answer
+        and without a key to repeat (its operation ended, or the page was
+        reloaded) reads /pay/gift/gamma-orders before it gives again: it lists
+        the order while its purchase can still be charged, while it is being
+        charged, and for a day after it was paid. A new gift purchase voids
+        its purchase while it is still open, as it voids any open gift
+        purchase of the account.
       operationId: payGiftGammaIntent
       security:
         - BearerAuth: []
@@ -10794,6 +10917,8 @@ paths:
                 $ref: "#/components/schemas/IdempotencyRefusal"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/EmbedClientJwtRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -10808,11 +10933,25 @@ paths:
       description: |
         Cancel a gift order's Gamma purchase, to pay for the gifts another
         way: the purchase /pay/gift/gamma-intent made for the order is voided
-        and can never be charged. The order is read with the `order_id` and
-        `order_token` that /pay/gift/gamma-intent returned, sent as
-        `order_id` and `token` in the body, as /pay/gift/order takes them; no
-        sign-in. The order stays `pending`, and no longer counts toward the
-        daily friend emails.
+        and can never be charged. The order stays `pending`, and no longer
+        counts toward the daily friend emails. The request names the order
+        one of two ways:
+
+        - With its token: the `order_id` and `order_token` that
+          /pay/gift/gamma-intent returned, sent as `order_id` and `token` in
+          the body, as /pay/gift/order takes them. No sign-in, and a bearer
+          sent with it is not read.
+        - With the paying account's sign-in: the `order_id` alone (no
+          `token`, or an empty one), as /pay/gift/gamma-orders lists it, and
+          the bearer of the account whose Gamma deposit pays the order, the
+          bearer /pay/gift/gamma-intent takes: a network JWT or an API key,
+          and a client JWT of any network but an Embed one, whose operator
+          hands its client JWTs to the users of its app (403, as there). This
+          is for an app that never got the order's answer, and so has no
+          token. An order that is not
+          that account's Gamma purchase, another account's included, is
+          answered exactly as an order that does not exist. Without a token,
+          a request with no bearer, or one that does not verify, is 401.
 
         `cancelled` is true once the order's purchase is voided: now, before
         (by a newer gift purchase, or an earlier cancel, so a repeated cancel
@@ -10827,16 +10966,31 @@ paths:
         - An order not paid with Gamma, or an `order_id` and `token` that open
           no order: `error.code` `invalid_request`, and `status` empty when
           no order matched.
+        - With the sign-in, an `order_id` that names no Gamma order of the
+          signed-in account: `error.code` `invalid_request` and `status`
+          empty, whether or not the order exists.
 
-        Unauthenticated, per-ip rate limited as /pay/gift/order is.
+        Per-ip rate limited as /pay/gift/order is.
       operationId: payGiftGammaCancel
-      security: []
+      security:
+        - {}
+        - BearerAuth: []
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/PayGiftOrderArgs"
+              $ref: "#/components/schemas/PayGiftGammaCancelArgs"
+            examples:
+              token:
+                summary: With the order's token
+                value:
+                  order_id: 3f2b1a0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9
+                  token: QWERTYUIOPASDFGHJKLZXCVBNM
+              signIn:
+                summary: With the paying account's sign-in, as /pay/gift/gamma-orders lists the order
+                value:
+                  order_id: 3f2b1a0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9
       responses:
         "200":
           description: Whether the order's Gamma purchase is cancelled, and the order's status.
@@ -10865,6 +11019,159 @@ paths:
                     status: paid
         "400":
           description: The body is not a JSON object of the arguments. Plain text body.
+        "401":
+          description: No `token`, and no bearer or one that does not verify. Plain text body.
+        "403":
+          description: |
+            No `token`, and the bearer is a client JWT (`by_client_jwt`) of an
+            Embed network: one with Embed enabled now or at any time before,
+            or with an Embed plan client allowance. Its operator hands its
+            client JWTs to the users of its app, so the cancel by sign-in is
+            the network's, as /pay/gift/gamma-intent is. Send the order's
+            token, or call with the network's root token (a network JWT) or
+            an API key. A client JWT of any other network is served. The
+            cancel did nothing.
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: A client token cannot administer the network. Use the network's root token or an API key.
+        "429":
+          description: Too many requests from this address this minute. Plain text body.
+
+  /pay/gift/gamma-orders:
+    get:
+      tags: [Other]
+      summary: Pay Gift Gamma Orders
+      description: |
+        The signed-in account's gift orders paid with Gamma that an app must
+        show before it gives again: the server's re-check of a gift order
+        whose answer the app never got (a lost answer, an operation that ended
+        at its deadline, or a reload while /pay/gift/gamma-intent ran). It
+        lists, newest first and at most 10:
+
+        - An order whose purchase can still be charged: neither paid nor
+          voided, before its `expires_at` (`purchase.status.status` `pending`
+          or `seen`). An account has one at a time, since a new gift purchase
+          voids it.
+        - An order whose purchase is being charged: its spend sent to the
+          chain, or landed and being credited (`confirming`, or `review` with
+          `review_reason` `credit_failed`), also past its `expires_at`. A new
+          gift purchase is refused with `payment_in_progress` meanwhile.
+        - An order paid in the last day (`status` `paid`): giving again would
+          be a second order, charged too when the deposit covers it.
+
+        A purchase voided by a newer gift purchase or by
+        /pay/gift/gamma-cancel, and one that expired unpaid, are never
+        charged, and are not listed.
+
+        Each order is answered as /pay/gift/order answers it (`status`,
+        `quantity`, `delivery`, `send_on`, `friends_send_at`, `email_masked`,
+        `pdf_ready`), with its `order_id` and `bittensor_footer`, and its
+        `purchase` as /pay/gift/gamma-intent answered it, its status read now,
+        so the dialog can show the same panel: `deposit_hotkey`,
+        `amount_gamma`, the mint commands and `expires_at`. It answers no
+        credential: `status_token` is empty and there is no `order_token`,
+        since both are stored only as digests. Read this route again to follow
+        the purchase. To cancel a listed order's purchase, send its
+        `order_id` to /pay/gift/gamma-cancel with the same bearer and no
+        token.
+
+        It takes the bearer /pay/gift/gamma-intent takes: a network JWT or an
+        API key, and a client JWT of any network but an Embed one, whose
+        operator hands its client JWTs to the users of its app (403, as
+        there). A read: it takes no idempotency key, changes nothing, and is
+        never cached. Per-ip rate limited, as /pay/gift/order is.
+      operationId: payGiftGammaOrders
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: The account's gift orders paid with Gamma that can still be charged, are being charged, or were paid in the last day.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PayGiftGammaOrdersResult"
+              examples:
+                open:
+                  summary: A gift order whose answer was lost, open and unpaid
+                  description: >-
+                    `<deposit_hotkey>` stands for the hotkey in your own answer,
+                    which belongs to your account. Mint only into that one, never
+                    into a hotkey copied from an example.
+                  value:
+                    orders:
+                      - order_id: 3f2b1a0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9
+                        status: pending
+                        quantity: 3
+                        delivery: them
+                        send_on: "2026-12-24"
+                        friends_send_at: null
+                        email_masked: b•••@example.com
+                        pdf_ready: false
+                        bittensor_footer: true
+                        purchase:
+                          intent_id: 6a1d3c2e-8b4f-4f0e-9c7a-2d5e1f3a4b6c
+                          status_token: ""
+                          plan: ""
+                          item_id: gift_pro_year
+                          delivery: code
+                          tier: ""
+                          offer_applied: false
+                          price_usd: 89.97
+                          regular_price_usd: 89.97
+                          amount_gamma: "89.97"
+                          reference: "0x9e1f0c3b7a6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f"
+                          netuid: 25
+                          deposit_hotkey: "<deposit_hotkey>"
+                          service_hotkey: 5CyQFykVpfa9xgZVGgBsiNUpjbo1EihBTSkPvDC1FZbL1wxG
+                          spender: ""
+                          min_daily_cap_gamma: "89.97"
+                          auto_min_daily_cap_gamma: "89.97"
+                          mint_daily_cap_gamma: "113"
+                          min_mint_gamma: "0.1"
+                          indicative_tao: "0.423592"
+                          mint_available: true
+                          mint_dry_run_command: btcli tx mint-gamma --netuid 25 --hotkey <deposit_hotkey> --amount-tao 0.423592 --daily-spend-cap-gamma 113 --dry-run
+                          mint_command: btcli tx mint-gamma --netuid 25 --hotkey <deposit_hotkey> --amount-tao 0.423592 --daily-spend-cap-gamma 113 -w <your_coldkey>
+                          disclaimer: Gamma can't be refunded or transferred. We charge only the price of what you buy. Unspent Gamma stays in your deposit and works only on SN25.
+                          automatic_notice: ""
+                          expires_at: "2026-11-15T12:00:00Z"
+                          status:
+                            intent_id: 6a1d3c2e-8b4f-4f0e-9c7a-2d5e1f3a4b6c
+                            purpose: purchase
+                            plan: ""
+                            item_id: gift_pro_year
+                            delivery: code
+                            status: pending
+                            review_reason: ""
+                            amount_gamma: "89.97"
+                            reference: "0x9e1f0c3b7a6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f"
+                            deposit_hotkey: "<deposit_hotkey>"
+                            deposit_balance_gamma: ""
+                            spendable_gamma: ""
+                            remaining_gamma: "89.97"
+                            daily_cap_gamma: ""
+                            min_daily_cap_gamma: "89.97"
+                            observed_block: null
+                            spent_block: null
+                            expires_at: "2026-11-15T12:00:00Z"
+                            credited_at: null
+                            balance_code: ""
+                            stray_tao_rao: 0
+                none:
+                  summary: No gift order to show
+                  value:
+                    orders: []
+          headers:
+            Cache-Control:
+              description: "`no-store`: the orders change as they are paid."
+              schema:
+                type: string
+        "401":
+          description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/EmbedClientJwtRefused"
         "429":
           description: Too many requests from this address this minute. Plain text body.
 
@@ -13811,6 +14118,16 @@ paths:
         re-issued. Call it the moment the offer surface renders (the intro
         plan step), so the deadline is real.
 
+        The apps also call it with `surface: out_of_data` when a free
+        account runs out of today's free data, and show Pro first: the
+        welcome offer when the answer carries one that is still `active`
+        (issued by this call when the network never had one), and the
+        regular 14-day trial otherwise (expired, redeemed, refused, or no
+        answer). The same rules apply: issued once, never re-issued once
+        expired, refused for the holdout. A server older than this surface
+        answers `error.message` "Unknown surface."; the app then shows the
+        regular trial.
+
         Refused with `error` when the onboarding config is absent, or when
         the caller is in the `holdout` variant of the in-app offer
         experiment (`experiments["offer.in_app"]`): those networks show the
@@ -13833,6 +14150,10 @@ paths:
                 value:
                   surface: intro_step
                   storefront_country: US
+              outOfData:
+                summary: A free account ran out of today's free data
+                value:
+                  surface: out_of_data
       responses:
         "200":
           description: The caller's offer, created now or already issued.
@@ -14340,7 +14661,10 @@ paths:
         invoice's PaymentIntent for the monthly plan (`intent_type: payment`,
         `payment_intent_client_secret`). Configure the sheet with
         `customer_id`, `ephemeral_key_secret` and `publishable_key`; pass the
-        Stripe API version the mobile SDK requires as `stripe_version`.
+        Stripe API version the mobile SDK requires as `stripe_version`. The
+        ephemeral key is the network's Stripe customer's, so an Embed
+        network's client JWT is refused (403); a network JWT, an API key and
+        a client JWT of any other network are served.
 
         The trial is credited only once the card is attached
         (`setup_intent.succeeded`); an abandoned sheet leaves nothing behind.
@@ -14419,6 +14743,8 @@ paths:
           $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/EmbedClientJwtRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -16520,8 +16846,11 @@ components:
       properties:
         revoked_profile_ids:
           description: |
-            The profiles revoked by this call; empty when there was nothing
-            left to revoke.
+            The profiles revoked, in the order they were made: those this
+            call revoked, or, when it found them revoked already, those the
+            revoke before it revoked (see the route). Empty when the proxy
+            has no profile and no revoke of one on record, such as a proxy
+            that never had one.
           type: array
           items:
             type: string
@@ -19344,6 +19673,13 @@ components:
                       type: string
                     connection_block:
                       type: string
+        next_cursor:
+          description: |
+            `/network/clients` read with `limit` or `cursor` only: pass as
+            `cursor` to read the next page. Absent on the last page, from a
+            one-device answer (`client_id`), from the whole list and from
+            `/network/proxies`.
+          type: string
         plan:
           description: |
             `/network/proxies` only: the network's plan beside its proxies.
@@ -20978,16 +21314,19 @@ components:
       properties:
         surface:
           description: |
-            Where the offer is being shown. Only these three are accepted
+            Where the offer is being shown. Only these four are accepted
             here; empty means `intro_step`, and anything else (including
             `email_link`, which only the campaign engine issues) is refused
-            with `error.message` "Unknown surface.".
+            with `error.message` "Unknown surface.". `out_of_data`: a free
+            account ran out of today's free data (a server older than it
+            refuses it as an unknown surface).
           type: string
           enum:
             - ""
             - intro_step
             - final_screen
             - account
+            - out_of_data
         storefront_country:
           type: string
           description: ISO 3166-1 storefront country, when the app knows it
@@ -21000,6 +21339,7 @@ components:
         - final_screen
         - email_link
         - account
+        - out_of_data
 
     PaywallEntryPoint:
       type: string
@@ -21304,7 +21644,14 @@ components:
         at most 64 characters. Server-written names (`landing.clicked`,
         `app.opened`, `email.*`, `trial.*`, `refund`, `retention.*`,
         `connect.day`, `feedback.tapped`, and the re-engagement program's
-        `reengage.*`) are refused from clients.
+        own `reengage.episode.started`, `reengage.email.*`,
+        `reengage.virtual_send`, `reengage.landing.clicked`,
+        `reengage.reason`, `reengage.keep` and `reengage.exit`) are refused
+        from clients. The apps' in-app re-engagement events
+        (`reengage.reminder.*`, `reengage.welcome_back.*`,
+        `reengage.reason.submitted`, `reengage.auto_connect.*`) are client
+        events, listed below; the server stamps each with the network's
+        assignment on the `reengagement.reminder` experiment surface.
       oneOf:
         - $ref: "#/components/schemas/ClientEventOnboardingStepShown"
         - $ref: "#/components/schemas/ClientEventOnboardingStepCompleted"
@@ -21323,6 +21670,23 @@ components:
         - $ref: "#/components/schemas/ClientEventFeedbackSubmitted"
         - $ref: "#/components/schemas/ClientEventSignupOptoutChanged"
         - $ref: "#/components/schemas/ClientEventPaywallShown"
+        - $ref: "#/components/schemas/ClientEventReengageReminderScheduled"
+        - $ref: "#/components/schemas/ClientEventReengageReminderOpened"
+        - $ref: "#/components/schemas/ClientEventReengageReminderSettingChanged"
+        - $ref: "#/components/schemas/ClientEventReengageWelcomeBackShown"
+        - $ref: "#/components/schemas/ClientEventReengageWelcomeBackConnect"
+        - $ref: "#/components/schemas/ClientEventReengageWelcomeBackDismissed"
+        - $ref: "#/components/schemas/ClientEventReengageReasonSubmitted"
+        - $ref: "#/components/schemas/ClientEventReengageAutoConnectShown"
+        - $ref: "#/components/schemas/ClientEventReengageAutoConnectAccepted"
+        - $ref: "#/components/schemas/ClientEventReengageAutoConnectDismissed"
+        - $ref: "#/components/schemas/ClientEventProductUpdatesPromptShown"
+        - $ref: "#/components/schemas/ClientEventProductUpdatesPromptOpened"
+        - $ref: "#/components/schemas/ClientEventProductUpdatesPromptDismissed"
+        - $ref: "#/components/schemas/ClientEventAlertDataLowShown"
+        - $ref: "#/components/schemas/ClientEventAlertProEndingShown"
+        - $ref: "#/components/schemas/ClientEventUpsellOutOfDataShown"
+        - $ref: "#/components/schemas/ClientEventUpsellOutOfDataTapped"
       discriminator:
         propertyName: name
         mapping:
@@ -21343,6 +21707,23 @@ components:
           feedback.submitted: "#/components/schemas/ClientEventFeedbackSubmitted"
           signup.optout_changed: "#/components/schemas/ClientEventSignupOptoutChanged"
           paywall.shown: "#/components/schemas/ClientEventPaywallShown"
+          reengage.reminder.scheduled: "#/components/schemas/ClientEventReengageReminderScheduled"
+          reengage.reminder.opened: "#/components/schemas/ClientEventReengageReminderOpened"
+          reengage.reminder.setting_changed: "#/components/schemas/ClientEventReengageReminderSettingChanged"
+          reengage.welcome_back.shown: "#/components/schemas/ClientEventReengageWelcomeBackShown"
+          reengage.welcome_back.connect: "#/components/schemas/ClientEventReengageWelcomeBackConnect"
+          reengage.welcome_back.dismissed: "#/components/schemas/ClientEventReengageWelcomeBackDismissed"
+          reengage.reason.submitted: "#/components/schemas/ClientEventReengageReasonSubmitted"
+          reengage.auto_connect.shown: "#/components/schemas/ClientEventReengageAutoConnectShown"
+          reengage.auto_connect.accepted: "#/components/schemas/ClientEventReengageAutoConnectAccepted"
+          reengage.auto_connect.dismissed: "#/components/schemas/ClientEventReengageAutoConnectDismissed"
+          product_updates.prompt.shown: "#/components/schemas/ClientEventProductUpdatesPromptShown"
+          product_updates.prompt.opened: "#/components/schemas/ClientEventProductUpdatesPromptOpened"
+          product_updates.prompt.dismissed: "#/components/schemas/ClientEventProductUpdatesPromptDismissed"
+          alert.data_low.shown: "#/components/schemas/ClientEventAlertDataLowShown"
+          alert.pro_ending.shown: "#/components/schemas/ClientEventAlertProEndingShown"
+          upsell.out_of_data.shown: "#/components/schemas/ClientEventUpsellOutOfDataShown"
+          upsell.out_of_data.tapped: "#/components/schemas/ClientEventUpsellOutOfDataTapped"
 
     ClientEventBase:
       type: object
@@ -21818,6 +22199,10 @@ components:
                   type: string
                   maxLength: 2000
                   description: free text, redacted (emails, phone numbers, IP addresses) before storage
+                source:
+                  type: string
+                  enum: [landing_widget]
+                  description: where the feedback was written when not an app's feedback screen; landing_widget is ur.io's landing page feedback widget
 
     ClientEventSignupOptoutChanged:
       allOf:
@@ -21868,6 +22253,449 @@ components:
                 offer:
                   type: boolean
                   description: the welcome offer is on the surface
+
+    ClientEventReengageReminderScheduled:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: |
+            A connection (re)scheduled the app's local re-engagement
+            reminders (the sdk's ReengageInApp), in either arm of the reminder
+            test, at most once per connection day.
+          required:
+            - name
+            - props
+          properties:
+            name:
+              type: string
+              const: reengage.reminder.scheduled
+            props:
+              type: object
+              additionalProperties: false
+              required: [day, fire_in_s]
+              properties:
+                experiment:
+                  $ref: "#/components/schemas/EventToken"
+                  description: the experiment the device applied; absent before any plan response
+                variant:
+                  $ref: "#/components/schemas/EventToken"
+                  description: the arm the device applied; absent before any plan response
+                day:
+                  type: integer
+                  minimum: 1
+                  maximum: 366
+                  description: the quiet days of the first reminder still ahead
+                fire_in_s:
+                  type: integer
+                  minimum: 0
+                  maximum: 31622400
+                  description: seconds until that reminder fires
+                permission:
+                  type: boolean
+                  description: the platform's notification permission
+                enabled:
+                  type: boolean
+                  description: the app's Settings switch for the reminders
+                highlight:
+                  $ref: "#/components/schemas/EventToken"
+                  description: the "what changed" item the reminder would name; absent for the neutral line
+
+    ClientEventReengageReminderOpened:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: The app opened from a re-engagement reminder.
+          required:
+            - name
+            - props
+          properties:
+            name:
+              type: string
+              const: reengage.reminder.opened
+            props:
+              type: object
+              additionalProperties: false
+              required: [day]
+              properties:
+                day:
+                  type: integer
+                  minimum: 1
+                  maximum: 366
+                  description: the quiet days of the reminder
+                highlight:
+                  $ref: "#/components/schemas/EventToken"
+                  description: the "what changed" item it named; absent for the neutral line
+
+    ClientEventReengageReminderSettingChanged:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: The app's Settings switch for the re-engagement reminders changed.
+          required:
+            - name
+            - props
+          properties:
+            name:
+              type: string
+              const: reengage.reminder.setting_changed
+            props:
+              type: object
+              additionalProperties: false
+              required: [enabled]
+              properties:
+                enabled:
+                  type: boolean
+
+    ClientEventReengageWelcomeBackShown:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: The welcome-back sheet showed, after days without a connection.
+          required:
+            - name
+          properties:
+            name:
+              type: string
+              const: reengage.welcome_back.shown
+            props:
+              type: object
+              additionalProperties: false
+              required: []
+              properties:
+                quiet_days:
+                  type: integer
+                  minimum: 0
+                  maximum: 100000
+                  description: the days without a connection
+                highlights:
+                  type: integer
+                  minimum: 0
+                  maximum: 100
+                  description: how many "what changed" items it showed
+
+    ClientEventReengageWelcomeBackConnect:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: The welcome-back sheet's Connect was tapped.
+          required:
+            - name
+          properties:
+            name:
+              type: string
+              const: reengage.welcome_back.connect
+            props:
+              type: object
+              additionalProperties: false
+              required: []
+              properties:
+                quiet_days:
+                  type: integer
+                  minimum: 0
+                  maximum: 100000
+
+    ClientEventReengageWelcomeBackDismissed:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: The welcome-back sheet was dismissed.
+          required:
+            - name
+          properties:
+            name:
+              type: string
+              const: reengage.welcome_back.dismissed
+            props:
+              type: object
+              additionalProperties: false
+              required: []
+              properties:
+                quiet_days:
+                  type: integer
+                  minimum: 0
+                  maximum: 100000
+
+    ClientEventReengageReasonSubmitted:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: |
+            A "why did you stop" answer from the welcome-back sheet. Once
+            stored it counts as the network's answer to the re-engagement
+            email that asks the same, as a tapped `reengage.reason` does, and
+            decides the network's next re-engagement email (or that there is
+            none). A resend of it (the same `event_id`) is not applied again.
+          required:
+            - name
+            - props
+          properties:
+            name:
+              type: string
+              const: reengage.reason.submitted
+            props:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason:
+                  type: string
+                  enum:
+                    - stopped
+                    - slow
+                    - not_needed
+                    - switched
+                    - other
+                surface:
+                  type: string
+                  description: where the answer was given
+                  enum:
+                    - welcome_back
+
+    ClientEventReengageAutoConnectShown:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: The app offered an auto-connect setting.
+          required:
+            - name
+            - props
+          properties:
+            name:
+              type: string
+              const: reengage.auto_connect.shown
+            props:
+              type: object
+              additionalProperties: false
+              required: [kind]
+              properties:
+                kind:
+                  $ref: "#/components/schemas/ReengageAutoConnectKind"
+
+    ClientEventReengageAutoConnectAccepted:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: The offered auto-connect setting was accepted.
+          required:
+            - name
+            - props
+          properties:
+            name:
+              type: string
+              const: reengage.auto_connect.accepted
+            props:
+              type: object
+              additionalProperties: false
+              required: [kind]
+              properties:
+                kind:
+                  $ref: "#/components/schemas/ReengageAutoConnectKind"
+
+    ClientEventReengageAutoConnectDismissed:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: The offered auto-connect setting was dismissed.
+          required:
+            - name
+            - props
+          properties:
+            name:
+              type: string
+              const: reengage.auto_connect.dismissed
+            props:
+              type: object
+              additionalProperties: false
+              required: [kind]
+              properties:
+                kind:
+                  $ref: "#/components/schemas/ReengageAutoConnectKind"
+
+    ReengageAutoConnectKind:
+      type: string
+      description: |
+        An auto-connect setting the apps offer: `on_demand` (Apple's Connect
+        On Demand), `always_on` (Android's always-on VPN),
+        `launch_at_startup` (launch at sign-in on Windows and Linux).
+      enum:
+        - on_demand
+        - always_on
+        - launch_at_startup
+
+    ClientEventProductUpdatesPromptShown:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: |
+            The product-updates email prompt showed: one prompt after the
+            first good week, pointing a network with no email login to the
+            account Settings tick and its email field. The opt-in itself is
+            the server's consent record.
+          required:
+            - name
+          properties:
+            name:
+              type: string
+              const: product_updates.prompt.shown
+            props:
+              type: object
+              additionalProperties: false
+              required: []
+              properties:
+                connected_days:
+                  type: integer
+                  minimum: 0
+                  maximum: 100000
+                  description: the distinct days with a connection the device counted
+
+    ClientEventProductUpdatesPromptOpened:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: The product-updates email prompt's Open Settings was tapped.
+          required:
+            - name
+          properties:
+            name:
+              type: string
+              const: product_updates.prompt.opened
+            props:
+              type: object
+              additionalProperties: false
+              required: []
+              properties:
+                connected_days:
+                  type: integer
+                  minimum: 0
+                  maximum: 100000
+
+    ClientEventProductUpdatesPromptDismissed:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: The product-updates email prompt was dismissed.
+          required:
+            - name
+          properties:
+            name:
+              type: string
+              const: product_updates.prompt.dismissed
+            props:
+              type: object
+              additionalProperties: false
+              required: []
+              properties:
+                connected_days:
+                  type: integer
+                  minimum: 0
+                  maximum: 100000
+
+    ClientEventAlertDataLowShown:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: |
+            The low-data banner showed: a free account with at most 20% of
+            today's free data left. No experiment is stamped.
+          required:
+            - name
+          properties:
+            name:
+              type: string
+              const: alert.data_low.shown
+            props:
+              type: object
+              additionalProperties: false
+              required: []
+              properties: {}
+
+    ClientEventAlertProEndingShown:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: |
+            The Pro-ending banner showed: a year of Pro that does not renew
+            on its own, from 14 days before its end. No experiment is
+            stamped.
+          required:
+            - name
+          properties:
+            name:
+              type: string
+              const: alert.pro_ending.shown
+            props:
+              type: object
+              additionalProperties: false
+              required: []
+              properties: {}
+
+    ClientEventUpsellOutOfDataShown:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: |
+            The out-of-data screen showed: Pro for a free account (the
+            welcome offer, else the regular trial), data for a Pro account.
+            No experiment is stamped.
+          required:
+            - name
+            - props
+          properties:
+            name:
+              type: string
+              const: upsell.out_of_data.shown
+            props:
+              type: object
+              additionalProperties: false
+              required: [plan, offer]
+              properties:
+                plan:
+                  $ref: "#/components/schemas/UpsellOutOfDataPlan"
+                offer:
+                  $ref: "#/components/schemas/UpsellOutOfDataOffer"
+
+    ClientEventUpsellOutOfDataTapped:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: |
+            The out-of-data screen's action was tapped, with the props of its
+            `upsell.out_of_data.shown`. No experiment is stamped.
+          required:
+            - name
+            - props
+          properties:
+            name:
+              type: string
+              const: upsell.out_of_data.tapped
+            props:
+              type: object
+              additionalProperties: false
+              required: [plan, offer]
+              properties:
+                plan:
+                  $ref: "#/components/schemas/UpsellOutOfDataPlan"
+                offer:
+                  $ref: "#/components/schemas/UpsellOutOfDataOffer"
+
+    UpsellOutOfDataPlan:
+      type: string
+      description: The account's plan when it ran out of data.
+      enum:
+        - free
+        - pro
+
+    UpsellOutOfDataOffer:
+      type: string
+      description: |
+        What the out-of-data screen offers: `welcome` the welcome offer (a
+        free account whose network can redeem one), `trial` the regular
+        trial at the regular price (a free account), `data` data (a Pro
+        account).
+      enum:
+        - welcome
+        - trial
+        - data
 
     ClientEventsSendArgs:
       type: object
@@ -23981,9 +24809,6 @@ components:
         account_payment_id:
           description: uuid
           type: string
-        linked_network_id:
-          description: uuid
-          type: string
         create_time:
           description: datetime
           type: string
@@ -23997,6 +24822,11 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/AccountPoint"
+        next_cursor:
+          description: |
+            Read with `limit` or `cursor` only: pass as `cursor` to read the
+            next page. Absent on the last page and from the whole list.
+          type: string
 
     GetLeaderboardArgs:
       type: object
@@ -24349,14 +25179,11 @@ components:
     ReferralNetwork:
       type: object
       required:
-        - id
         - name
       properties:
-        id:
-          description: uuid
-          type: string
         name:
           type: string
+          description: the referring network's name
 
     ReferralNetworkResult:
       type: object
@@ -28615,10 +29442,6 @@ components:
         provider:
           type: string
           enum: [stripe]
-        network_id:
-          type: string
-          format: uuid
-          description: the resolved network when network_name was given
         error:
           $ref: "#/components/schemas/PurchaseError"
     PayDataNetworkLookupArgs:
@@ -28681,9 +29504,6 @@ components:
         network_name:
           type: string
           description: the resolved network name, as stored
-        network_id:
-          type: string
-          format: uuid
         recipient:
           type: string
           description: the merchant address (base58) to pay, the same one /solana/payment-intent quotes; build the payment url and show the address from this, never a hardcoded address
@@ -28713,8 +29533,6 @@ components:
         item_id:
           type: string
           enum: [data_1tib, data_10tib]
-        network_name:
-          type: string
         amount_usd:
           type: number
         expires_at:
@@ -28961,9 +29779,57 @@ components:
         error:
           $ref: "#/components/schemas/PurchaseError"
 
+    PayGiftGammaOrdersResult:
+      type: object
+      required: [orders]
+      properties:
+        orders:
+          type: array
+          description: newest purchase first, at most 10; empty when there is none
+          items:
+            $ref: "#/components/schemas/PayGiftGammaOrder"
+
+    PayGiftGammaOrder:
+      description: |
+        A gift order of the account paid with Gamma, as /pay/gift/order
+        answers it, with its id and its purchase. `status` is `pending` until
+        the purchase is credited, then `paid`.
+      allOf:
+        - $ref: "#/components/schemas/PayGiftOrderResult"
+        - type: object
+          required: [order_id, bittensor_footer, purchase]
+          properties:
+            order_id:
+              type: string
+              format: uuid
+            bittensor_footer:
+              type: boolean
+              description: the order's "Made with Bittensor" line, as /pay/gift/gamma-intent took it
+            purchase:
+              $ref: "#/components/schemas/GammaPaymentIntentResult"
+              description: |
+                The order's purchase as /pay/gift/gamma-intent answered it,
+                its `status` read now, and with an empty `status_token`: this
+                read hands out no credential.
+
+    PayGiftGammaCancelArgs:
+      type: object
+      description: |
+        The order to cancel: its `order_id` and `token`, or its `order_id`
+        alone with the bearer of the account whose Gamma deposit pays it.
+      required:
+        - order_id
+      properties:
+        order_id:
+          type: string
+          format: uuid
+        token:
+          type: string
+          description: the order's `order_token`, from /pay/gift/gamma-intent; absent or empty to cancel with the paying account's sign-in
+
     PayGiftOrderArgs:
       type: object
-      description: An order and its token, for /pay/gift/order, /pay/gift/cards.pdf and /pay/gift/gamma-cancel.
+      description: An order and its token, for /pay/gift/order and /pay/gift/cards.pdf.
       required:
         - order_id
         - token

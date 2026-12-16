@@ -234,8 +234,10 @@ type DnsUpgradeSettings struct {
 	// PostQuantumRequired, when set, reports the owner's post quantum
 	// setting. While it reports true, every DoH resolver of the mux, the
 	// tunnel's, the failover's and the host-side fallback's, holds its
-	// connections to a post-quantum key exchange and leaves out a server that
-	// answers with a plain one (DohSettings.PostQuantumRequired,
+	// connections to the built-in servers to a post-quantum key exchange and
+	// leaves out a built-in server that answers with a plain one, while a
+	// server the user chose, by a custom list, a preset or a personal
+	// profile, is used whatever its key exchange (DohSettings.PostQuantumRequired,
 	// net_http_doh_key_exchange.go). It is read from the live settings at
 	// each lookup, so a change holds from the next lookup without a rebuild.
 	// The device stamps its setting here. nil is off.
@@ -679,6 +681,8 @@ func buildFallbackDohCache(rs *DnsResolverSettings, memoryTarget *MemoryTarget, 
 	dohSettings.MaxConcurrentResolutions = 2 * fallbackHttpConcurrency
 	dohSettings.MaxServersPerQuery = 2
 	dohSettings.CacheMaxEntries = dnsTargetCacheEntries(memoryTarget.Capacity(), 1024) / 4
+	// an eighth of the dns target, beside the primary's half
+	dohSettings.CacheMaxByteCount = dnsTargetCacheByteCount(memoryTarget.Capacity(), dohSettings.CacheMaxByteCount, 8)
 	dohSettings.PostQuantumRequired = postQuantumRequired
 	return NewDohCache(dohSettings)
 }
@@ -891,6 +895,9 @@ func (self *UpgradeMux) tunnelDohSettings(settings *UpgradeMuxSettings) *DohSett
 	// carry the last session's per-server ordering into the first fan-outs
 	dohSettings.ServerStatsSeed = serverStatsSeed
 	dohSettings.CacheMaxEntries = dnsTargetCacheEntries(dnsMemoryTarget.Capacity(), 1024)
+	// half the dns target: the cached answers, the fallback's eighth and the
+	// in-flight requests' reservations stay inside the target together
+	dohSettings.CacheMaxByteCount = dnsTargetCacheByteCount(dnsMemoryTarget.Capacity(), dohSettings.CacheMaxByteCount, 2)
 	muxHttpConcurrency := min(muxDohHttpWaveSize, dnsTargetHttpConcurrency(dnsMemoryTarget.Capacity(), 8))
 	dohSettings.MaxConcurrentResolutions = 2 * muxHttpConcurrency
 	dohSettings.MaxConcurrentHttpRequests = muxHttpConcurrency

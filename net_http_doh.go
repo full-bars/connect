@@ -102,7 +102,10 @@ func DefaultDohSettings() *DohSettings {
 		// a bootstrap name's plain answer is asked of DoH again within a minute
 		BootstrapPlainDnsExpiration: 60 * time.Second,
 		// per doh cache, so scaled by the memory budget
-		CacheMaxEntries:           MemoryScaledCount(4096, 512),
+		CacheMaxEntries: MemoryScaledCount(4096, 512),
+		// 2 MiB at the reference budget, 1 MiB on the 32-MiB iOS tunnel:
+		// about 2,000 single-address answers, or 600 full raw responses
+		CacheMaxByteCount:         MemoryScaledByteCount(mib(2), kib(256)),
 		MaxConcurrentResolutions:  64,
 		MaxConcurrentHttpRequests: 16,
 		// hedged requests, conditioned on load: an ISOLATED query (in-flight
@@ -165,6 +168,15 @@ func dnsTargetHttpConcurrency(targetByteCount ByteCount, fallback int) int {
 // dnsTargetCacheEntries derives a resolver cache entry cap from a dns memory
 // target's byte capacity: one entry per 4 KiB of target (roughly a tenth of
 // the target in actual entry bytes), or `fallback` when there is no target
+// The cache bytes of a DoH cache that is the given part (1/divisor) of an
+// owner's dns memory target, or fallback without a target.
+func dnsTargetCacheByteCount(targetByteCount ByteCount, fallback ByteCount, divisor ByteCount) ByteCount {
+	if 0 < targetByteCount && 0 < divisor {
+		return targetByteCount / divisor
+	}
+	return fallback
+}
+
 func dnsTargetCacheEntries(targetByteCount ByteCount, fallback int) int {
 	if 0 < targetByteCount {
 		return max(fallback, int(targetByteCount/kib(4)))
@@ -278,6 +290,13 @@ type DohSettings struct {
 	MinCacheTtl         time.Duration
 	CacheMaxEntries     int
 	disableStaleAnswers bool
+	// CacheMaxByteCount bounds the bytes the cached answers hold, as
+	// dohCacheEntryByteCount estimates them: an answer's addresses, or a raw
+	// response's wire, can make one entry many times another, so the entry
+	// count alone bounded nothing in bytes. Past it, the oldest answers go
+	// first, as past CacheMaxEntries. An owner with a dns memory target sizes
+	// it inside that target (NewUpgradeMux). Non-positive: the count alone.
+	CacheMaxByteCount ByteCount
 	// MaxConcurrentResolutions bounds in-flight resolutions (DohCache.resolveSem) so a burst
 	// or flood of distinct names cannot fan out unbounded. 0 uses a sane default.
 	MaxConcurrentResolutions int
@@ -357,20 +376,25 @@ type DohSettings struct {
 	// Zero or negative never demotes.
 	DohServerStallDemotion time.Duration
 	// PostQuantumRequired, when set and true, holds every DoH connection to a
-	// key exchange with a post-quantum part: the client's post quantum setting
-	// is on (net_http_doh_key_exchange.go). A connection that settled on any
+	// built-in server (dohBuiltInEndpoints) to a key exchange with a
+	// post-quantum part: the client's post quantum setting is on
+	// (net_http_doh_key_exchange.go). A connection to one that settled on any
 	// other is closed after its handshake, before the query is sent on it,
 	// and its server is left out of the fan-outs for DohServerPlainHoldoff. A
-	// lookup is never carried by a connection made while it was off. Read
-	// at each request, so a change holds from the next lookup. nil, or false,
-	// accepts any key exchange, as before.
+	// server the user chose, any other, is used whatever its key exchange and
+	// is never left out. A held lookup is never carried by a connection made
+	// while it was off. Read at each request, so a change holds from the next
+	// lookup. nil, or false, accepts any key exchange, as before.
 	PostQuantumRequired func() bool
-	// How long a server whose connection was refused for a plain key exchange
-	// (PostQuantumRequired) is left out of the fan-outs. Its first request
-	// after that dials it again, so a server that adds the hybrid comes back
-	// by itself. Zero or negative leaves it in, to be dialed and refused by
-	// each fan-out.
+	// How long a built-in server whose connection was refused for a plain key
+	// exchange (PostQuantumRequired) is left out of the fan-outs. Its first
+	// request after that dials it again, so a server that adds the hybrid
+	// comes back by itself. Zero or negative leaves it in, to be dialed and
+	// refused by each fan-out.
 	DohServerPlainHoldoff time.Duration
+	// Stands in for dohEndpointBuiltIn when set, so a test's local servers
+	// are held as built-in ones are (PostQuantumRequired). nil in production.
+	testingBuiltInDohUrl func(dohUrl string) bool
 	// How long, of TlsTimeout, the handshake under an operator's name may run
 	// before the dial of that server's address retries without a name
 	// (DohTlsServerName): a named handshake that has not had the server's
@@ -1257,8 +1281,8 @@ func NewDohCache(settings *DohSettings) *DohCache {
 	siblings := dohServerSiblings(settings.DnsResolverSettings)
 
 	return &DohCache{
-		remoteClient:          &dohClient{httpClient: httpClient, postQuantumHttpClient: postQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, path: remoteDialPath, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, captureRoute: settings.DialContextSettings != nil, siblings: siblings, leadDohUrls: leadDohUrls},
-		localClient:           &dohClient{httpClient: localHttpClient, postQuantumHttpClient: localPostQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, path: dohPathHost, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, siblings: siblings, leadDohUrls: leadDohUrls},
+		remoteClient:          &dohClient{httpClient: httpClient, postQuantumHttpClient: postQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: remoteDialPath, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, captureRoute: settings.DialContextSettings != nil, siblings: siblings, leadDohUrls: leadDohUrls},
+		localClient:           &dohClient{httpClient: localHttpClient, postQuantumHttpClient: localPostQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: dohPathHost, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, siblings: siblings, leadDohUrls: leadDohUrls},
 		remoteResolver:        remoteResolver,
 		localResolver:         localResolver,
 		bootstrapLookupIP:     newBootstrapPlainDnsLookup(settings, lifecycle, netDialer),
@@ -1603,19 +1627,41 @@ func (self *DohCache) ShedMemory() {
 	self.CloseIdleConnections()
 }
 
+// The bytes one cached answer holds, estimated from what it keeps: the
+// entry and its map slot (dohCacheEntryBaseByteCount), its key, each address
+// with its expiration (dohCacheAddressByteCount), and a raw response's wire.
+func dohCacheEntryByteCount(key DohKey, result *DohResult) ByteCount {
+	return dohCacheEntryBaseByteCount +
+		ByteCount(len(key.RecordType)+len(key.Domain)) +
+		dohCacheAddressByteCount*ByteCount(len(result.AddrExpirations)) +
+		ByteCount(cap(result.Response))
+}
+
+// Estimates of Go object sizes, for dohCacheEntryByteCount: a DohResult with
+// its address map header and the cache map's slot for it, and one address
+// map entry (a netip.Addr, a time.Time and the map's per-entry slack).
+const (
+	dohCacheEntryBaseByteCount ByteCount = 256
+	dohCacheAddressByteCount   ByteCount = 64
+)
+
 func (self *DohCache) pruneCacheLocked(now time.Time, reserve int) {
+	byteCount := ByteCount(0)
 	for key, result := range self.queryResultExpiration {
 		// an expired entry is retained while it is still stale-servable (RFC 8767, see
 		// dohStaleServeBound) so a resolution failure during that window can fall back to it.
-		// memory stays bounded regardless: the CacheMaxEntries cap below evicts oldest-first
-		// over ALL entries, fresh and stale alike.
+		// memory stays bounded regardless: the CacheMaxEntries and CacheMaxByteCount caps below
+		// evict oldest-first over ALL entries, fresh and stale alike.
 		if !result.Valid(now, self.settings.MissExpiration) && !result.staleUsable(now) {
 			delete(self.queryResultExpiration, key)
+		} else {
+			byteCount += dohCacheEntryByteCount(key, result)
 		}
 	}
 
 	maxEntries := self.settings.CacheMaxEntries
-	for maxEntries < len(self.queryResultExpiration)+reserve {
+	maxByteCount := self.settings.CacheMaxByteCount
+	for maxEntries < len(self.queryResultExpiration)+reserve || 0 < maxByteCount && maxByteCount < byteCount {
 		var oldestKey DohKey
 		var oldestTime time.Time
 		found := false
@@ -1629,6 +1675,7 @@ func (self *DohCache) pruneCacheLocked(now time.Time, reserve int) {
 		if !found {
 			return
 		}
+		byteCount -= dohCacheEntryByteCount(oldestKey, self.queryResultExpiration[oldestKey])
 		delete(self.queryResultExpiration, oldestKey)
 	}
 }
@@ -1902,8 +1949,9 @@ func (self *DohCache) storeForward(qType dnsmessage.Type, domain string, respons
 	q := NewDohKey(qType.String(), domain)
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	self.pruneCacheLocked(now, 1)
+	// the answer is the newest, so the caps evict older ones first
 	self.queryResultExpiration[q] = r
+	self.pruneCacheLocked(now, 0)
 }
 
 // A duration as whole seconds for a dns ttl, rounded down; 0 for a negative one.
@@ -2323,8 +2371,9 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 			self.stateLock.Lock()
 			defer self.stateLock.Unlock()
 
-			self.pruneCacheLocked(now, 1)
+			// the answer is the newest, so the caps evict older ones first
 			self.queryResultExpiration[q] = r
+			self.pruneCacheLocked(now, 0)
 		}()
 	}
 
@@ -2374,6 +2423,7 @@ func DohQueryTxt(ctx context.Context, settings *DohSettings, name string) []stri
 		httpClient:            httpClient,
 		postQuantumHttpClient: postQuantumHttpClient,
 		postQuantumRequired:   settings.PostQuantumRequired,
+		testingBuiltInDohUrl:  settings.testingBuiltInDohUrl,
 		path:                  dohRemoteDialPath(settings),
 		log:                   loggerOrDefault(settings.Log),
 		httpSem:               make(chan struct{}, maxConcurrentHttpRequests(settings)),
@@ -2440,7 +2490,8 @@ func DohQueryWithClient(
 	domains ...string,
 ) map[netip.Addr]int {
 	// a caller's client has no post-quantum hold, so while the settings
-	// require post-quantum it carries no lookup (dohClient.requestHttpClient)
+	// require post-quantum it carries no request to a built-in server
+	// (dohClient.requestHttpClient)
 	return dohQueryWithClient(
 		ctx,
 		httpClient,
@@ -2479,6 +2530,7 @@ func dohQueryWithClient(
 		httpClient:            httpClient,
 		postQuantumHttpClient: postQuantumHttpClient,
 		postQuantumRequired:   settings.PostQuantumRequired,
+		testingBuiltInDohUrl:  settings.testingBuiltInDohUrl,
 		path:                  path,
 		log:                   loggerOrDefault(settings.Log),
 		httpSem:               make(chan struct{}, maxConcurrentHttpRequests(settings)),
@@ -2581,22 +2633,25 @@ func newDohQueryResult() *dohQueryResult {
 	}
 }
 
-// dohClient issues RFC 8484 wire-format queries over one HTTP client, or, while the owner requires
-// post-quantum, over its post-quantum one (net_http_doh_key_exchange.go). httpSem hard-caps
+// dohClient issues RFC 8484 wire-format queries over one HTTP client, or, to a built-in server while
+// the owner requires post-quantum, over its post-quantum one (net_http_doh_key_exchange.go). httpSem hard-caps
 // concurrent in-flight requests (shared across a DohCache's remote + local clients); stats biases
 // the fan-out order toward recently-successful servers. stats may be nil (one-shot queries:
 // uniform-random order, no recording).
 type dohClient struct {
 	httpClient *http.Client
-	// the client the lookups go out on while postQuantumRequired reports
-	// true, which holds its connections to a post-quantum key exchange, made
-	// at its first use (newDohHttpClients). nil without postQuantumRequired,
-	// and for a caller's client, which then carries no lookup while it
-	// reports true.
+	// the client the requests to built-in servers go out on while
+	// postQuantumRequired reports true, which holds its connections to a
+	// post-quantum key exchange, made at its first use (newDohHttpClients).
+	// nil without postQuantumRequired, and for a caller's client, which then
+	// carries no request to a built-in server while it reports true.
 	postQuantumHttpClient *dohLazyHttpClient
 	// the owner's post quantum setting (DohSettings.PostQuantumRequired);
 	// nil is off
 	postQuantumRequired func() bool
+	// DohSettings.testingBuiltInDohUrl; nil reads dohEndpointBuiltIn
+	// (dohClient.postQuantumHeld)
+	testingBuiltInDohUrl func(dohUrl string) bool
 	// the path the client dials over, which its refusals are counted under
 	path dohDialPath
 	// the owner's logger (DohSettings.Log)
@@ -3484,8 +3539,9 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 	}
 	request.Header.Set("Accept", "application/dns-message")
 
-	// the post-quantum client while the pass, or the owner, requires it
-	httpClient, err := self.requestHttpClient(ctx)
+	// the post-quantum client while the pass, or the owner, requires it and
+	// the server is built in
+	httpClient, err := self.requestHttpClient(ctx, dohUrl)
 	if err != nil {
 		return nil, nil, fmt.Errorf("request %s: %w", logUrl, err)
 	}
@@ -3499,9 +3555,12 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 		}
 		if errors.Is(err, ErrKeyExchangeNotPostQuantum) {
 			// recorded before the fan-out hears of it, so the lookup's next
-			// pass, and the next lookups, leave the server out
+			// pass, and the next lookups, leave the server out. A request
+			// outside a lookup, the verification probe's, has no pass.
 			self.stats.recordPlain(dohUrl)
-			dohKeyExchangePassOf(ctx).refusals.add(dohUrl)
+			if pass := dohKeyExchangePassOf(ctx); pass != nil {
+				pass.refusals.add(dohUrl)
+			}
 		}
 		return nil, nil, fmt.Errorf("request %s: %w", logUrl, err)
 	}
@@ -3999,7 +4058,8 @@ func dohEndpointKey(dohUrl string) string {
 // The DoH endpoints connect ships, by endpoint key (dohEndpointKey): the default
 // remote and local DoH lists and the regional bootstrap DoH presets of every
 // country. The policy-filter guard (dohGuardedResult) applies to their
-// responses only. It exists so that filtering or censorship by URnetwork's own
+// responses only, and the post quantum hold (DohSettings.PostQuantumRequired)
+// to their connections only. It exists so that filtering or censorship by URnetwork's own
 // defaults never wins the race or is cached, and it never overrides filtering a
 // user chose: a server the user added, or a filtering preset, is answered as it
 // answers, 0.0.0.0 sink answers and extended-error nxdomains included. A user
@@ -4032,6 +4092,12 @@ var dohBuiltInEndpoints = sync.OnceValue(func() map[string]bool {
 // Whether a DoH url is a built-in endpoint, whose responses the policy-filter
 // guard applies to (see dohBuiltInEndpoints).
 func dohEndpointGuarded(dohUrl string) bool {
+	return dohEndpointBuiltIn(dohUrl)
+}
+
+// Whether a DoH url is a built-in endpoint (dohBuiltInEndpoints): one connect
+// ships, rather than one a user or a preset they picked named.
+func dohEndpointBuiltIn(dohUrl string) bool {
 	return dohBuiltInEndpoints()[dohEndpointKey(dohUrl)]
 }
 
