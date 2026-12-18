@@ -2,4 +2,4 @@
 
 ## Unreleased
 
-- Exempt public resolvers and Telegram call endpoints from reputation feeds. The previous table blocked three resolver addresses. This helps operators using the sn miner and operators whose feeds list an exempt address.
+- Exempt the listed well-known resolver and DoH operator addresses and Telegram call endpoints from reputation feeds. The previous table blocked three listed resolver addresses. Other resolver addresses can still be blocked.
