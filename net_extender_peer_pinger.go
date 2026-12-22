@@ -751,6 +751,7 @@ func (self *ExtenderPeerPinger) ping(publicKey []byte, candidates []*ExtenderCan
 			self.ctx,
 			self.connectSettings,
 			self.directory,
+			true,
 			candidate,
 			self.settings.ProbeCount,
 			self.settings.ProbeTimeout,
