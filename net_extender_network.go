@@ -2217,7 +2217,17 @@ func (self *ExtenderNetworkClient) probeFamily(
 			self.log.Infof("🌉 [extender]probe err = %s\n", extenderErrorText(err))
 			continue
 		}
-		self.directory.RecordLatency(candidate.Ip, rtt, outcome == ExtenderPingCosigned)
+		attested := outcome == ExtenderPingCosigned
+		if attested {
+			self.attestorLock.Lock()
+			if currentAttestor, _ := self.probeAttestorValue(); currentAttestor != attestor {
+				attested = false
+			}
+			self.directory.RecordLatency(candidate.Ip, rtt, attested)
+			self.attestorLock.Unlock()
+		} else {
+			self.directory.RecordLatency(candidate.Ip, rtt, false)
+		}
 		if self.log.V(1).Enabled() {
 			self.log.Infof("🌉 [extender]probe %s rtt=%s outcome=%q\n", candidate.Ip, rtt, outcome)
 		}
@@ -2256,6 +2266,7 @@ func (self *ExtenderNetworkClient) probeCandidate(
 		self.ctx,
 		connectSettings,
 		self.directory,
+		true,
 		candidate,
 		self.settings.ProbeCountPerExtender,
 		self.settings.ProbeTimeout,
@@ -2322,6 +2333,7 @@ func probeExtenderCandidate(
 	ctx context.Context,
 	connectSettings *ConnectSettings,
 	directory *ExtenderDirectory,
+	recordHealth bool,
 	candidate *ExtenderCandidate,
 	count int,
 	probeTimeout time.Duration,
@@ -2372,7 +2384,9 @@ func probeExtenderCandidate(
 					// over the extender's admission limits (A12): a backoff,
 					// never a failure and never a measurement, and another
 					// carrier of the same extender is limited the same way
-					directory.RecordLimited(candidate.Ip, limitedErr.RetryAfter)
+					if recordHealth && directory != nil {
+						directory.RecordLimited(candidate.Ip, limitedErr.RetryAfter)
+					}
 					return nil, err
 				}
 				resultErr = err
@@ -2384,10 +2398,14 @@ func probeExtenderCandidate(
 			}
 		}
 		if 0 < candidateProbe.rtt {
-			directory.RecordSuccess(candidate.Ip, connectMode)
+			if recordHealth && directory != nil {
+				directory.RecordSuccess(candidate.Ip, connectMode)
+			}
 			return candidateProbe, nil
 		}
-		directory.RecordFailure(candidate.Ip, connectMode)
+		if recordHealth && directory != nil {
+			directory.RecordFailure(candidate.Ip, connectMode)
+		}
 	}
 	if resultErr == nil {
 		resultErr = fmt.Errorf("no carrier to probe")
