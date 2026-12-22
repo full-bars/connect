@@ -80,7 +80,9 @@ type messagePoolShard struct {
 	takenTags                  [256]uint64
 	returnedTags               [256]uint64
 	createdTags                [256]uint64
-	nextId                     uint64
+	// Final returns the free list had no room for: garbage for the collector.
+	dropped uint64
+	nextId  uint64
 }
 
 type messagePool struct {
@@ -145,6 +147,7 @@ type messagePoolSnapshot struct {
 	takenTags                  [256]uint64
 	returnedTags               [256]uint64
 	createdTags                [256]uint64
+	dropped                    uint64
 }
 
 // snapshot samples one shard at a time. Fields within a shard describe one
@@ -159,6 +162,7 @@ func (self *messagePool) snapshot() messagePoolSnapshot {
 		shard.stateLock.Lock()
 		snapshot.capacity += shard.maxCount
 		snapshot.retained += shard.count
+		snapshot.dropped += shard.dropped
 		snapshot.deviceTunEgressOutstanding += shard.deviceTunEgressOutstanding
 		for tag := range 256 {
 			snapshot.takenTags[tag] += shard.takenTags[tag]
@@ -177,6 +181,7 @@ func (self *messagePool) resetStats() {
 		clear(shard.takenTags[:])
 		clear(shard.returnedTags[:])
 		clear(shard.createdTags[:])
+		shard.dropped = 0
 		shard.stateLock.Unlock()
 	}
 }
@@ -365,6 +370,8 @@ func (self *messagePool) release(poolMessage []byte) bool {
 		// multi-GiB logical limits add no allocation to the steady hot path.
 		shard.pool = append(shard.pool, poolMessage)
 		shard.count += 1
+	} else {
+		shard.dropped += 1
 	}
 	shard.stateLock.Unlock()
 	return true
@@ -986,6 +993,7 @@ type MessagePoolAggregateStats struct {
 	Taken                               uint64
 	Returned                            uint64
 	Created                             uint64
+	Dropped                             uint64
 	RetainedCount                       int
 	RetainedByteCount                   ByteCount
 	CapacityByteCount                   ByteCount
@@ -1006,6 +1014,7 @@ func GetMessagePoolAggregateStats() MessagePoolAggregateStats {
 			stats.Returned += snapshot.returnedTags[tag]
 			stats.Created += snapshot.createdTags[tag]
 		}
+		stats.Dropped += snapshot.dropped
 		retainedByteCount := ByteCount(snapshot.retained * pool.size)
 		stats.RetainedCount += snapshot.retained
 		stats.RetainedByteCount += retainedByteCount
@@ -1035,6 +1044,7 @@ type MessagePoolClassStats struct {
 	Taken    uint64
 	Returned uint64
 	Created  uint64
+	Dropped  uint64
 }
 
 // GetMessagePoolClassStats returns one snapshot per ordered size class.
@@ -1052,6 +1062,7 @@ func GetMessagePoolClassStats() []*MessagePoolClassStats {
 			classStats.Returned += snapshot.returnedTags[tag]
 			classStats.Created += snapshot.createdTags[tag]
 		}
+		classStats.Dropped = snapshot.dropped
 		stats = append(stats, classStats)
 	}
 	return stats
