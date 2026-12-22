@@ -323,6 +323,8 @@ type IcmpBuffer[BufferId comparable] struct {
 	receiveCallback                receiveTransferPacketFunction
 	receiveTransferPacketsCallback receiveTransferPacketsBatchFunction
 	icmpBufferSettings             *IcmpBufferSettings
+	// the owning nat's icmp flow counters; nil counts nothing
+	flowCounters *natProtocolFlowCounters
 
 	mutex sync.Mutex
 	// The local NAT closes send admission before waiting, so no Add can race
@@ -381,6 +383,7 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 			} else {
 				sequence.Cancel()
 				delete(self.sequences, bufferId)
+				self.flowCounters.unindexed()
 				sourceSequences := self.sourceSequences[sequence.source]
 				delete(sourceSequences, bufferId)
 				if 0 == len(sourceSequences) {
@@ -393,6 +396,7 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 			// limit the total flows per source to avoid blowing up the ulimit
 			if sourceSequences := self.sourceSequences[source]; self.icmpBufferSettings.UserLimit <= len(sourceSequences) {
 				applyLruMapLimit(sourceSequences, self.icmpBufferSettings.UserLimit-1, func(bufferId BufferId, sequence *IcmpSequence) bool {
+					self.flowCounters.flowLimitEvicted()
 					if self.log.V(1).Enabled() {
 						self.log.Infof(
 							"[lnr]icmp limit source %s->%s\n",
@@ -410,6 +414,7 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 			// and fd ceiling
 			if self.icmpBufferSettings.GlobalLimit <= len(self.sequences) {
 				applyLruMapLimit(self.sequences, self.icmpBufferSettings.GlobalLimit-1, func(bufferId BufferId, sequence *IcmpSequence) bool {
+					self.flowCounters.flowLimitEvicted()
 					if self.log.V(1).Enabled() {
 						self.log.Infof(
 							"[lnr]icmp limit global %s->%s\n",
@@ -436,6 +441,10 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 			self.icmpBufferSettings,
 		)
 		if sequence == nil {
+			// the ledger refused the flow's claim
+			self.flowCounters.flowLedgerRefused(
+				self.icmpBufferSettings.MemoryBudget, natIcmpFlowMemoryByteCount(self.icmpBufferSettings),
+			)
 			return nil
 		}
 		createdSequence = sequence
@@ -443,6 +452,7 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 		flowMemory := sequence.memory
 		sequence.memory = natMemoryReservation{}
 		self.sequences[bufferId] = sequence
+		self.flowCounters.indexed()
 		sourceSequences := self.sourceSequences[source]
 		if sourceSequences == nil {
 			sourceSequences = map[BufferId]*IcmpSequence{}
@@ -461,6 +471,7 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 				// clean up
 				if sequence == self.sequences[bufferId] {
 					delete(self.sequences, bufferId)
+					self.flowCounters.unindexed()
 					sourceSequences := self.sourceSequences[sequence.source]
 					delete(sourceSequences, bufferId)
 					if 0 == len(sourceSequences) {
@@ -475,6 +486,7 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 
 	memory, admitted := reserveNatMemory(self.icmpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket))
 	if !admitted {
+		self.flowCounters.packetLedgerRefused(self.icmpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket))
 		return false, nil
 	}
 	accepted := false
@@ -498,7 +510,11 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 	if before := self.icmpBufferSettings.beforeSequenceSendForTest; before != nil {
 		before(sequence)
 	}
-	if success, err := sequence.send(sendItem, timeout); err == nil {
+	if success, full, err := sequence.sendReportingFull(sendItem, timeout); err == nil {
+		if full {
+			// dropped: the caller returns the echo
+			self.flowCounters.flowQueueFullDropped()
+		}
 		accepted = success
 		return success, nil
 	} else if sequence == createdSequence {
@@ -511,7 +527,11 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 			return false, nil
 		}
 		var err error
-		accepted, err = sequence.send(sendItem, timeout)
+		var full bool
+		accepted, full, err = sequence.sendReportingFull(sendItem, timeout)
+		if full {
+			self.flowCounters.flowQueueFullDropped()
+		}
 		return accepted, err
 	}
 }
@@ -529,6 +549,7 @@ func (self *IcmpBuffer[BufferId]) removeSequenceWithLock(bufferId BufferId, sequ
 		return
 	}
 	delete(self.sequences, bufferId)
+	self.flowCounters.unindexed()
 	sourceSequences := self.sourceSequences[sequence.source]
 	delete(sourceSequences, bufferId)
 	if len(sourceSequences) == 0 {
@@ -693,61 +714,68 @@ func (self *IcmpSequence) IpPath() *IpPath {
 }
 
 func (self *IcmpSequence) send(sendItem *IcmpSendItem, timeout time.Duration) (bool, error) {
+	accepted, _, err := self.sendReportingFull(sendItem, timeout)
+	return accepted, err
+}
+
+// As send, and whether a refusal was the queue still full at the timeout (at
+// once for zero), which leaves sendItem with its caller.
+func (self *IcmpSequence) sendReportingFull(sendItem *IcmpSendItem, timeout time.Duration) (accepted bool, full bool, err error) {
 	self.sendMutex.Lock()
 	defer self.sendMutex.Unlock()
 
 	select {
 	case <-self.ctx.Done():
-		return false, errors.New("Done.")
+		return false, false, errors.New("Done.")
 	default:
 	}
 
 	if !self.idleCondition.UpdateOpen() {
-		return false, nil
+		return false, false, nil
 	}
 	defer self.idleCondition.UpdateClose()
 	self.transferState.update(sendItem.source, sendItem.transferKey)
 
 	select {
 	case <-self.ctx.Done():
-		return false, errors.New("Done.")
+		return false, false, errors.New("Done.")
 	default:
 	}
 
 	// fast path without arming a timer
 	select {
 	case self.sendItems <- sendItem:
-		return true, nil
+		return true, false, nil
 	default:
 	}
 
 	if timeout < 0 {
 		select {
 		case <-self.ctx.Done():
-			return false, errors.New("Done.")
+			return false, false, errors.New("Done.")
 		case self.sendItems <- sendItem:
-			return true, nil
+			return true, false, nil
 		}
 	} else if timeout == 0 {
 		select {
 		case <-self.ctx.Done():
-			return false, errors.New("Done.")
+			return false, false, errors.New("Done.")
 		case self.sendItems <- sendItem:
-			return true, nil
+			return true, false, nil
 		default:
-			return false, nil
+			return false, true, nil
 		}
 	} else {
 		timeoutChan := resetOrCreateTimer(&self.sendTimer, timeout)
 		select {
 		case <-self.ctx.Done():
 			self.sendTimer.Stop()
-			return false, errors.New("Done.")
+			return false, false, errors.New("Done.")
 		case self.sendItems <- sendItem:
 			self.sendTimer.Stop()
-			return true, nil
+			return true, false, nil
 		case <-timeoutChan:
-			return false, nil
+			return false, true, nil
 		}
 	}
 }
