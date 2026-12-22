@@ -55,7 +55,7 @@ func TestMemoryBoundTransferForwardSequenceRetiresIdleDestinations(t *testing.T)
 	_ = orderedMessagePools()
 	for _, destinationCount := range []int{16, 256} {
 		synctest.Test(t, func(t *testing.T) {
-			fixture := newForwardAdmissionFixture(t, -1, 0)
+			fixture := newForwardAdmissionFixture(t, 0, 0)
 			idleTimeout := fixture.client.settings.ForwardBufferSettings.IdleTimeout
 
 			if accepted := forwardToNewDestinations(fixture, destinationCount, time.Second); accepted != destinationCount {
