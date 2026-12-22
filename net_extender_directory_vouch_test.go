@@ -5,6 +5,7 @@ package connect
 import (
 	"crypto/ed25519"
 	"net/netip"
+	"runtime"
 	"testing"
 	"time"
 
@@ -368,7 +369,7 @@ func TestExtenderDirectoryVouchForgetsGatedKeysWithTheRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := directory.ApplyReleaseRecord(gatedRecord, directory.ResetGeneration()); err != nil {
+	if _, err := directory.ApplyRecord(gatedRecord, ExtenderSourceRelease); err != nil {
 		t.Fatal(err)
 	}
 	openPublicKey := newTestExtenderKey(t)
@@ -461,5 +462,55 @@ func TestExtenderDirectoryVouchesARecordTheRemovalPolicyPruned(t *testing.T) {
 	}
 	if !verify(peerPublicKey) {
 		t.Fatal("the key of a record the removal policy pruned is not vouched for")
+	}
+}
+
+// The directory's estimate of what it keeps covers its vouched keys, within a
+// third over: 2048 keys of records the active cap evicted, in a directory
+// that holds one record. The measured kept size varies a little with the build
+// and runtime (about 153 bytes a key here), so the bound allows more than the
+// quarter the estimate was rounded to.
+func TestExtenderDirectoryHeldByteCountEstimateCoversItsVouchedKeys(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	clock := newTestClock()
+	directory, rootPrivateKey, _ := newTestVouchDirectory(t, clock, nil)
+	const count = 2048
+	records := make([]*protocol.ExtenderRecord, 0, count+1)
+	for i := range count + 1 {
+		records = append(records, signTestRecord(
+			t, rootPrivateKey, newTestExtenderKey(t), clock.Now(), clock.Now().Add(24*time.Hour), testExtenderAddress(testCapIp(i).String()),
+		))
+	}
+	// the one record the directory holds is measured with the keys, as the
+	// estimate counts it
+	emptyByteCount := directory.HeldByteCountEstimate()
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	for _, record := range records {
+		// not a network event, so the event ring keeps nothing (K4)
+		if _, err := directory.ApplyRecord(record, ExtenderSourceDns); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	// the wire records are live on both sides of the measure
+	runtime.KeepAlive(records)
+
+	if vouchedKeyCount := directory.VouchedKeyCount(); vouchedKeyCount != count {
+		t.Fatalf("vouched key count = %d, expected %d", vouchedKeyCount, count)
+	}
+	keptByteCount := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+	estimateByteCount := int64(directory.HeldByteCountEstimate() - emptyByteCount)
+	t.Logf("%d vouched keys and a record: kept %d bytes, estimated %d", count, keptByteCount, estimateByteCount)
+	if estimateByteCount < keptByteCount {
+		t.Errorf("the estimate %d is under the %d bytes the directory keeps", estimateByteCount, keptByteCount)
+	}
+	if 4*keptByteCount < 3*estimateByteCount {
+		t.Errorf("the estimate %d is more than a third over the %d bytes the directory keeps", estimateByteCount, keptByteCount)
 	}
 }

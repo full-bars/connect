@@ -182,3 +182,29 @@ func memoryTargetScaledCount(memoryTargetByteCount ByteCount, unscaledCount int,
 	scaledCount := int(memoryTargetScale(memoryTargetByteCount) * float64(unscaledCount))
 	return max(floorCount, scaledCount)
 }
+
+var lowMemoryTierBudgetByteCount = mib(32)
+
+// MemoryLowTierCount sizes a default count from the process sizing target
+// (memoryTargetLowTierCount).
+func MemoryLowTierCount(unscaledCount int, lowTierCount int) int {
+	return memoryTargetLowTierCount(MemoryBudget(), unscaledCount, lowTierCount)
+}
+
+// memoryTargetLowTierCount sizes a count that no ledger charges, whose
+// linearly scaled value would still be far past what the low-memory tier can
+// hold: lowTierCount at a target at or below lowMemoryTierBudgetByteCount,
+// unscaledCount with no target or at or above the reference, and linear
+// between the two, so Android's 64 MiB, the desktop and an unset target keep
+// the unscaled default.
+func memoryTargetLowTierCount(memoryTargetByteCount ByteCount, unscaledCount int, lowTierCount int) int {
+	if memoryTargetByteCount <= 0 || referenceMemoryBudgetByteCount <= memoryTargetByteCount {
+		return unscaledCount
+	}
+	if memoryTargetByteCount <= lowMemoryTierBudgetByteCount {
+		return lowTierCount
+	}
+	fraction := float64(memoryTargetByteCount-lowMemoryTierBudgetByteCount) /
+		float64(referenceMemoryBudgetByteCount-lowMemoryTierBudgetByteCount)
+	return lowTierCount + int(fraction*float64(unscaledCount-lowTierCount))
+}
