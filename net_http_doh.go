@@ -865,7 +865,7 @@ type dohCacheLifecycle struct {
 	stateLock sync.Mutex
 	closing   bool
 	retired   atomic.Bool
-	workers sync.WaitGroup
+	workers   sync.WaitGroup
 	// the dial paths the lifecycle's dials go through (holdDial), until
 	// shutdown lets go of them
 	heldDials []*dohHeldDial
