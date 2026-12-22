@@ -51,6 +51,10 @@ func testExtenderDirectoryJsonEnvelope(t *testing.T, directory *ExtenderDirector
 				t.Fatal(err)
 			}
 			storeRecord.Record = recordBytes
+			if keyRecord.seed {
+				storeRecord.RecordSource = ExtenderSourceSeed
+			}
+			storeRecord.RecordPostQuantum = keyRecord.recordPostQuantumOutcome
 		}
 		if keyRecord.revocation != nil {
 			revocationBytes, err := proto.Marshal(keyRecord.revocation)
@@ -58,6 +62,7 @@ func testExtenderDirectoryJsonEnvelope(t *testing.T, directory *ExtenderDirector
 				t.Fatal(err)
 			}
 			storeRecord.Revocation = revocationBytes
+			storeRecord.RevocationPostQuantum = keyRecord.revocationPostQuantumOutcome
 		}
 		state.Records = append(state.Records, storeRecord)
 	}
@@ -118,11 +123,12 @@ type testFormatMessages struct {
 }
 
 // A directory holding one of every kind of entry the store keeps -- a record
-// with two addresses and a post-quantum proof, a feed record, a revoked
-// record, a revocation with no record, a dns address, a manual one, local
-// evidence, the operator's country and its platform -- closed, so its last
-// save is in `store`. It has no root keys: a directory that loads its store
-// keeps every record without them.
+// with two addresses and a post-quantum proof, which an extender's directory
+// keeps (KeepPostQuantumProofs), each message with the outcome of its PQ-on
+// check, a feed record, a revoked record, a revocation with no record, a dns
+// address, a manual one, local evidence, the operator's country and its
+// platform -- closed, so its last save is in `store`. It has no root keys: a
+// directory that loads its store keeps every record without them.
 func newTestFormatDirectory(
 	t *testing.T,
 	clock *testClock,
@@ -131,7 +137,11 @@ func newTestFormatDirectory(
 	t.Helper()
 	directory, rootPrivateKey := newTestExtenderDirectory(t, clock, func(settings *ExtenderDirectorySettings) {
 		settings.Store = store
+		settings.KeepPostQuantumProofs = true
 	})
+	// a PQ-on check in log mode, which applies each message whatever its
+	// outcome: malformed for the made-up proofs, unavailable for none
+	directory.SetPostQuantumPolicy(newPlatformAuthTestPolicy(t, platformAuthTestKey(t, 0x01), nil))
 	messages := &testFormatMessages{
 		keyHexRecords:     map[string]*protocol.ExtenderRecord{},
 		keyHexRevocations: map[string]*protocol.ExtenderRevocation{},
@@ -194,6 +204,7 @@ func newTestLoadedDirectory(t *testing.T, clock *testClock, stateBytes []byte) (
 	settings.Now = clock.Now
 	settings.NetworkHosts = []string{testExtenderNetworkHost}
 	settings.Store = store
+	settings.KeepPostQuantumProofs = true
 	ctx, cancel := context.WithCancel(context.Background())
 	directory := NewExtenderDirectory(ctx, settings)
 	t.Cleanup(func() {
@@ -217,7 +228,7 @@ func TestExtenderDirectoryStoreEnvelopeFieldsAreTheOnesSaveWrites(t *testing.T) 
 		},
 		{
 			storeType:  reflect.TypeFor[extenderDirectoryStoreRecord](),
-			expectTags: []string{"public_key", "record,omitempty", "revocation,omitempty", "record_source,omitempty"},
+			expectTags: []string{"public_key", "record,omitempty", "revocation,omitempty", "record_source,omitempty", "record_post_quantum,omitempty", "revocation_post_quantum,omitempty"},
 		},
 	}
 	for _, c := range cases {
@@ -246,6 +257,13 @@ func TestExtenderDirectoryStoreMatchesTheJsonEnvelope(t *testing.T) {
 		t.Fatalf("streams = %d and saves = %d, expected every save streamed", streamStore.streamCount, streamStore.saveCount)
 	}
 	assertTestSameBytes(t, "streamed", streamStore.stateBytes, testExtenderDirectoryJsonEnvelope(t, streamDirectory))
+
+	// each outcome field is written, so the reference holds the save to it
+	for _, field := range []string{`"record_post_quantum":"malformed"`, `"record_post_quantum":"unavailable"`, `"revocation_post_quantum":"malformed"`} {
+		if !bytes.Contains(stateBytes, []byte(field)) {
+			t.Fatalf("the envelope has no %s", field)
+		}
+	}
 
 	state := &extenderDirectoryStoreState{}
 	if err := json.Unmarshal(stateBytes, state); err != nil {
@@ -330,6 +348,16 @@ func TestExtenderDirectoryLoadsTheJsonEnvelope(t *testing.T) {
 				t.Errorf("%s: the loaded record is not the saved one", keyHex)
 			case !proto.Equal(loadedKeyRecord.revocation, keyRecord.revocation):
 				t.Errorf("%s: the loaded revocation is not the saved one", keyHex)
+			case loadedKeyRecord.recordPostQuantumOutcome != keyRecord.recordPostQuantumOutcome ||
+				loadedKeyRecord.revocationPostQuantumOutcome != keyRecord.revocationPostQuantumOutcome:
+				t.Errorf(
+					"%s: post-quantum outcomes %q and %q, expected %q and %q",
+					keyHex,
+					loadedKeyRecord.recordPostQuantumOutcome,
+					loadedKeyRecord.revocationPostQuantumOutcome,
+					keyRecord.recordPostQuantumOutcome,
+					keyRecord.revocationPostQuantumOutcome,
+				)
 			}
 		}
 		for keyHex, record := range messages.keyHexRecords {
