@@ -21739,6 +21739,11 @@ func (self *ForwardSequence) Run() {
 				self.reclaimIdleSince.Store(idleSince)
 				self.reclaimDeclinedModId.Store(0)
 				publishedIdleSince = idleSince
+				if len(self.packs) == 0 && self.forwardBuffer != nil {
+					self.forwardBuffer.mutex.Lock()
+					self.forwardBuffer.notifySequenceAdmissionWithLock()
+					self.forwardBuffer.mutex.Unlock()
+				}
 			}
 		}
 		select {
@@ -21759,10 +21764,24 @@ func (self *ForwardSequence) Run() {
 			// and not yet taken holds it too: a close now would drop it.
 			idle := requestedIdleSince == publishedIdleSince && len(self.packs) == 0
 			if idle && self.idleCondition.Close(checkpointId) {
-				if self.log.V(1).Enabled() {
-					self.log.Infof("[f]exit idle reclaim %s->%s s(%s)", self.clientTag, self.destination.DestinationId, self.destination.StreamId)
+				// A Pack that opened before the checkpoint may have queued its frame
+				// between the emptiness check and Close. Close succeeds only after
+				// every open Pack update has ended and refuses later ones, so any
+				// frame already accepted is in the channel here and must be written
+				// before the sequence exits.
+				for {
+					select {
+					case forwardPack, ok := <-self.packs:
+						if !processPack(forwardPack, ok) {
+							return
+						}
+					default:
+						if self.log.V(1).Enabled() {
+							self.log.Infof("[f]exit idle reclaim %s->%s s(%s)", self.clientTag, self.destination.DestinationId, self.destination.StreamId)
+						}
+						return
+					}
 				}
-				return
 			}
 			if idle && self.idleCondition.Checkpoint() == checkpointId {
 				// Declined with no activity since this pass: only a Pack open
