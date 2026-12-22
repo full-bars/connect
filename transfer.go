@@ -674,7 +674,7 @@ func DefaultClientSettingsWithBufferSizeAndMemoryTarget(bufferSize int, memoryTa
 		SendBufferSettings:      defaultSendBufferSettingsWithMemoryTarget(bufferSize, memoryTargetByteCount),
 		ReceiveBufferSettings:   defaultReceiveBufferSettingsWithMemoryTarget(bufferSize, memoryTargetByteCount),
 		ForwardBufferSettings:   DefaultForwardBufferSettingsWithBufferSize(bufferSize),
-		ContractManagerSettings: DefaultContractManagerSettingsWithBufferSize(bufferSize),
+		ContractManagerSettings: defaultContractManagerSettingsWithMemoryTarget(bufferSize, memoryTargetByteCount),
 		ControlSyncOobSettings:  DefaultControlSyncOobSettings(),
 		StreamManagerSettings:   DefaultStreamManagerSettings(),
 		PeerManagerSettings:     DefaultPeerManagerSettings(),
@@ -10585,18 +10585,20 @@ func (self *SendSequence) Run() {
 			// self.client.ContractManager().FlushContractQueue(contractKey, true)
 		}
 
-		// Lifetime pointers must disappear before send-item pool ownership moves.
-		self.ackLifetimes.clear()
-		self.releaseRetainedSendItems(errors.New("Send sequence closed."))
-
 		// flush queued contracts (used ids were closed above). Keyed by
 		// (EncryptionRole, EncryptionCompanion) so this exit-flush doesn't discard
 		// a peer-paired sequence's pending contracts — the EC carrier and normal
-		// data are separate sequences to the same destination.
+		// data are separate sequences to the same destination. Before the
+		// Packs' callbacks: a send they make goes to this sequence's
+		// replacement, whose contracts queue under the same key.
 		self.client.ContractManager().FlushContractQueue(
 			self.contractMetadata().key,
 			true,
 		)
+
+		// Lifetime pointers must disappear before send-item pool ownership moves.
+		self.ackLifetimes.clear()
+		self.releaseRetainedSendItems(errors.New("Send sequence closed."))
 
 		self.closeContractMultiRouteWriter()
 
