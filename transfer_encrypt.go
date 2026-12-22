@@ -4353,19 +4353,25 @@ func (self *EncryptionSessionManager) getOrCreateWithLock(peerId Id, role sequen
 }
 
 // retireIdleSessionWithLock makes room at the session limit: it retires the
-// least recently active session that no sequence references and that has no
-// handshake in flight, which its idle reaper would retire once IdleTimeout
-// passed, and reports whether there was one. Sessions outlive their sequences
-// by IdleTimeout, so without this a client whose peers come and go would
-// refuse every new peer's session, and with it the peer's sequences, for
-// that long once the limit is reached. A referenced or establishing session
-// is never retired, so with every session in use the caller is refused as
-// before. The retired session leaves the map and the live count at once, so
-// the caller's session takes its place; its supervisor tears it down on its
-// own goroutine and does not count it out again. A peer still sealing to it
-// re-handshakes through the unknown-wrap nack, as after an idle reap. Caller
-// holds stateLock.
+// least recently active session that no sequence references, has no handshake
+// in flight, and (if already established) has been idle for at least
+// IdleTimeout, which its idle reaper would retire once IdleTimeout passed, and
+// reports whether there was one. Sessions outlive their sequences by
+// IdleTimeout, so without this a client whose peers come and go would refuse
+// every new peer's session, and with it the peer's sequences, for that long
+// once the limit is reached. A referenced or establishing session is never
+// retired, so with every session in use the caller is refused as before. The
+// retired session leaves the map and the live count at once, so the caller's
+// session takes its place; its supervisor tears it down on its own goroutine
+// and does not count it out again. A peer still sealing to it re-handshakes
+// through the unknown-wrap nack, as after an idle reap. Caller holds
+// stateLock.
 func (self *EncryptionSessionManager) retireIdleSessionWithLock() bool {
+	idleTimeout := time.Duration(0)
+	if self.settings != nil {
+		idleTimeout = self.settings.IdleTimeout
+	}
+	now := time.Now()
 	var retireKey sessionKey
 	var retireSession *peerEncryptionSession
 	var retireActivityTime time.Time
@@ -4376,7 +4382,16 @@ func (self *EncryptionSessionManager) retireIdleSessionWithLock() bool {
 		idle, activityTime := func() (bool, time.Time) {
 			s.stateLock.Lock()
 			defer s.stateLock.Unlock()
-			return s.refs <= 0 && !s.handshakeInFlightLocked(), s.lastActivityTime
+			if 0 < s.refs || s.handshakeInFlightLocked() {
+				return false, time.Time{}
+			}
+			// Never drop an established peer session before IdleTimeout expires:
+			// the peer may still send wrapped frames for that session and this
+			// side has no receive-side recovery path.
+			if s.establishedEpoch != nil && 0 < idleTimeout && now.Sub(s.lastActivityTime) < idleTimeout {
+				return false, time.Time{}
+			}
+			return true, s.lastActivityTime
 		}()
 		if idle && (retireSession == nil || activityTime.Before(retireActivityTime)) {
 			retireKey = key
