@@ -156,7 +156,7 @@ func TestEncryptionSessionLimitPreservesEstablishedSessionBeforeIdleTimeout(t *t
 	clientSettings.EncryptionSettings.MaxSessionCount = 2
 	clientSettings.EncryptionSettings.IdleTimeout = 5 * time.Minute
 
-	client := NewClient(ctx, NewId(), &closeReportTestOob{}, clientSettings)
+	client := NewClient(ctx, NewId(), NewNoContractClientOob(), clientSettings)
 	defer client.Close()
 
 	mgr := client.EncryptionSessionManager()

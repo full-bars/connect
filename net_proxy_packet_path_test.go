@@ -236,6 +236,7 @@ func TestProxiedSpaceProbeWalkTriesOnlyTcp(t *testing.T) {
 			context.Background(),
 			c.connectSettings,
 			directory,
+			true,
 			candidates[0],
 			1,
 			time.Second,

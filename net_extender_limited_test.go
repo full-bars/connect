@@ -213,6 +213,7 @@ func TestProbeExtenderCandidateRecordsALimitAndNoFailure(t *testing.T) {
 		context.Background(),
 		nil,
 		directory,
+		true,
 		candidate,
 		2,
 		5*time.Second,
