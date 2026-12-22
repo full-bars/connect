@@ -4996,6 +4996,29 @@ func NewBlockingApiCallback[R any](ctx context.Context) (ApiCallback[R], chan Ap
 	return apiCallback, c
 }
 
+func httpOriginPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+func sameHttpOrigin(a *url.URL, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		httpOriginPort(a) == httpOriginPort(b)
+}
+
 func HttpPostWithStrategyRaw(
 	ctx context.Context,
 	clientStrategy *ClientStrategy,
@@ -5060,8 +5083,9 @@ func httpPostWithStrategyRaw(
 	if err != nil {
 		return nil, err
 	}
-	if clock := platformClockFromContext(ctx); clock != nil && r.response != nil {
-		// any answer, an error status too, is the platform's
+	if clock := platformClockFromContext(ctx); clock != nil && r.response != nil &&
+		r.response.Request != nil && sameHttpOrigin(request.URL, r.response.Request.URL) {
+		// any answer from the configured origin, an error status too, is the platform's
 		clock.observeHttpDate(r.response.Header, sendTime, time.Now())
 	}
 
