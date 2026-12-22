@@ -713,6 +713,7 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		HeartbeatInterval: 60 * time.Second,
 
 		SecurityPolicyGenerator: DefaultSecurityPolicyWithStats,
+		SmtpGuardSettings:       DefaultSmtpGuardSettings(),
 
 		// the epoch for flushing block action and packet stats events to listeners
 		EventEpoch:                  1 * time.Second,
@@ -1977,6 +1978,11 @@ type MultiClientSettings struct {
 	QuarantineReentryRamp time.Duration
 
 	SecurityPolicyGenerator func(context.Context, *SecurityPolicyStatsCollector) SecurityPolicy
+	// The bounds of the device's own smtp guard, which checks TCP/465 and 587
+	// egress, and their alternate submission ports' (smtpStandardPort), before
+	// any other policy and has no memory budget. Nil is
+	// DefaultSmtpGuardSettings at the guard's first inspection.
+	SmtpGuardSettings *SmtpGuardSettings
 
 	// the epoch for flushing block action and packet stats events to listeners
 	EventEpoch time.Duration
@@ -3419,6 +3425,7 @@ func NewRemoteUserNatMultiClient(
 	}
 	// every count recorded through the counters wakes a parked event epoch
 	multiClient.packetStatsCounters.changed = multiClient.eventEpochChange
+	multiClient.smtpEgressGuard.settings = settings.SmtpGuardSettings
 	// before any window reads it through the limited window's sizing
 	multiClient.limitedWindowSizeFractionBits.Store(math.Float64bits(settings.LimitedWindowSizeFraction))
 	if settings.IpAssocSettings != nil {
@@ -7587,23 +7594,33 @@ func (self *RemoteUserNatMultiClient) neverLocalSmtpAttempt() {
 	HandleError(attempt)
 }
 
+// rejectSmtpPacket refuses a packet the smtp guard rejected: an unencrypted
+// segment, or a new connection past the device's mail connection limit
+// (connectionLimited, SmtpGuardSettings.MaxOwnerConnectionCount), with a reset
+// to the app.
 func (self *RemoteUserNatMultiClient) rejectSmtpPacket(
 	source TransferPath,
 	provideMode protocol.ProvideMode,
 	ipPath *IpPath,
 	packet []byte,
+	connectionLimited bool,
 ) {
 	decision, _, _ := self.smtpBlockActionParts(ipPath)
 	byteCount := ByteCount(len(packet))
 	if decision != nil && self.blockActionCollector.hasCallbacks() {
-		// Encryption enforcement is not overridable. Pass no match so a user
-		// override is not reported as the cause of this mandatory rejection.
+		// Encryption enforcement and the connection limit are not
+		// overridable. Pass no match so a user override is not reported as
+		// the cause of this mandatory rejection.
 		self.blockActionCollector.add(decision, true, false, nil, BlockActionReasonSecuritySmtp, byteCount)
 	}
 	self.packetStatsCounters.blockEgressPacketCount.Add(1)
 	self.packetStatsCounters.blockEgressByteCount.Add(int64(byteCount))
 	self.eventEpochChange()
-	self.logSparseSendDrop("smtp encryption", &self.sendSmtpDropCount, errSmtpEncryptionRequired)
+	if connectionLimited {
+		self.logSparseSendDrop("smtp connection limit", &self.sendSmtpDropCount, errSmtpConnectionLimit)
+	} else {
+		self.logSparseSendDrop("smtp encryption", &self.sendSmtpDropCount, errSmtpEncryptionRequired)
+	}
 	deliverTcpPolicyReset(self.deliverReceivePacket, source, provideMode, ipPath, packet)
 }
 
@@ -7751,7 +7768,8 @@ func (self *RemoteUserNatMultiClient) sendPacketWithPolicy(
 	}
 	// Port 25 is a deliberate local-only route and must be selected before
 	// CFAA inspection (which classifies privileged SMTP as a drop). Ports
-	// 465/587 remain provider-routed only while their SMTP/TLS stream validates.
+	// 465/587 and their alternates (smtpStandardPort) remain provider-routed
+	// only while their SMTP/TLS stream validates.
 	if smtpRoutesLocally(ipPath) {
 		if ipPath.Syn && !ipPath.Ack {
 			self.logSmtpPolicyOutcome(ipPath, "local")
@@ -7764,9 +7782,17 @@ func (self *RemoteUserNatMultiClient) sendPacketWithPolicy(
 		self.logSmtpPolicyOutcome(ipPath, "encrypted")
 	case smtpEgressMilestoneRejected:
 		self.logSmtpPolicyOutcome(ipPath, "rejected")
+	case smtpEgressMilestoneConnectionLimited:
+		self.logSmtpPolicyOutcome(ipPath, "connection-limited")
 	}
 	if smtpVerdict == smtpEgressReject {
-		self.rejectSmtpPacket(source, provideMode, ipPath, packet)
+		self.rejectSmtpPacket(
+			source,
+			provideMode,
+			ipPath,
+			packet,
+			smtpMilestone == smtpEgressMilestoneConnectionLimited,
+		)
 		return false
 	}
 	r, securityDecision, err := inspectEgressDetailed(self.securityPolicy, relationship, ipPath, payload)
