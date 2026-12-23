@@ -2762,7 +2762,11 @@ type udpReceiveDispatchItem struct {
 type udpReceiveDispatchShard struct {
 	ctx       context.Context
 	startOnce sync.Once
+	// items is made by startShard, so an idle shard holds no queue. Read it
+	// only after startShard (producers and the worker) or after every producer
+	// has joined (terminal drain, where nil means nothing was ever queued).
 	items     chan udpReceiveDispatchItem
+	queueSize int
 	batchSize int
 	// Prepared actors are asynchronous producers. Closing this small gate
 	// before the final drain prevents a late publication after worker exit.
@@ -2789,7 +2793,7 @@ func newUdpReceiveDispatcher(ctx context.Context, settings *UdpBufferSettings) *
 	for i := range dispatcher.shards {
 		dispatcher.shards[i] = udpReceiveDispatchShard{
 			ctx:       ctx,
-			items:     make(chan udpReceiveDispatchItem, max(0, settings.SequenceBufferSize)),
+			queueSize: max(0, settings.SequenceBufferSize),
 			batchSize: max(1, settings.WriteBatchSize),
 		}
 	}
@@ -2833,6 +2837,7 @@ func (dispatcher *udpReceiveDispatcher) enqueue(sequence *UdpSequence, packet []
 
 func (dispatcher *udpReceiveDispatcher) startShard(shard *udpReceiveDispatchShard) {
 	shard.startOnce.Do(func() {
+		shard.items = make(chan udpReceiveDispatchItem, shard.queueSize)
 		dispatcher.waitGroup.Add(1)
 		go HandleError(func() {
 			defer dispatcher.waitGroup.Done()

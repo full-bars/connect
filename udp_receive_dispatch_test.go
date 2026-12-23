@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/urnetwork/connect/protocol"
@@ -118,6 +119,15 @@ func TestUdpReceiveDispatcherAggregateQueueIsFlowIndependent(t *testing.T) {
 	settings.ReceiveShardCount = 3
 	dispatcher := newUdpReceiveDispatcher(ctx, settings)
 
+	// an idle shard holds no queue
+	for i := range dispatcher.shards {
+		if dispatcher.shards[i].items != nil {
+			t.Fatalf("idle shard %d holds a queue of %d", i, cap(dispatcher.shards[i].items))
+		}
+	}
+	for i := range dispatcher.shards {
+		dispatcher.startShard(&dispatcher.shards[i])
+	}
 	totalCapacity := 0
 	for i := range dispatcher.shards {
 		totalCapacity += cap(dispatcher.shards[i].items)
@@ -141,6 +151,45 @@ func TestUdpReceiveDispatcherAggregateQueueIsFlowIndependent(t *testing.T) {
 	if afterCapacity != totalCapacity {
 		t.Fatalf("queue capacity grew with flow count: %d -> %d", totalCapacity, afterCapacity)
 	}
+}
+
+func TestUdpReceiveDispatcherAllocatesOnlyTheShardInUse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		settings := DefaultUdpBufferSettingsWithBufferSize(7)
+		settings.ReceiveShardCount = 4
+		dispatcher := newUdpReceiveDispatcher(ctx, settings)
+		received := 0
+		sequence := newDispatchTestSequence(ctx, dispatcher, func(TransferPath, protocol.ProvideMode, *IpPath, []byte) {
+			received++
+		})
+		if !dispatcher.enqueue(sequence, MessagePoolGet(8)) {
+			t.Fatal("packet was not admitted")
+		}
+		synctest.Wait()
+		if received != 1 {
+			t.Fatalf("received %d packets, want 1", received)
+		}
+		for i := range dispatcher.shards {
+			want := 0
+			if i == sequence.receiveShard {
+				want = settings.SequenceBufferSize
+			}
+			if got := cap(dispatcher.shards[i].items); got != want {
+				t.Fatalf("shard %d queue capacity=%d, want %d", i, got, want)
+			}
+		}
+		cancel()
+		dispatcher.waitForLifecycle()
+		sequence.Close()
+	})
+}
+
+func TestUdpReceiveDispatcherTerminalWaitWithoutTraffic(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	dispatcher := newUdpReceiveDispatcher(ctx, DefaultUdpBufferSettingsWithBufferSize(7))
+	cancel()
+	dispatcher.waitForLifecycle()
 }
 
 func BenchmarkUdpReceiveDispatcher(b *testing.B) {
