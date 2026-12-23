@@ -5930,7 +5930,9 @@ func (self *TcpSequence) applyEstablishedPureAck(
 	}
 
 	self.mutex.Lock()
-	if !self.established {
+	// A keepalive needs a reply. Let the ordered worker send it without
+	// holding the admission lock across the receive callback.
+	if !self.established || tcp.seq == self.sendSeq-1 {
 		self.mutex.Unlock()
 		return false
 	}
@@ -7208,7 +7210,11 @@ func (self *TcpSequence) Run() {
 			if itemSequenceByteCount == 0 {
 				// Pure ACKs consume no sequence space. Their independent return-path
 				// window update was applied above regardless of callback ordering.
+				keepalive := sendItem.tcp.ack && sendItem.tcp.seq == nextSeq-1
 				returnSendItem(sendItem)
+				if keepalive {
+					sendCurrentAck(false)
+				}
 				return true
 			}
 
