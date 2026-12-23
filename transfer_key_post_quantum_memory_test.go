@@ -4,9 +4,7 @@ package connect
 
 import (
 	"crypto/ed25519"
-	"runtime"
 	"testing"
-	"weak"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -26,24 +24,29 @@ func TestClientKeyManagerReleasesThePostQuantumPrivateKey(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	signer, err := manager.postQuantumSigner(privateKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// while it is in use, a second signer is the same key
-	again, err := manager.postQuantumSigner(privateKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if signer != again {
-		t.Fatal("a key in use was expanded again")
+	if manager.postQuantumSigner != nil {
+		t.Fatal("the client key manager keeps the expanded private key after a proof")
 	}
 
-	held := weak.Make(signer)
-	signer, again = nil, nil
-	runtime.GC()
-	if held.Value() != nil {
-		t.Fatal("the client key manager keeps the expanded private key")
+	// proofs that overlap share one derivation
+	first, err := manager.acquirePostQuantumSigner(privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := manager.acquirePostQuantumSigner(privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != second {
+		t.Fatal("a key in use was expanded again")
+	}
+	manager.releasePostQuantumSigner(first)
+	if manager.postQuantumSigner != second {
+		t.Fatal("the key was dropped while a proof still held it")
+	}
+	manager.releasePostQuantumSigner(second)
+	if manager.postQuantumSigner != nil {
+		t.Fatal("the last release kept the expanded private key")
 	}
 
 	// the next proof expands the same key from the seed

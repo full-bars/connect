@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"math"
 	"sync"
-	"weak"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -90,10 +89,13 @@ type ClientKeyManager struct {
 	// cleared by a rotation. Guarded by stateLock.
 	//
 	// Only the binding is kept. The expanded private key is about 84 KiB and is
-	// derived from the Ed25519 seed to sign; the weak pointer lets proofs that
-	// run before the next garbage collection share one derivation.
-	postQuantumSignerCache weak.Pointer[mldsa.PrivateKey]
-	postQuantumKey         *protocol.ClientPostQuantumKey
+	// derived from the Ed25519 seed to sign. Proofs that overlap, as at connect
+	// when many sessions establish at once, share one derivation, and the last
+	// to finish drops it. postQuantumSignerLock guards it and is never held
+	// with stateLock.
+	postQuantumSignerLock sync.Mutex
+	postQuantumSigner     *clientPostQuantumSigner
+	postQuantumKey        *protocol.ClientPostQuantumKey
 	// The constructor owns this value alongside the original close-report domain.
 	historyDomainHash [32]byte
 	// The settings' skip, unless the constructor found a reader of the key.
@@ -308,7 +310,6 @@ func (self *ClientKeyManager) SetSeed(seed []byte) error {
 			self.privateKey = privateKey
 			self.publicKey = publicKey
 			// the post-quantum key belongs to the seed it was derived from
-			self.postQuantumSignerCache = weak.Pointer[mldsa.PrivateKey]{}
 			self.postQuantumKey = nil
 			self.registrationUpdates.Set(clientKeyRegistrationGeneration{publicKey: [ed25519.PublicKeySize]byte(publicKey), generation: current.generation + 1})
 		}
@@ -322,7 +323,6 @@ func (self *ClientKeyManager) SetSeed(seed []byte) error {
 	self.privateKey = privateKey
 	self.publicKey = publicKey
 	// the post-quantum key belongs to the seed it was derived from
-	self.postQuantumSignerCache = weak.Pointer[mldsa.PrivateKey]{}
 	self.postQuantumKey = nil
 	// the platform holds the old key until the new one is acknowledged
 	self.publicationGeneration += 1
@@ -607,35 +607,46 @@ func (self *ClientKeyManager) postQuantumKeys() (ed25519.PrivateKey, *protocol.C
 	return privateKey, self.postQuantumKey, publicKey, nil
 }
 
-// The post-quantum private key that belongs to privateKey. The caller's
-// reference is the only strong one, see postQuantumSignerCache.
-func (self *ClientKeyManager) postQuantumSigner(privateKey ed25519.PrivateKey) (*mldsa.PrivateKey, error) {
-	current := func() bool {
-		return bytes.Equal(self.privateKey, privateKey)
-	}
-	if signer := func() *mldsa.PrivateKey {
-		self.stateLock.RLock()
-		defer self.stateLock.RUnlock()
-		if !current() {
-			return nil
-		}
-		return self.postQuantumSignerCache.Value()
-	}(); signer != nil {
+// An expanded post-quantum private key and the number of proofs signing with it.
+type clientPostQuantumSigner struct {
+	// the Ed25519 key whose seed derived it
+	edPrivateKey ed25519.PrivateKey
+	privateKey   *mldsa.PrivateKey
+	holds        int
+}
+
+// The expanded post-quantum private key that belongs to edPrivateKey, held
+// until releasePostQuantumSigner. Proofs that overlap a derivation wait for it
+// instead of each deriving their own.
+func (self *ClientKeyManager) acquirePostQuantumSigner(edPrivateKey ed25519.PrivateKey) (*clientPostQuantumSigner, error) {
+	self.postQuantumSignerLock.Lock()
+	defer self.postQuantumSignerLock.Unlock()
+	if signer := self.postQuantumSigner; signer != nil && bytes.Equal(signer.edPrivateKey, edPrivateKey) {
+		signer.holds += 1
 		return signer, nil
 	}
-	signer, err := protocol.NewClientPostQuantumPrivateKey(protocol.ClientPostQuantumKeyKind_ClientPostQuantumKeyMlDsa87, privateKey.Seed())
+	privateKey, err := protocol.NewClientPostQuantumPrivateKey(protocol.ClientPostQuantumKeyKind_ClientPostQuantumKeyMlDsa87, edPrivateKey.Seed())
 	if err != nil {
 		return nil, err
 	}
-	self.stateLock.Lock()
-	defer self.stateLock.Unlock()
-	if current() {
-		if cached := self.postQuantumSignerCache.Value(); cached != nil {
-			return cached, nil
-		}
-		self.postQuantumSignerCache = weak.Make(signer)
+	// a signer of a rotated key stays with the proofs that hold it
+	signer := &clientPostQuantumSigner{
+		edPrivateKey: edPrivateKey,
+		privateKey:   privateKey,
+		holds:        1,
 	}
+	self.postQuantumSigner = signer
 	return signer, nil
+}
+
+// Ends one hold of signer. The last hold drops the expanded key.
+func (self *ClientKeyManager) releasePostQuantumSigner(signer *clientPostQuantumSigner) {
+	self.postQuantumSignerLock.Lock()
+	defer self.postQuantumSignerLock.Unlock()
+	signer.holds -= 1
+	if signer.holds == 0 && self.postQuantumSigner == signer {
+		self.postQuantumSigner = nil
+	}
 }
 
 // Signs one epoch's post-quantum identity proof (PQ-IDENTITY.md §3.3) with the
@@ -651,13 +662,14 @@ func (self *ClientKeyManager) newPostQuantumIdentityProof(
 	if err != nil {
 		return nil, err
 	}
-	postQuantumPrivateKey, err := self.postQuantumSigner(privateKey)
+	signer, err := self.acquirePostQuantumSigner(privateKey)
 	if err != nil {
 		return nil, err
 	}
+	defer self.releasePostQuantumSigner(signer)
 	return protocol.NewPostQuantumIdentityProof(
 		postQuantumKey.Kind,
-		postQuantumPrivateKey,
+		signer.privateKey,
 		signerRole,
 		[16]byte(self.client.ClientId()),
 		[16]byte(verifierClientId),
