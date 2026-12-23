@@ -15,6 +15,8 @@ import (
 // tcpFlowThroughNat downloads total bytes over a flow whose client starts at
 // isn, then sends three keepalives and three plain acknowledgements.
 func tcpFlowThroughNat(t *testing.T, isn uint32, total int) (got int64, keepaliveAnswers int64, ackAnswers int64) {
+	// the pool starts its statistics worker on first use, outside the bubble
+	MessagePoolReturn(MessagePoolGet(40))
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()

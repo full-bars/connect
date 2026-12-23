@@ -5653,9 +5653,11 @@ type TcpSequence struct {
 	returnWake          chan struct{}
 	returnCapacity      chan struct{}
 
-	sendMutex         sync.Mutex
-	sendItems         *flowQueue[*TcpSendItem]
-	admissionCapacity *receiveCapacitySignal
+	sendMutex sync.Mutex
+	sendItems *flowQueue[*TcpSendItem]
+	// a keepalive's reply waits in sendItems; guarded by mutex
+	keepaliveReplyQueued bool
+	admissionCapacity    *receiveCapacitySignal
 	// Lazily allocated only when the bounded send queue actually blocks.
 	// sendMutex serializes Reset/Stop.
 	sendTimer *time.Timer
@@ -5930,9 +5932,7 @@ func (self *TcpSequence) applyEstablishedPureAck(
 	}
 
 	self.mutex.Lock()
-	// A keepalive needs a reply. Let the ordered worker send it without
-	// holding the admission lock across the receive callback.
-	if !self.established || tcp.seq == self.sendSeq-1 {
+	if !self.established {
 		self.mutex.Unlock()
 		return false
 	}
@@ -5949,7 +5949,33 @@ func (self *TcpSequence) applyEstablishedPureAck(
 	if self.applySendAckWithLock(tcp) {
 		self.receiveAckCondition().Broadcast()
 	}
+	// A keepalive is an empty segment one sequence number behind the source's
+	// next. An ordinary ACK that a one byte segment or a FIN overtook looks the
+	// same, so its ACK half applies above either way and only the reply queues.
+	queueReply := tcp.seq == self.sendSeq-1 && !self.keepaliveReplyQueued
+	if queueReply {
+		self.keepaliveReplyQueued = true
+	}
 	self.mutex.Unlock()
+
+	if queueReply {
+		// The ordered worker sends the reply, so the receive callback runs
+		// without the admission lock. The item holds no packet, and one per flow
+		// waits at a time. A full queue drops only the reply: the worker is then
+		// behind on upload data that it acknowledges itself.
+		if !self.sendItems.offer(&TcpSendItem{
+			admissionCapacity: self.admissionCapacity,
+			source:            source,
+			transferKey:       transferKey,
+			tcp:               parsedTcp{ack: true, seq: tcp.seq, ackNumber: tcp.ackNumber, windowSize: tcp.windowSize},
+			ackApplied:        true,
+			keepaliveReply:    true,
+		}) {
+			self.mutex.Lock()
+			self.keepaliveReplyQueued = false
+			self.mutex.Unlock()
+		}
+	}
 
 	MessagePoolReturn(ipPacket)
 	return true
@@ -7185,6 +7211,9 @@ func (self *TcpSequence) Run() {
 				self.mutex.Lock()
 				defer self.mutex.Unlock()
 
+				if sendItem.keepaliveReply {
+					self.keepaliveReplyQueued = false
+				}
 				self.updateTimestampRecentWithLock(&sendItem.tcp)
 				if !sendItem.ackApplied {
 					sendItem.ackApplied = true
@@ -7671,6 +7700,8 @@ type TcpSendItem struct {
 	// An out-of-order item applies its independent return-path ACK when it first
 	// arrives. Draining it after the gap closes must not apply that update twice.
 	ackApplied bool
+	// Set on the item applyEstablishedPureAck queues for a keepalive's reply.
+	keepaliveReply bool
 }
 
 type ConnectionState struct {
