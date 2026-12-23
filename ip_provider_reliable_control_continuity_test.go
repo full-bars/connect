@@ -129,6 +129,17 @@ func TestProviderReliableTcpOrphanControlPreservesNextFlow(t *testing.T) {
 						if f.tcp.ctx.Err() != nil || len(f.tcp.sendItems.first.items) != 1 || f.dials.Load() != 0 {
 							t.Fatal("orphan control disturbed the sibling flow or depended on a WAN ACK")
 						}
+						// The packet belongs to the NAT once it is queued, so its
+						// bytes and family must be measured before that.
+						stats := f.provider.PacketStats()
+						wantV6 := ByteCount(0)
+						if version == 6 {
+							wantV6 = stats.RemoteIngressByteCount
+						}
+						if stats.RemoteIngressPacketCount != 2 || stats.RemoteIngressByteCount == 0 || stats.RemoteIngressByteCountV6 != wantV6 {
+							t.Fatalf("ingress packets=%d bytes=%d v6=%d, want 2 packets and v6=%d",
+								stats.RemoteIngressPacketCount, stats.RemoteIngressByteCount, stats.RemoteIngressByteCountV6, wantV6)
+						}
 					})
 				})
 			}

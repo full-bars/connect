@@ -238,10 +238,13 @@ func (owner *providerReliablePacket) enterNat() receiveDeliveryAttempt {
 	defer nat.sendWg.Done()
 	queued := &SendPacket{source: owner.source, transferKey: owner.peer.TransferKey,
 		provideMode: owner.peer.ProvideMode, packets: [][]byte{owner.packet}, reliable: owner}
+	// The queue takes the packet: once it is sent, the NAT worker can clear
+	// owner.packet and reuse its buffer. Measure it before that.
 	packetBytes := ByteCount(len(owner.packet))
+	v6PacketBytes := ipv6PacketByteCount(owner.packet)
 	select {
 	case nat.sendPackets <- queued:
-		owner.provider.countRemoteIngress(owner.peer.TransportType, 1, packetBytes, ipv6PacketByteCount(owner.packet))
+		owner.provider.countRemoteIngress(owner.peer.TransportType, 1, packetBytes, v6PacketBytes)
 		return receiveDeliveryInFlight
 	default:
 		return receiveDeliveryWaiting
