@@ -24,7 +24,7 @@ func measuredBorrowList(countryCode string, now time.Time) *ExtenderBorrowList {
 // A client with a measured, current borrow list and the Chrome hello claims
 // tcp-camouflage-v1 (§3.2).
 func TestExtenderClientCapabilitiesReadyClaimsCamouflage(t *testing.T) {
-	now := time.Unix(1_800_000_000, 0)
+	now := time.Now()
 	restore := setExtenderCamouflageBorrowListsForTest([]*ExtenderBorrowList{measuredBorrowList("", now)})
 	defer restore()
 
@@ -168,5 +168,32 @@ func TestExtenderCapabilitiesSatisfiedBoundsOfferedList(t *testing.T) {
 	offered = append(offered, ExtenderCapabilityTcpCamouflageV1)
 	if ExtenderCapabilitiesSatisfied([]string{ExtenderCapabilityTcpCamouflageV1}, offered) {
 		t.Fatal("a capability past the offered-count bound was read")
+	}
+}
+
+// The capability follows the process tls_hello gate the same way the dial
+// does: a gate set to go drops it even with the chrome setting, and a gate
+// set to chrome restores it under the go setting.
+func TestExtenderClientCapabilitiesFollowTlsHelloGate(t *testing.T) {
+	ResetTlsClientHelloGate()
+	t.Cleanup(ResetTlsClientHelloGate)
+	t.Setenv("URNETWORK_TLS_HELLO", "")
+	now := time.Now()
+	restore := setExtenderCamouflageBorrowListsForTest([]*ExtenderBorrowList{measuredBorrowList("", now)})
+	defer restore()
+
+	goSettings := &ConnectSettings{TlsClientHelloFingerprint: TlsClientHelloFingerprintGo}
+	chromeSettings := &ConnectSettings{TlsClientHelloFingerprint: TlsClientHelloFingerprintChrome}
+
+	SetTlsClientHelloChrome(false)
+	if result := extenderTcpCamouflageReadinessAt(chromeSettings, "", now); result.Capable || result.Reason != ExtenderTcpCamouflageReadyFingerprintOverride {
+		t.Fatalf("gate go readiness = %+v, expected not capable fingerprint_override", result)
+	}
+	SetTlsClientHelloChrome(true)
+	if result := extenderTcpCamouflageReadinessAt(goSettings, "", now); !result.Capable || result.Reason != ExtenderTcpCamouflageReadyOk {
+		t.Fatalf("gate chrome readiness = %+v, expected capable ok", result)
+	}
+	if capabilities := ExtenderClientCapabilities(goSettings, ""); len(capabilities) != 1 || capabilities[0] != ExtenderCapabilityTcpCamouflageV1 {
+		t.Fatalf("capabilities = %v, expected [%s] under the chrome gate", capabilities, ExtenderCapabilityTcpCamouflageV1)
 	}
 }

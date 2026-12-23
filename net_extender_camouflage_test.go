@@ -230,6 +230,38 @@ func TestExtenderCamouflageFrontName(t *testing.T) {
 	}
 }
 
+// The camouflaged attempt follows the process tls_hello gate, as every other
+// dial does: a set gate overrides the settings' base, and an unset gate leaves
+// the base to decide (empty follows the environment/default, Chrome unless
+// URNETWORK_TLS_HELLO turns it off).
+func TestExtenderCamouflageFollowsTlsHelloGate(t *testing.T) {
+	ResetTlsClientHelloGate()
+	t.Cleanup(ResetTlsClientHelloGate)
+	t.Setenv("URNETWORK_TLS_HELLO", "")
+	config := &ExtenderConfig{
+		RealityPublicKey: make([]byte, extenderRealityX25519PublicKeyByteCount),
+		PublicKey:        make([]byte, 32),
+	}
+	bases := []string{"", TlsClientHelloFingerprintGo, TlsClientHelloFingerprintChrome, "firefox"}
+	applies := func(base string) bool {
+		return extenderCamouflageApplies(&ConnectSettings{TlsClientHelloFingerprint: base}, config)
+	}
+	for _, base := range bases {
+		want := base != TlsClientHelloFingerprintGo && base != "firefox"
+		if got := applies(base); got != want {
+			t.Errorf("gate unset, base %q: applies = %t, want %t", base, got, want)
+		}
+	}
+	for _, chrome := range []bool{true, false} {
+		SetTlsClientHelloChrome(chrome)
+		for _, base := range bases {
+			if got := applies(base); got != chrome {
+				t.Errorf("gate chrome=%t, base %q: applies = %t, want %t", chrome, base, got, chrome)
+			}
+		}
+	}
+}
+
 // The probe reports the phase the furthest attempt reached, not whichever
 // attempt wrote last: both attempts share the race context.
 func TestRaceExtenderTcpCamouflageKeepsFurthestAttemptPhase(t *testing.T) {
