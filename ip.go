@@ -8539,16 +8539,16 @@ type RemoteUserNatProvider struct {
 	// sourceLifecycles contains only active healthy sources and permanent
 	// terminal tombstones. Healthy entries disappear at their final admission;
 	// terminal entries never expire or evict within this provider generation.
-	sourceLifecycles            map[Id]*providerSourceLifecycle
-	terminalSourceCount         int
-	sourceLifecycleClosed       bool
-	sourceLifecycleSaturated    bool
-	sourceRetirementOwnerId     uint64
-	sourceRetirementNotify      chan struct{}
-	sourceRetirementHead        *providerSourceLifecycle
-	sourceRetirementTail        *providerSourceLifecycle
-	sourceRetirementClosed      bool
+	sourceLifecycles         map[Id]*providerSourceLifecycle
+	terminalSourceCount      int
+	sourceLifecycleClosed    bool
+	sourceLifecycleSaturated bool
+	sourceRetirementOwnerId  uint64
+	sourceRetirementHead     *providerSourceLifecycle
+	sourceRetirementTail     *providerSourceLifecycle
+	// the most cleanup workers that run at once, and how many run now
 	sourceRetirementWorkerCount int
+	sourceRetirementActiveCount int
 	sourceRetirementWorkers     sync.WaitGroup
 
 	// sources with an unreachable release in progress
@@ -8569,11 +8569,13 @@ type RemoteUserNatProvider struct {
 	returnStateLock  sync.RWMutex
 	returnClosed     bool
 	returnSendQueues []chan *providerReturnItem
-	returnItemPool   chan *providerReturnItem
-	returnAdmissions sync.WaitGroup
-	returnWorkers    sync.WaitGroup
-	datagramSender   *providerDatagramSender
-	closeOnce        sync.Once
+	// whether each queue has its sender, which starts on the first item
+	returnSenderStarted []atomic.Bool
+	returnItemPool      chan *providerReturnItem
+	returnAdmissions    sync.WaitGroup
+	returnWorkers       sync.WaitGroup
+	datagramSender      *providerDatagramSender
+	closeOnce           sync.Once
 
 	// Test-only synchronization seams. Nil keeps production callbacks and
 	// sender workers unchanged.
@@ -8792,66 +8794,47 @@ func (self *RemoteUserNatProvider) sourceLifecycleMaxCount() int {
 	return MemoryScaledCount(8192, 1024)
 }
 
-// Starts a fixed cleanup cohort behind an intrusive pending list. Each
-// terminal lifecycle already owns one node, so even a very large configured
-// source ceiling does not allocate a capacity-sized channel backing array.
-func (self *RemoteUserNatProvider) startSourceRetirementWorkers() {
-	if self.sourceRetirementNotify != nil {
+// Adds a cleanup worker for a newly pending lifecycle, up to a fixed cohort.
+// Each terminal lifecycle already owns one list node, so even a very large
+// configured source ceiling does not allocate a capacity-sized channel backing
+// array. A worker leaves when the list is empty, so an idle provider holds none.
+// The caller holds stateLock and has appended the lifecycle.
+func (self *RemoteUserNatProvider) startSourceRetirementWorkerWithLock() {
+	if self.sourceRetirementWorkerCount == 0 {
+		workerCount := 8
+		if self.settings != nil && 0 < self.settings.ReturnSendWorkerCount {
+			workerCount = min(8, self.settings.ReturnSendWorkerCount)
+		}
+		self.sourceRetirementWorkerCount = max(1, workerCount)
+	}
+	if self.sourceRetirementWorkerCount <= self.sourceRetirementActiveCount {
 		return
 	}
-	self.sourceRetirementNotify = make(chan struct{}, 1)
-	workerCount := 8
-	if self.settings != nil && 0 < self.settings.ReturnSendWorkerCount {
-		workerCount = min(8, self.settings.ReturnSendWorkerCount)
-	}
-	workerCount = max(1, workerCount)
-	self.sourceRetirementWorkerCount = workerCount
-	for range workerCount {
-		self.sourceRetirementWorkers.Add(1)
-		go HandleError(func() {
-			defer self.sourceRetirementWorkers.Done()
-			self.runSourceRetirementWorker()
-		})
-	}
-}
-
-// Wakes at most one cleanup consumer; each pop wakes another while work
-// remains, allowing the fixed cohort to progress concurrently.
-func (self *RemoteUserNatProvider) wakeSourceRetirementWorkers() {
-	select {
-	case self.sourceRetirementNotify <- struct{}{}:
-	default:
-	}
+	self.sourceRetirementActiveCount += 1
+	self.sourceRetirementWorkers.Add(1)
+	go HandleError(func() {
+		defer self.sourceRetirementWorkers.Done()
+		self.runSourceRetirementWorker()
+	})
 }
 
 func (self *RemoteUserNatProvider) runSourceRetirementWorker() {
 	for {
-		<-self.sourceRetirementNotify
-		for {
-			self.stateLock.Lock()
-			sourceLifecycle := self.sourceRetirementHead
-			if sourceLifecycle != nil {
-				self.sourceRetirementHead = sourceLifecycle.retirementNext
-				sourceLifecycle.retirementNext = nil
-				if self.sourceRetirementHead == nil {
-					self.sourceRetirementTail = nil
-				}
-			}
-			more := self.sourceRetirementHead != nil
-			closed := self.sourceRetirementClosed && !more && sourceLifecycle == nil
+		self.stateLock.Lock()
+		sourceLifecycle := self.sourceRetirementHead
+		if sourceLifecycle == nil {
+			// leaving under the lock that appends, so no lifecycle is stranded
+			self.sourceRetirementActiveCount -= 1
 			self.stateLock.Unlock()
-			if more {
-				self.wakeSourceRetirementWorkers()
-			}
-			if sourceLifecycle == nil {
-				if closed {
-					self.wakeSourceRetirementWorkers()
-					return
-				}
-				break
-			}
-			self.retireSourceLifecycle(sourceLifecycle.sourceId, sourceLifecycle)
+			return
 		}
+		self.sourceRetirementHead = sourceLifecycle.retirementNext
+		sourceLifecycle.retirementNext = nil
+		if self.sourceRetirementHead == nil {
+			self.sourceRetirementTail = nil
+		}
+		self.stateLock.Unlock()
+		self.retireSourceLifecycle(sourceLifecycle.sourceId, sourceLifecycle)
 	}
 }
 
@@ -8952,7 +8935,6 @@ func (self *RemoteUserNatProvider) contractStatus(status *ContractStatus) {
 	sourceId := destination.DestinationId
 	var sourceLifecycle *providerSourceLifecycle
 	var saturationCallback func()
-	wakeRetirement := false
 	notifySaturated := false
 	self.stateLock.Lock()
 	if !self.sourceLifecycleClosed {
@@ -8994,16 +8976,13 @@ func (self *RemoteUserNatProvider) contractStatus(status *ContractStatus) {
 			notifySaturated = true
 		}
 		if sourceLifecycle != nil {
-			if self.sourceRetirementNotify == nil {
-				self.startSourceRetirementWorkers()
-			}
 			if self.sourceRetirementTail == nil {
 				self.sourceRetirementHead = sourceLifecycle
 			} else {
 				self.sourceRetirementTail.retirementNext = sourceLifecycle
 			}
 			self.sourceRetirementTail = sourceLifecycle
-			wakeRetirement = true
+			self.startSourceRetirementWorkerWithLock()
 		}
 		if notifySaturated && self.settings != nil &&
 			self.settings.SourceLifecycleSaturated != nil {
@@ -9013,9 +8992,6 @@ func (self *RemoteUserNatProvider) contractStatus(status *ContractStatus) {
 	}
 	self.stateLock.Unlock()
 
-	if wakeRetirement {
-		self.wakeSourceRetirementWorkers()
-	}
 	if saturationCallback != nil {
 		// Ownership transfers to the external provider owner. This callback
 		// may need the owner's state lock while that owner is synchronously
@@ -9314,6 +9290,7 @@ func (self *RemoteUserNatProvider) retireDisconnectedSenders(frames []*protocol.
 
 // startReturnSenders creates fixed-capacity datagram shards before callbacks
 // can admit work. Queue capacity is aggregate, not multiplied by worker count.
+// A shard has no sender until startReturnSender.
 func (self *RemoteUserNatProvider) startReturnSenders() {
 	workerCount := self.settings.ReturnSendWorkerCount
 	if workerCount <= 0 {
@@ -9326,19 +9303,30 @@ func (self *RemoteUserNatProvider) startReturnSenders() {
 	workerCount = min(workerCount, max(1, queueSize))
 	self.returnSendQueues = make([]chan *providerReturnItem, workerCount)
 	self.returnItemPool = make(chan *providerReturnItem, queueSize+workerCount)
+	self.returnSenderStarted = make([]atomic.Bool, workerCount)
 	for workerIndex := range workerCount {
 		workerQueueSize := queueSize / workerCount
 		if workerIndex < queueSize%workerCount {
 			workerQueueSize += 1
 		}
-		queue := make(chan *providerReturnItem, workerQueueSize)
-		self.returnSendQueues[workerIndex] = queue
-		self.returnWorkers.Add(1)
-		go HandleError(func() {
-			defer self.returnWorkers.Done()
-			self.runReturnSender(queue)
-		}, self.cancel)
+		self.returnSendQueues[workerIndex] = make(chan *providerReturnItem, workerQueueSize)
 	}
+}
+
+// Starts the sender of one queue if it has none. The sender then runs until the
+// provider closes. The caller holds a return admission, which Close joins before
+// it waits for the senders.
+func (self *RemoteUserNatProvider) startReturnSender(shardIndex int) {
+	started := &self.returnSenderStarted[shardIndex]
+	if started.Load() || !started.CompareAndSwap(false, true) {
+		return
+	}
+	queue := self.returnSendQueues[shardIndex]
+	self.returnWorkers.Add(1)
+	go HandleError(func() {
+		defer self.returnWorkers.Done()
+		self.runReturnSender(queue)
+	}, self.cancel)
 }
 
 // takeReturnItem reuses only provider-owned envelopes; packet buffers retain
@@ -9489,6 +9477,7 @@ func (self *RemoteUserNatProvider) enqueueReturnItemForSource(
 	}
 	self.returnStateLock.RUnlock()
 	if queue != nil {
+		self.startReturnSender(shardIndex)
 		select {
 		case queue <- item:
 			queued = true
@@ -11219,7 +11208,6 @@ func (self *RemoteUserNatProvider) Close() {
 		}
 		self.stateLock.Lock()
 		self.sourceLifecycleClosed = true
-		self.sourceRetirementClosed = true
 		sourceLifecycles := make(
 			[]*providerSourceLifecycle,
 			0,
@@ -11230,11 +11218,7 @@ func (self *RemoteUserNatProvider) Close() {
 			sourceLifecycle.cancel()
 			sourceLifecycles = append(sourceLifecycles, sourceLifecycle)
 		}
-		wakeSourceRetirement := self.sourceRetirementNotify != nil
 		self.stateLock.Unlock()
-		if wakeSourceRetirement {
-			self.wakeSourceRetirementWorkers()
-		}
 		self.ingressIpv4Fragments.close()
 		self.egressIpv4Fragments.close()
 		self.returnStateLock.Lock()

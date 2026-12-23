@@ -274,7 +274,7 @@ func TestRemoteUserNatProviderHighSourceCapUsesFixedRetirementWorkers(t *testing
 		settings.ReturnSendWorkerCount = 1 << 20
 	})
 	provider.stateLock.Lock()
-	if provider.sourceRetirementNotify != nil || provider.sourceRetirementWorkerCount != 0 {
+	if provider.sourceRetirementActiveCount != 0 || provider.sourceRetirementWorkerCount != 0 {
 		provider.stateLock.Unlock()
 		t.Fatal("constructor allocated source-capacity retirement storage")
 	}
@@ -292,11 +292,11 @@ func TestRemoteUserNatProviderHighSourceCapUsesFixedRetirementWorkers(t *testing
 	provider.contractStatus(providerSourceReliabilityStatus(sourceId))
 	waitProviderSourceLifecycleBarrier(t, retirementEntered, "retirement worker")
 	provider.stateLock.Lock()
-	notifyCapacity := cap(provider.sourceRetirementNotify)
+	activeCount := provider.sourceRetirementActiveCount
 	workerCount := provider.sourceRetirementWorkerCount
 	provider.stateLock.Unlock()
-	if notifyCapacity != 1 || workerCount != 8 {
-		t.Fatalf("capacity-dependent cleanup allocation: notify=%d workers=%d", notifyCapacity, workerCount)
+	if activeCount != 1 || workerCount != 8 {
+		t.Fatalf("capacity-dependent cleanup: active=%d limit=%d", activeCount, workerCount)
 	}
 	close(retirementRelease)
 }
