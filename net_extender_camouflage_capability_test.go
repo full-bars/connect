@@ -24,7 +24,7 @@ func measuredBorrowList(countryCode string, now time.Time) *ExtenderBorrowList {
 // A client with a measured, current borrow list and the Chrome hello claims
 // tcp-camouflage-v1 (§3.2).
 func TestExtenderClientCapabilitiesReadyClaimsCamouflage(t *testing.T) {
-	now := time.Unix(1_800_000_000, 0)
+	now := time.Now()
 	restore := setExtenderCamouflageBorrowListsForTest([]*ExtenderBorrowList{measuredBorrowList("", now)})
 	defer restore()
 
@@ -178,7 +178,7 @@ func TestExtenderClientCapabilitiesFollowTlsHelloGate(t *testing.T) {
 	ResetTlsClientHelloGate()
 	t.Cleanup(ResetTlsClientHelloGate)
 	t.Setenv("URNETWORK_TLS_HELLO", "")
-	now := time.Unix(1_800_000_000, 0)
+	now := time.Now()
 	restore := setExtenderCamouflageBorrowListsForTest([]*ExtenderBorrowList{measuredBorrowList("", now)})
 	defer restore()
 
