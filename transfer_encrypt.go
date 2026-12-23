@@ -1034,6 +1034,7 @@ type tlsHandshakeEpoch struct {
 	// postQuantumIdentityProof is this side's post-quantum proof for the
 	// epoch, made once when the peer asked and reused by the resends.
 	postQuantumIdentityProof *protocol.PostQuantumIdentityProof
+	identityProofPayload     []byte // matching Ed25519 signature for resends
 	// identityMode is how the peer's identity proof verified, set when
 	// peerIdentityVerified is.
 	identityMode PeerIdentityMode
@@ -2057,7 +2058,7 @@ func (self *peerEncryptionSession) completeHandshake(e *tlsHandshakeEpoch, err e
 // unauthenticated and the peer will (correctly) never grant us authentication,
 // so the cipher never becomes observable and traffic stays plaintext.
 func (self *peerEncryptionSession) sendIdentityProofOnce(e *tlsHandshakeEpoch) {
-	exporter, payload, skipReason := func() ([]byte, []byte, string) {
+	exporter, key, skipReason := func() ([]byte, ed25519.PrivateKey, string) {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
 		if e.identityProofSent {
@@ -2070,14 +2071,15 @@ func (self *peerEncryptionSession) sendIdentityProofOnce(e *tlsHandshakeEpoch) {
 			return nil, nil, "no client key manager configured"
 		}
 		e.identityProofSent = true
-		return e.tlsExporter, self.manager.clientKeyManager.Sign(e.tlsExporter), ""
+		return e.tlsExporter, self.manager.clientKeyManager.identitySigningKey(), ""
 	}()
-	if exporter == nil || payload == nil {
+	if exporter == nil || key == nil {
 		if self.client.log.V(1).Enabled() {
 			self.client.log.Infof("[tls]%s sendIdentityProofOnce skipped: %s\n", self.logTag, skipReason)
 		}
 		return
 	}
+	payload := ed25519.Sign(key, exporter)
 	ec := &protocol.EncryptedControl{
 		ControlType: protocol.EncryptedControlType_EncryptedControlIdentityProof,
 		Payload:     payload,
@@ -2085,7 +2087,7 @@ func (self *peerEncryptionSession) sendIdentityProofOnce(e *tlsHandshakeEpoch) {
 		Companion:   self.companion,
 	}
 	// the peer's request rode its handshake controls, so it is known here
-	self.attachPostQuantumIdentityProof(e, ec)
+	self.attachPostQuantumIdentityProof(e, ec, key)
 	if self.client.log.V(1).Enabled() {
 		self.client.log.Infof(
 			"[tls]%s sendIdentityProofOnce: signing %d-byte exporter, sending %d-byte proof (post-quantum %t)\n",
@@ -2131,21 +2133,21 @@ func (self *peerEncryptionSession) resendIdentityProofForEstablishment(e *tlsHan
 			// re-handshake owns recovery from here
 			return
 		}
-		payload, ok := func() ([]byte, bool) {
+		exporter, key := func() ([]byte, ed25519.PrivateKey) {
 			self.stateLock.Lock()
 			defer self.stateLock.Unlock()
 			if self.epoch != e || e.identityFailed || !e.identityProofSent {
-				return nil, false
+				return nil, nil
 			}
 			if len(e.tlsExporter) == 0 {
-				return nil, false
+				return nil, nil
 			}
 			if self.manager == nil || self.manager.clientKeyManager == nil {
-				return nil, false
+				return nil, nil
 			}
-			return self.manager.clientKeyManager.Sign(e.tlsExporter), true
+			return e.tlsExporter, self.manager.clientKeyManager.identitySigningKey()
 		}()
-		if !ok {
+		if key == nil {
 			return
 		}
 		if self.client.log.V(1).Enabled() {
@@ -2153,12 +2155,12 @@ func (self *peerEncryptionSession) resendIdentityProofForEstablishment(e *tlsHan
 		}
 		ec := &protocol.EncryptedControl{
 			ControlType: protocol.EncryptedControlType_EncryptedControlIdentityProof,
-			Payload:     payload,
+			Payload:     ed25519.Sign(key, exporter),
 			SessionRole: self.role.toProtobuf(),
 			Companion:   self.companion,
 		}
 		// a resend carries the same post-quantum proof as the first send
-		self.attachPostQuantumIdentityProof(e, ec)
+		self.attachPostQuantumIdentityProof(e, ec, key)
 		self.sendEncryptedControl(e, ec, nil)
 	}
 }

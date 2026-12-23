@@ -272,6 +272,14 @@ func (self *ClientKeyManager) PublicKey() ed25519.PublicKey {
 // key. Used for cert-chain binding and post-handshake identity
 // proofs; both verifications go through `VerifyClientKeySignature`
 // (or `VerifyCertChainSignature` for the cert-chain shape).
+// SetSeed replaces the private key, never modifies it in place. Keep a
+// single snapshot only for the duration of this send.
+func (self *ClientKeyManager) identitySigningKey() ed25519.PrivateKey {
+	self.stateLock.RLock()
+	defer self.stateLock.RUnlock()
+	return self.privateKey
+}
+
 func (self *ClientKeyManager) Sign(data []byte) []byte {
 	self.stateLock.RLock()
 	defer self.stateLock.RUnlock()
@@ -658,9 +666,12 @@ func (self *ClientKeyManager) newPostQuantumIdentityProof(
 	epochId Id,
 	exporter []byte,
 ) (*protocol.PostQuantumIdentityProof, error) {
-	privateKey, postQuantumKey, _, err := self.postQuantumKeys()
-	if err != nil {
-		return nil, err
+	return self.signPostQuantumIdentityProof(self.identitySigningKey(), signerRole, verifierClientId, epochId, exporter)
+}
+
+func (self *ClientKeyManager) signPostQuantumIdentityProof(privateKey ed25519.PrivateKey, signerRole protocol.SequenceRole, verifierClientId, epochId Id, exporter []byte) (*protocol.PostQuantumIdentityProof, error) {
+	if len(privateKey) != ed25519.PrivateKeySize || self.client == nil {
+		return nil, errors.New("no client key")
 	}
 	signer, err := self.acquirePostQuantumSigner(privateKey)
 	if err != nil {
@@ -668,7 +679,7 @@ func (self *ClientKeyManager) newPostQuantumIdentityProof(
 	}
 	defer self.releasePostQuantumSigner(signer)
 	return protocol.NewPostQuantumIdentityProof(
-		postQuantumKey.Kind,
+		protocol.ClientPostQuantumKeyKind_ClientPostQuantumKeyMlDsa87,
 		signer.privateKey,
 		signerRole,
 		[16]byte(self.client.ClientId()),

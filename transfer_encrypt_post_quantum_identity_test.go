@@ -552,14 +552,14 @@ func TestPostQuantumIdentityProofAttachedOnlyWhenAsked(t *testing.T) {
 
 	e := sess.currentEpoch()
 	unasked := &protocol.EncryptedControl{}
-	sess.attachPostQuantumIdentityProof(e, unasked)
+	sess.attachPostQuantumIdentityProof(e, unasked, sess.manager.clientKeyManager.identitySigningKey())
 	AssertEqual(t, (*protocol.PostQuantumIdentityProof)(nil), unasked.PostQuantumIdentityProof)
 
 	sess.observePostQuantumIdentityRequest(&protocol.EncryptedControl{PostQuantumIdentityRequested: true})
 	first := &protocol.EncryptedControl{}
-	sess.attachPostQuantumIdentityProof(e, first)
+	sess.attachPostQuantumIdentityProof(e, first, sess.manager.clientKeyManager.identitySigningKey())
 	resend := &protocol.EncryptedControl{}
-	sess.attachPostQuantumIdentityProof(e, resend)
+	sess.attachPostQuantumIdentityProof(e, resend, sess.manager.clientKeyManager.identitySigningKey())
 	proof := first.PostQuantumIdentityProof
 	if proof == nil || resend.PostQuantumIdentityProof == nil {
 		t.Fatal("no post-quantum proof attached after the request")
@@ -721,5 +721,43 @@ func TestPeerClientKeyListingCacheBoundsAndExpires(t *testing.T) {
 	cache.put(first, &PeerClientKeyListing{}, now, time.Minute, 0)
 	if cache.get(first, now) != nil {
 		t.Fatal("a nonpositive ttl or bound kept an entry")
+	}
+}
+
+func TestIdentityProofRotationBetweenSignatures(t *testing.T) {
+	sess, _ := newPostQuantumIdentityTestSession(t, nil)
+	sess.peerRequestedPostQuantumIdentity.Store(true)
+	e := sess.currentEpoch()
+	km := sess.manager.clientKeyManager
+	key, binding, pub, err := km.postQuantumKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := &protocol.EncryptedControl{Payload: ed25519.Sign(key, e.tlsExporter)}
+	if err := km.SetSeed(bytes.Repeat([]byte{0x77}, ed25519.SeedSize)); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(pub, km.PublicKey()) {
+		t.Fatal("key did not rotate")
+	}
+	sess.attachPostQuantumIdentityProof(e, first, key)
+	next := km.identitySigningKey()
+	resend := &protocol.EncryptedControl{Payload: ed25519.Sign(next, e.tlsExporter)}
+	sess.attachPostQuantumIdentityProof(e, resend, next)
+	for _, control := range []*protocol.EncryptedControl{first, resend} {
+		if !ed25519.Verify(pub, e.tlsExporter, control.Payload) {
+			t.Fatal("classical signature changed")
+		}
+		proof := control.PostQuantumIdentityProof
+		if proof == nil {
+			t.Fatal("missing proof")
+		}
+		listed, err := protocol.VerifyClientPostQuantumKeyListing(binding.Kind, mustClientPostQuantumKeyHash(t, binding), proof.Kind, proof.PublicKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := listed.VerifyIdentityProof(proof, sess.role.toProtobuf(), [16]byte(sess.client.ClientId()), [16]byte(sess.peerId), [16]byte(e.epochId), e.tlsExporter); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

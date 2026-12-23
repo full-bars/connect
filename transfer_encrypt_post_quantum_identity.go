@@ -278,20 +278,23 @@ func (self *peerEncryptionSession) stampPostQuantumIdentityRequest(ec *protocol.
 // the peer asked for it (PQ-IDENTITY.md §3.3). The proof is made once per epoch
 // and reused by its resends; it is signed outside stateLock. Without a client
 // key, or without an exporter, nothing is added.
-func (self *peerEncryptionSession) attachPostQuantumIdentityProof(e *tlsHandshakeEpoch, ec *protocol.EncryptedControl) {
+func (self *peerEncryptionSession) attachPostQuantumIdentityProof(e *tlsHandshakeEpoch, ec *protocol.EncryptedControl, key ed25519.PrivateKey) {
 	if !self.peerRequestedPostQuantumIdentity.Load() || self.manager == nil || self.manager.clientKeyManager == nil {
 		return
 	}
 	proof, exporter, epochId := func() (*protocol.PostQuantumIdentityProof, []byte, Id) {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
+		if e.postQuantumIdentityProof != nil {
+			ec.Payload = e.identityProofPayload
+		}
 		return e.postQuantumIdentityProof, e.tlsExporter, e.epochId
 	}()
 	if proof == nil {
 		if len(exporter) == 0 {
 			return
 		}
-		made, err := self.manager.clientKeyManager.newPostQuantumIdentityProof(self.role.toProtobuf(), self.peerId, epochId, exporter)
+		made, err := self.manager.clientKeyManager.signPostQuantumIdentityProof(key, self.role.toProtobuf(), self.peerId, epochId, exporter)
 		if err != nil {
 			self.client.log.Errorf("[tls]%s could not sign the post-quantum identity proof: %s\n", self.logTag, err)
 			return
@@ -301,7 +304,10 @@ func (self *peerEncryptionSession) attachPostQuantumIdentityProof(e *tlsHandshak
 			defer self.stateLock.Unlock()
 			if e.postQuantumIdentityProof == nil {
 				e.postQuantumIdentityProof = made
+				e.identityProofPayload = ec.Payload
 			}
+			// A concurrent send may have published the pair first.
+			ec.Payload = e.identityProofPayload
 			return e.postQuantumIdentityProof
 		}()
 	}
