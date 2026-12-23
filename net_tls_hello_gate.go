@@ -55,3 +55,17 @@ func tlsHelloChromeFor(state int32, base bool) bool {
 		return base
 	}
 }
+
+// tlsClientHelloFingerprint is the fingerprint a dial presents: the gate when
+// it has been set, otherwise the strategy's base. An empty base still follows
+// ResolveTlsClientHelloFingerprint, so this fork's default stays Chrome unless
+// URNETWORK_TLS_HELLO turns it off.
+func tlsClientHelloFingerprint(base string) string {
+	switch tlsHelloGate.Load() {
+	case tlsHelloChrome:
+		return TlsClientHelloFingerprintChrome
+	case tlsHelloGo:
+		return TlsClientHelloFingerprintGo
+	}
+	return base
+}

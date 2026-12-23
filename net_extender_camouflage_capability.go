@@ -77,11 +77,13 @@ type ExtenderTcpCamouflageReadinessResult struct {
 	BorrowListVersion int
 }
 
-// Whether a fingerprint setting selects the Chrome hello the camouflaged attempt
-// presents. Shared by the dial (extenderCamouflageApplies) and the capability,
-// so a client never claims a capability its dial would not exercise.
+// Whether a fingerprint setting selects the Chrome hello the camouflaged
+// attempt presents. Shared by the dial (extenderCamouflageApplies) and the
+// capability, so a client never claims a capability its dial would not
+// exercise. The process gate (SetTlsClientHelloChrome) overrides the settings'
+// base, as on every other dial.
 func extenderCamouflageFingerprintAllows(fingerprint string) bool {
-	return chromeClientHelloSelected(fingerprint)
+	return chromeClientHelloSelected(tlsClientHelloFingerprint(fingerprint))
 }
 
 // ExtenderTcpCamouflageReadiness decides whether a client in countryCode may
