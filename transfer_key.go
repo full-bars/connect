@@ -268,18 +268,20 @@ func (self *ClientKeyManager) PublicKey() ed25519.PublicKey {
 	return ed25519.PublicKey(bytes.Clone(self.publicKey))
 }
 
-// Sign produces an Ed25519 signature of `data` under the local client
-// key. Used for cert-chain binding and post-handshake identity
-// proofs; both verifications go through `VerifyClientKeySignature`
-// (or `VerifyCertChainSignature` for the cert-chain shape).
-// SetSeed replaces the private key, never modifies it in place. Keep a
-// single snapshot only for the duration of this send.
+// identitySigningKey returns the current private key, for a caller that makes
+// several signatures which must come from one key. SetSeed replaces the key and
+// never changes it in place, so the returned key stays valid. Do not keep it
+// past the send that asked for it.
 func (self *ClientKeyManager) identitySigningKey() ed25519.PrivateKey {
 	self.stateLock.RLock()
 	defer self.stateLock.RUnlock()
 	return self.privateKey
 }
 
+// Sign produces an Ed25519 signature of `data` under the local client
+// key. Used for cert-chain binding and post-handshake identity
+// proofs; both verifications go through `VerifyClientKeySignature`
+// (or `VerifyCertChainSignature` for the cert-chain shape).
 func (self *ClientKeyManager) Sign(data []byte) []byte {
 	self.stateLock.RLock()
 	defer self.stateLock.RUnlock()
