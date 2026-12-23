@@ -31,11 +31,16 @@ type receiveImmediateRange struct {
 // This buffer-owned history survives a worker's ordinary gap/idle exit. It is
 // never evicted while replay authority remains live. Saturation refuses new
 // early admission; it grants neither byte permission nor cumulative progress.
+//
+// Its bytes follow that authority. ranges grows to at most maxRanges, one entry
+// per run of ordinals above a hole, and the worker that leaves trims it, so a
+// caught up history holds no range. A byte limit below this would have to drop a
+// live range, and the retransmit of a dropped ordinal is delivered twice.
 type receiveImmediateHistory struct {
 	stateLock     sync.Mutex
 	sequenceId    Id
 	maxRanges     int
-	ranges        [receiveImmediateRangeCapacity]*receiveImmediateRange
+	ranges        []*receiveImmediateRange
 	nextToken     uint64
 	pendingCount  int
 	noExpiry      bool
@@ -154,8 +159,7 @@ func (self *receiveImmediateHistory) reserve(number uint64, contractId Id, expir
 	defer self.stateLock.Unlock()
 	var free *receiveImmediateRange
 	freeIndex := -1
-	for index := range self.maxRanges {
-		span := self.ranges[index]
+	for index, span := range self.ranges {
 		if span == nil || !span.pending && !span.secured {
 			if freeIndex < 0 {
 				free, freeIndex = span, index
@@ -167,7 +171,11 @@ func (self *receiveImmediateHistory) reserve(number uint64, contractId Id, expir
 		}
 	}
 	if freeIndex < 0 {
-		return nil, 0
+		if self.maxRanges <= len(self.ranges) {
+			return nil, 0
+		}
+		self.ranges = append(self.ranges, nil)
+		freeIndex = len(self.ranges) - 1
 	}
 	if free == nil {
 		free = &receiveImmediateRange{}
@@ -206,8 +214,7 @@ func (self *receiveImmediateHistory) complete(span *receiveImmediateRange, token
 	self.everSecured = true
 	for {
 		merged := false
-		for index := range self.maxRanges {
-			other := self.ranges[index]
+		for _, other := range self.ranges {
 			if other == nil || other == span || !other.secured || other.contractId != span.contractId {
 				continue
 			}
@@ -237,8 +244,7 @@ func (self *receiveImmediateHistory) replay(number uint64, contractId Id) (seque
 	if self.hasCumulative && number <= self.cumulative.sequenceNumber {
 		return self.cumulative, true, true
 	}
-	for index := range self.maxRanges {
-		span := self.ranges[index]
+	for _, span := range self.ranges {
 		if span == nil || !span.pending && !span.secured || number < span.first || span.last < number {
 			continue
 		}
@@ -255,8 +261,7 @@ func (self *receiveImmediateHistory) next(floor uint64) (receiveImmediateRange, 
 	defer self.stateLock.Unlock()
 	var next receiveImmediateRange
 	found := false
-	for index := range self.maxRanges {
-		span := self.ranges[index]
+	for _, span := range self.ranges {
 		if span == nil || !span.pending && !span.secured || span.last < floor {
 			continue
 		}
@@ -280,8 +285,7 @@ func (self *receiveImmediateHistory) noteCumulative(ack sequenceAck) {
 	}
 	self.cumulative, self.hasCumulative = ack, true
 	self.everSecured = true
-	for index := range self.maxRanges {
-		span := self.ranges[index]
+	for _, span := range self.ranges {
 		if span == nil || !span.secured || span.first > ack.sequenceNumber {
 			continue
 		}
@@ -291,6 +295,30 @@ func (self *receiveImmediateHistory) noteCumulative(ack sequenceAck) {
 			span.first = ack.sequenceNumber + 1
 		}
 	}
+}
+
+// Releases the ranges that hold no replay authority. A free range is kept while
+// its worker runs, so the next receipt reuses it without an allocation. A stale
+// completion that still holds one finds it not pending, as before.
+func (self *receiveImmediateHistory) trim() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	live := 0
+	for _, span := range self.ranges {
+		if span != nil && (span.pending || span.secured) {
+			live++
+		}
+	}
+	var ranges []*receiveImmediateRange
+	if 0 < live {
+		ranges = make([]*receiveImmediateRange, 0, live)
+		for _, span := range self.ranges {
+			if span != nil && (span.pending || span.secured) {
+				ranges = append(ranges, span)
+			}
+		}
+	}
+	self.ranges = ranges
 }
 
 func (self *ReceiveSequence) sendImmediateDeliveryAck(ack sequenceAck) {
@@ -427,8 +455,7 @@ func (self *ReceiveSequence) immediateAheadOfGap(number uint64) bool {
 	}
 	for next < number {
 		covered := false
-		for index := range history.maxRanges {
-			span := history.ranges[index]
+		for _, span := range history.ranges {
 			if span == nil || !span.pending && !span.secured || next < span.first || span.last < next {
 				continue
 			}

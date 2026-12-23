@@ -9,7 +9,7 @@ func TestReceiveConsumerRecoveryPrefixIncludesSecuredImmediateOrdinal(t *testing
 	f.sequence.sequenceId = NewId()
 	f.add(t, 0, f.head)
 	history := &receiveImmediateHistory{sequenceId: f.sequence.sequenceId}
-	history.ranges[0] = &receiveImmediateRange{first: 1, last: 1, secured: true}
+	history.ranges = []*receiveImmediateRange{{first: 1, last: 1, secured: true}}
 	f.sequence.immediateHistory = history
 	f.sequence.immediateDeliveryHistory.Store(history)
 	if !f.allows(2) {
@@ -34,7 +34,7 @@ func TestReceiveConsumerRecoveryPrefixDoesNotUseUnsecuredImmediateOrdinal(t *tes
 			case "foreign-generation":
 				history.sequenceId = NewId()
 			}
-			history.ranges[0] = span
+			history.ranges = []*receiveImmediateRange{span}
 			f.sequence.immediateHistory = history
 			f.sequence.immediateDeliveryHistory.Store(history)
 			if f.allows(2) {

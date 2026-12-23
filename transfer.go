@@ -18270,6 +18270,11 @@ func (self *ReceiveSequence) Run() {
 			self.contractHolders.release(contractId, self)
 		}
 
+		// the history outlives this worker; keep only what replay needs
+		if self.immediateHistory != nil {
+			self.immediateHistory.trim()
+		}
+
 		// drain the buffer, releasing any borrowed budget
 		for _, item := range self.receiveQueue.Clear() {
 			self.peerAudit.Update(func(a *PeerAudit) {

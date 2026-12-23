@@ -166,6 +166,13 @@ func testImmediatePublicReceiptTrain(t *testing.T, recreate bool) {
 			receiver.cancel()
 			<-receiver.done
 			synctest.Wait()
+			// the worker that left released the ranges it no longer needs
+			history.stateLock.Lock()
+			retained := len(history.ranges)
+			history.stateLock.Unlock()
+			if retained != 1 {
+				t.Fatalf("history of an ended worker retains %d ranges, want the 1 live range", retained)
+			}
 		}
 		duplicate := &windowRoundFrame{bytes: MessagePoolCopy(middleWire)}
 		fixture.heldFrames = append(fixture.heldFrames, duplicate)
