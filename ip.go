@@ -8732,12 +8732,15 @@ func newAdmittedRemoteUserNatProvider(client *Client, localUserNat *LocalUserNat
 	}
 	userNatProvider.fixedMemoryOwners.Store(1)
 	userNatProvider.smtpIngressGuard.settings = settings.SmtpGuardSettings
+	userNatProvider.ingressIpv4Fragments.maxRetainedBytesPerSource = ipv4FragmentReassemblyMaxRetainedBytes / 2
 	if memory.budget != nil {
 		userNatProvider.tcpReturnMemory = NewTransferMemoryBudget(kib(64))
 		userNatProvider.ingressControlMemory = NewTransferMemoryBudget(natProviderControlBytes)
 		userNatProvider.ingressMemory = NewTransferMemoryBudget(natProviderIngressBytes)
 		userNatProvider.smtpIngressGuard.memoryBudget = memory.budget
 		userNatProvider.ingressIpv4Fragments.maxRetainedBytes = natProviderFragmentBytes
+		// Allow two full packet allocations, including their pool metadata.
+		userNatProvider.ingressIpv4Fragments.maxRetainedBytesPerSource = max(natProviderFragmentBytes/2, 2*(packetPoolSize+MessagePoolMetaByteCount))
 		userNatProvider.egressIpv4Fragments.maxRetainedBytes = natProviderFragmentBytes
 	}
 	userNatProvider.sourceRetirementOwnerId = localUserNat.newSourceRetirementOwner()

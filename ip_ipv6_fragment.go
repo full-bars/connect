@@ -81,9 +81,11 @@ type ipv6FragmentDatagram struct {
 }
 
 type ipv6FragmentReassembler struct {
-	maxRetainedBytes  int
-	datagrams         map[ipv6FragmentKey]*ipv6FragmentDatagram
-	retainedByteCount int
+	maxRetainedBytes          int
+	maxRetainedBytesPerSource int
+	datagrams                 map[ipv6FragmentKey]*ipv6FragmentDatagram
+	retainedByteCount         int
+	retainedBytesBySource     map[TransferPath]int
 }
 
 func newIpv6FragmentReassembler() *ipv6FragmentReassembler {
@@ -177,12 +179,23 @@ func (self *ipv6FragmentReassembler) processResultAt(
 
 	datagram := self.datagrams[key]
 	if datagram == nil {
-		self.makeDatagramRoom(now)
+		// Charge the allocation pinned by the fragment, including pool metadata.
 		packetCost := cap(packet)
-		if self.maxRetainedBytes < packetCost {
+		if self.maxRetainedBytes < packetCost ||
+			(self.maxRetainedBytesPerSource > 0 && packetCost > self.maxRetainedBytesPerSource) {
 			MessagePoolReturn(packet)
 			return ipFragmentProcessResult{fragment: true}
 		}
+		// Shed this source's excess before evicting anyone else's work.
+		if 0 < self.maxRetainedBytesPerSource {
+			for self.retainedBytesForSource(key.source)+packetCost > self.maxRetainedBytesPerSource {
+				if !self.releaseOldestDatagramForSource(key.source) {
+					MessagePoolReturn(packet)
+					return ipFragmentProcessResult{fragment: true}
+				}
+			}
+		}
+		self.makeDatagramRoom(key.source)
 		for self.retainedByteCount+packetCost > self.maxRetainedBytes {
 			if !self.releaseOldestDatagram() {
 				MessagePoolReturn(packet)
@@ -195,7 +208,8 @@ func (self *ipv6FragmentReassembler) processResultAt(
 			finalPayloadByteCount: -1,
 		}
 		self.datagrams[key] = datagram
-	} else if self.retainedByteCount+cap(packet) > self.maxRetainedBytes {
+	} else if self.retainedByteCount+cap(packet) > self.maxRetainedBytes ||
+		(0 < self.maxRetainedBytesPerSource && self.retainedBytesForSource(key.source)+cap(packet) > self.maxRetainedBytesPerSource) {
 		return drop()
 	}
 
@@ -251,7 +265,7 @@ func (self *ipv6FragmentReassembler) processResultAt(
 	}
 
 	// retain the original pool allocation rather than copying each fragment.
-	// cap is charged because it is the backing memory actually kept alive.
+
 	packet = packet[:walk.payloadEnd]
 	datagram.fragments = append(datagram.fragments, ipv6RetainedFragment{
 		packet:                  packet,
@@ -261,6 +275,12 @@ func (self *ipv6FragmentReassembler) processResultAt(
 	})
 	datagram.updatedAt = now
 	self.retainedByteCount += cap(packet)
+	if self.maxRetainedBytesPerSource > 0 {
+		if self.retainedBytesBySource == nil {
+			self.retainedBytesBySource = map[TransferPath]int{}
+		}
+		self.retainedBytesBySource[key.source] += cap(packet)
+	}
 
 	if datagram.firstUnfragmentableByteCount == 0 || datagram.finalPayloadByteCount < 0 {
 		return ipFragmentProcessResult{fragment: true, accepted: true}
@@ -336,8 +356,21 @@ func (self *ipv6FragmentReassembler) processResultAt(
 	}
 }
 
-func (self *ipv6FragmentReassembler) makeDatagramRoom(now time.Time) {
-	self.expire(now)
+func (self *ipv6FragmentReassembler) makeDatagramRoom(source TransferPath) {
+	// Small out-of-order tails can exhaust the count well below the byte
+	// quota. Apply the provider's half-share to slots as well as bytes.
+	const share = ipv6FragmentReassemblyMaxDatagrams / 2
+	if self.maxRetainedBytesPerSource > 0 && len(self.datagrams) >= share {
+		count := 0
+		for key := range self.datagrams {
+			if key.source == source {
+				count++
+			}
+		}
+		if count >= share {
+			self.releaseOldestDatagramForSource(source)
+		}
+	}
 	for len(self.datagrams) >= ipv6FragmentReassemblyMaxDatagrams {
 		if !self.releaseOldestDatagram() {
 			return
@@ -386,8 +419,42 @@ func (self *ipv6FragmentReassembler) detachDatagram(key ipv6FragmentKey) []ipv6R
 	delete(self.datagrams, key)
 	for _, fragment := range datagram.fragments {
 		self.retainedByteCount -= cap(fragment.packet)
+		if self.retainedBytesBySource != nil {
+			if retained := self.retainedBytesBySource[key.source] - cap(fragment.packet); 0 < retained {
+				self.retainedBytesBySource[key.source] = retained
+			} else {
+				delete(self.retainedBytesBySource, key.source)
+			}
+		}
 	}
 	return datagram.fragments
+}
+
+// retainedBytesForSource is one source's share of the retained bytes.
+func (self *ipv6FragmentReassembler) retainedBytesForSource(source TransferPath) int {
+	return self.retainedBytesBySource[source]
+}
+
+// releaseOldestDatagramForSource evicts the source's least recently updated
+// datagram: the per-source quota's self-pruning (see the ipv4 counterpart).
+func (self *ipv6FragmentReassembler) releaseOldestDatagramForSource(source TransferPath) bool {
+	var oldestKey ipv6FragmentKey
+	var oldestTime time.Time
+	found := false
+	for key, datagram := range self.datagrams {
+		if key.source != source {
+			continue
+		}
+		if !found || datagram.updatedAt.Before(oldestTime) {
+			oldestKey = key
+			oldestTime = datagram.updatedAt
+			found = true
+		}
+	}
+	if found {
+		self.releaseDatagram(oldestKey)
+	}
+	return found
 }
 
 func (self *ipv6FragmentReassembler) close() {
