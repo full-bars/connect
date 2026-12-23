@@ -3615,7 +3615,7 @@ type UdpSequence struct {
 	returnReadCredit atomic.Pointer[transferMemoryReserveWaiter]
 
 	sendMutex sync.Mutex
-	sendItems chan *UdpSendItem
+	sendItems *flowQueue[*UdpSendItem]
 	// Lazily allocated only when the bounded send queue actually blocks.
 	// sendMutex serializes Reset/Stop.
 	sendTimer *time.Timer
@@ -3673,9 +3673,9 @@ func newUdpSequenceWithTransferKey(
 	destinationIp = slices.Clone(destinationIp)
 	source = source.LocalMask()
 	cancelCtx, cancel := context.WithCancel(ctx)
-	var sendItems chan *UdpSendItem
+	var sendItems *flowQueue[*UdpSendItem]
 	if !udpBufferSettings.SharedSocketLifecycle {
-		sendItems = make(chan *UdpSendItem, udpBufferSettings.SequenceBufferSize)
+		sendItems = newFlowQueue[*UdpSendItem](udpBufferSettings.SequenceBufferSize)
 	}
 	sequence := &UdpSequence{
 		memory:               memory,
@@ -3706,7 +3706,7 @@ func newUdpSequenceWithTransferKey(
 
 func (self *UdpSequence) ensureSendItems() {
 	if self.sendItems == nil {
-		self.sendItems = make(chan *UdpSendItem, self.udpBufferSettings.SequenceBufferSize)
+		self.sendItems = newFlowQueue[*UdpSendItem](self.udpBufferSettings.SequenceBufferSize)
 	}
 }
 
@@ -3782,24 +3782,22 @@ func (self *UdpSequence) sendReportingFull(sendItem *UdpSendItem, timeout time.D
 	}
 
 	// fast path without arming a timer
-	select {
-	case self.sendItems <- sendItem:
+	if self.sendItems.offer(sendItem) {
 		return true, false, nil
-	default:
 	}
 
 	if timeout < 0 {
 		select {
 		case <-self.ctx.Done():
 			return false, false, errors.New("Done.")
-		case self.sendItems <- sendItem:
+		case self.sendItems.in() <- sendItem:
 			return true, false, nil
 		}
 	} else if timeout == 0 {
 		select {
 		case <-self.ctx.Done():
 			return false, false, errors.New("Done.")
-		case self.sendItems <- sendItem:
+		case self.sendItems.in() <- sendItem:
 			return true, false, nil
 		default:
 			return false, true, nil
@@ -3810,7 +3808,7 @@ func (self *UdpSequence) sendReportingFull(sendItem *UdpSendItem, timeout time.D
 		case <-self.ctx.Done():
 			self.sendTimer.Stop()
 			return false, false, errors.New("Done.")
-		case self.sendItems <- sendItem:
+		case self.sendItems.in() <- sendItem:
 			self.sendTimer.Stop()
 			return true, false, nil
 		case <-timeoutChan:
@@ -3982,20 +3980,24 @@ func (self *UdpSequence) Run() {
 	var childWorkers sync.WaitGroup
 	defer childWorkers.Wait()
 	self.ensureSendItems()
+	items := self.sendItems.head()
 	defer func() {
 		self.cancel()
 
 		func() {
 			self.sendMutex.Lock()
 			defer self.sendMutex.Unlock()
-			close(self.sendItems)
+			self.sendItems.close()
 		}()
 
 		// drain the channel
 		func() {
 			for {
 				select {
-				case sendItem, ok := <-self.sendItems:
+				case sendItem, ok := <-items.out():
+					if !ok && items.advance() {
+						continue
+					}
 					if !ok {
 						return
 					}
@@ -4146,7 +4148,10 @@ func (self *UdpSequence) Run() {
 	drain:
 		for len(writeBatch) < cap(writeBatch) {
 			select {
-			case sendItem, ok := <-self.sendItems:
+			case sendItem, ok := <-items.out():
+				if !ok && items.advance() {
+					continue
+				}
 				if !ok {
 					break drain
 				}
@@ -4209,7 +4214,10 @@ func (self *UdpSequence) Run() {
 		select {
 		case <-self.ctx.Done():
 			return
-		case sendItem, ok := <-self.sendItems:
+		case sendItem, ok := <-items.out():
+			if !ok && items.advance() {
+				continue
+			}
 			if !ok {
 				return
 			}
@@ -5646,7 +5654,7 @@ type TcpSequence struct {
 	returnCapacity      chan struct{}
 
 	sendMutex         sync.Mutex
-	sendItems         chan *TcpSendItem
+	sendItems         *flowQueue[*TcpSendItem]
 	admissionCapacity *receiveCapacitySignal
 	// Lazily allocated only when the bounded send queue actually blocks.
 	// sendMutex serializes Reset/Stop.
@@ -5786,7 +5794,7 @@ func newTcpSequenceWithTransferKey(
 		returnCapacity:    make(chan struct{}, 1),
 		receiveCallback:   receiveCallback,
 		tcpBufferSettings: tcpBufferSettings,
-		sendItems:         make(chan *TcpSendItem, tcpBufferSettings.SequenceBufferSize),
+		sendItems:         newFlowQueue[*TcpSendItem](tcpBufferSettings.SequenceBufferSize),
 		idleCondition:     NewIdleCondition(),
 		transferState:     newTransferState(source, transferKey),
 		initialSynSeq:     initialSynSeq,
@@ -5855,24 +5863,22 @@ func (self *TcpSequence) sendReportingFull(sendItem *TcpSendItem, timeout time.D
 	}
 
 	// fast path without arming a timer
-	select {
-	case self.sendItems <- sendItem:
+	if self.sendItems.offer(sendItem) {
 		return true, false, nil
-	default:
 	}
 
 	if timeout < 0 {
 		select {
 		case <-self.ctx.Done():
 			return false, false, errors.New("Done.")
-		case self.sendItems <- sendItem:
+		case self.sendItems.in() <- sendItem:
 			return true, false, nil
 		}
 	} else if timeout == 0 {
 		select {
 		case <-self.ctx.Done():
 			return false, false, errors.New("Done.")
-		case self.sendItems <- sendItem:
+		case self.sendItems.in() <- sendItem:
 			return true, false, nil
 		default:
 			return false, true, nil
@@ -5883,7 +5889,7 @@ func (self *TcpSequence) sendReportingFull(sendItem *TcpSendItem, timeout time.D
 		case <-self.ctx.Done():
 			self.sendTimer.Stop()
 			return false, false, errors.New("Done.")
-		case self.sendItems <- sendItem:
+		case self.sendItems.in() <- sendItem:
 			self.sendTimer.Stop()
 			return true, false, nil
 		case <-timeoutChan:
@@ -6047,20 +6053,24 @@ func (self *TcpSequence) Run() {
 		readPackets.releaseAfterJoin()
 		self.releaseReturnChunks()
 	}()
+	items := self.sendItems.head()
 	defer func() {
 		self.cancel()
 
 		func() {
 			self.sendMutex.Lock()
 			defer self.sendMutex.Unlock()
-			close(self.sendItems)
+			self.sendItems.close()
 		}()
 
 		// drain the channel
 		func() {
 			for {
 				select {
-				case sendItem, ok := <-self.sendItems:
+				case sendItem, ok := <-items.out():
+					if !ok && items.advance() {
+						continue
+					}
 					if !ok {
 						return
 					}
@@ -6101,7 +6111,13 @@ func (self *TcpSequence) Run() {
 		case <-self.ctx.Done():
 			idleTimer.Stop()
 			return
-		case sendItem := <-self.sendItems:
+		case sendItem, ok := <-items.out():
+			if !ok {
+				if items.advance() {
+					continue
+				}
+				return
+			}
 			idleTimer.Stop()
 			self.admissionCapacity.notify()
 			if self.log.V(2).Enabled() {
@@ -6384,11 +6400,11 @@ func (self *TcpSequence) Run() {
 		payloadByteCount uint16
 	}
 
-	writePayloads := make(chan writePayload, self.tcpBufferSettings.SequenceBufferSize)
+	writePayloads := newFlowQueue[writePayload](self.tcpBufferSettings.SequenceBufferSize)
 	writePayloadsClosed := false
 	defer func() {
 		if !writePayloadsClosed {
-			close(writePayloads)
+			writePayloads.close()
 		}
 	}()
 
@@ -6430,11 +6446,19 @@ func (self *TcpSequence) Run() {
 		// Run is the sole producer and closes the channel after its last
 		// publication. Cancellation alone cannot establish an empty queue:
 		// the producer may still be holding the next packet when we stop.
+		queued := writePayloads.head()
 		defer func() {
 			if self.beforeWritePayloadDrainForTest != nil {
 				self.beforeWritePayloadDrainForTest()
 			}
-			for writePayload := range writePayloads {
+			for {
+				writePayload, ok := <-queued.out()
+				if !ok {
+					if queued.advance() {
+						continue
+					}
+					return
+				}
 				MessagePoolReturn(writePayload.ipPacket)
 				writePayload.memory.release()
 			}
@@ -6461,7 +6485,10 @@ func (self *TcpSequence) Run() {
 			select {
 			case <-self.ctx.Done():
 				return
-			case writePayload, ok := <-writePayloads:
+			case writePayload, ok := <-queued.out():
+				if !ok && queued.advance() {
+					continue
+				}
 				if !ok {
 					halfClosed = halfCloseUpstream()
 					return
@@ -6472,7 +6499,10 @@ func (self *TcpSequence) Run() {
 		drain:
 			for len(batch) < self.tcpBufferSettings.WriteBatchSize {
 				select {
-				case writePayload, ok := <-writePayloads:
+				case writePayload, ok := <-queued.out():
+					if !ok && queued.advance() {
+						continue
+					}
 					if !ok {
 						closed = true
 						break drain
@@ -7271,12 +7301,11 @@ func (self *TcpSequence) Run() {
 				if self.beforeWritePayloadPublishForTest != nil {
 					self.beforeWritePayloadPublishForTest(writePayload.ipPacket)
 				}
-				select {
-				case writePayloads <- writePayload:
+				if writePayloads.offer(writePayload) {
 					nonBlockingByteCount += uint32(len(payload))
-				default:
+				} else {
 					select {
-					case writePayloads <- writePayload:
+					case writePayloads.in() <- writePayload:
 						blockingByteCount += uint32(len(payload))
 					case <-self.ctx.Done():
 						returnSendItem(sendItem)
@@ -7442,7 +7471,7 @@ func (self *TcpSequence) Run() {
 				sendFinAck(finAckPacket)
 				finReceived = true
 				sourceFin = true
-				close(writePayloads)
+				writePayloads.close()
 				writePayloadsClosed = true
 				// whatever the reorder buffer still holds lies past the FIN
 				for _, reorderItem := range reorderItems {
@@ -7482,7 +7511,13 @@ send:
 		select {
 		case <-self.ctx.Done():
 			return
-		case sendItem := <-self.sendItems:
+		case sendItem, ok := <-items.out():
+			if !ok {
+				if items.advance() {
+					continue
+				}
+				return
+			}
 			self.admissionCapacity.notify()
 			if !handleSendItem(sendItem) {
 				return
@@ -7491,7 +7526,13 @@ send:
 			// opportunistically drain queued send items to reduce wakeups
 			for {
 				select {
-				case sendItem := <-self.sendItems:
+				case sendItem, ok := <-items.out():
+					if !ok {
+						if items.advance() {
+							continue
+						}
+						return
+					}
 					self.admissionCapacity.notify()
 					if !handleSendItem(sendItem) {
 						return

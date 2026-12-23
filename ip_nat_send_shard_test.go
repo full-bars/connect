@@ -94,14 +94,18 @@ func testNatSendShardNeverWaitsOnAFullFlow(t *testing.T, stalledProtocol IpProto
 	var stalledQueueFull, stalledAlive atomic.Pointer[func() bool]
 	settings.TcpBufferSettings.beforeSequenceSendForTest = func(sequence *TcpSequence) {
 		if sequence.destinationPort == stalledPort {
-			full := func() bool { return len(sequence.sendItems) == cap(sequence.sendItems) }
+			full := func() bool {
+				return cap(sequence.sendItems.in()) == sequence.sendItems.max && len(sequence.sendItems.in()) == cap(sequence.sendItems.in())
+			}
 			alive := func() bool { return sequence.ctx.Err() == nil }
 			stalledQueueFull.Store(&full)
 			stalledAlive.Store(&alive)
 		}
 	}
 	settings.UdpBufferSettings.beforeSequenceSendForTest = func(sequence *UdpSequence) {
-		full := func() bool { return len(sequence.sendItems) == cap(sequence.sendItems) }
+		full := func() bool {
+			return cap(sequence.sendItems.in()) == sequence.sendItems.max && len(sequence.sendItems.in()) == cap(sequence.sendItems.in())
+		}
 		alive := func() bool { return sequence.ctx.Err() == nil }
 		stalledQueueFull.Store(&full)
 		stalledAlive.Store(&alive)

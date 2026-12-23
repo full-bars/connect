@@ -44,7 +44,7 @@ func TestTcpPrepaidFinalAdmission(t *testing.T) {
 				root := NewTransferMemoryBudget(8192)
 				budget := NewTransferMemoryBudgetWithParent(8192, root)
 				sequence := newEstablishedTcpAckFastPathSequence(t)
-				sequence.sendItems = make(chan *TcpSendItem, 1)
+				sequence.sendItems = newFlowQueue[*TcpSendItem](1)
 				settings := DefaultTcpBufferSettings()
 				settings.MemoryBudget = budget
 				settings.Log = NewNoopLogger()
@@ -91,7 +91,7 @@ func TestTcpPrepaidFinalAdmission(t *testing.T) {
 					t.Fatal("fixture full root")
 				}
 				if scenario == "queue-full" {
-					sequence.sendItems <- &TcpSendItem{}
+					sequence.sendItems.first.items <- &TcpSendItem{}
 				} else if scenario == "canceled" {
 					sequence.Cancel()
 				}
@@ -105,7 +105,7 @@ func TestTcpPrepaidFinalAdmission(t *testing.T) {
 						t.Error("successful admission left duplicate caller credit")
 					}
 					if scenario == "success" {
-						item := <-sequence.sendItems
+						item := <-sequence.sendItems.first.items
 						if item.memory != original {
 							t.Error("final queue did not own the exact prepaid claim")
 						}

@@ -89,11 +89,11 @@ func TestProviderReliableTcpFullReceiptLedgerHoldsTheHead(t *testing.T) {
 			}
 
 			// Drain the final TCP queue: the SYN, then every segment in order.
-			(<-f.tcp.sendItems).release()
+			(<-f.tcp.sendItems.first.items).release()
 			for number := range count {
 				synctest.Wait()
 				select {
-				case item := <-f.tcp.sendItems:
+				case item := <-f.tcp.sendItems.first.items:
 					if item.tcp.seq != tcpSequenceNumber(number) || !bytes.Equal(item.tcp.payload, payload) {
 						t.Errorf("ipv%d segment %d reached TCP out of order: seq=%d want=%d", version, number, item.tcp.seq, tcpSequenceNumber(number))
 					}
@@ -129,7 +129,7 @@ func TestProviderReliableTcpHeldHeadWakesOnLedgerDrainBeforeIdleWait(t *testing.
 			f.nat.afterSendPacketForTest = nil
 			// Free the one-slot final TCP queue, then let each owner leave the
 			// NAT shard only on its own token.
-			(<-f.tcp.sendItems).release()
+			(<-f.tcp.sendItems.first.items).release()
 			gate := make(chan struct{}, 4)
 			f.nat.beforeSendPacketForTest = func(*SendPacket) {
 				select {
@@ -163,7 +163,7 @@ func TestProviderReliableTcpHeldHeadWakesOnLedgerDrainBeforeIdleWait(t *testing.
 					barrier.Do(func() {
 						// The second head was just delivered and its next held.
 						// Secure the second head before the sequence waits.
-						(<-f.tcp.sendItems).release()
+						(<-f.tcp.sendItems.first.items).release()
 						gate <- struct{}{}
 						select {
 						case <-drained:
@@ -273,10 +273,10 @@ func TestProviderReliableTcpEmptyLedgerAdmitsAHeadAboveItsByteBound(t *testing.T
 			if held := sequence.receiveQueue.Len(); held != 0 {
 				t.Fatalf("ipv%d the empty ledger left the head held: held=%d", version, held)
 			}
-			(<-f.tcp.sendItems).release()
+			(<-f.tcp.sendItems.first.items).release()
 			synctest.Wait()
 			select {
-			case item := <-f.tcp.sendItems:
+			case item := <-f.tcp.sendItems.first.items:
 				if !bytes.Equal(item.tcp.payload, payload) {
 					t.Errorf("ipv%d the admitted head changed", version)
 				}

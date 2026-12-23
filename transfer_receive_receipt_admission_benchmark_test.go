@@ -333,7 +333,7 @@ func runReceiptBurstBenchmarkOwner(cancelQueued bool) (result receiptBurstBenchm
 			return result, ctx.Err()
 		}
 		select {
-		case item := <-tcp.sendItems:
+		case item := <-tcp.sendItems.first.items:
 			port := int(item.tcp.sourcePort)
 			position := port - 42000
 			valid := position >= 0 && position < receiptBurstBenchmarkCount &&

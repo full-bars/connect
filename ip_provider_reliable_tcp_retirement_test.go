@@ -46,7 +46,7 @@ func TestProviderReliableTcpRetiredPayloadWithoutResetNeverAcked(t *testing.T) {
 					if ack := sequence.ackWindow.Snapshot(false); ack.selectiveAcks[id].messageId == id {
 						t.Error("retired flow falsely selectively ACKed application bytes")
 					}
-					if sequence.ctx.Err() == nil || len(f.tcp.sendItems) != 1 || f.dials.Load() != 0 {
+					if sequence.ctx.Err() == nil || len(f.tcp.sendItems.first.items) != 1 || f.dials.Load() != 0 {
 						t.Error("retired payload no longer rejects its missing final owner")
 					}
 				})

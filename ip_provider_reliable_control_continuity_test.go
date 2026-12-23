@@ -126,7 +126,7 @@ func TestProviderReliableTcpOrphanControlPreservesNextFlow(t *testing.T) {
 						if present, head := reliableIngressCumulativeHead(sequence); !present || head.messageId != nextID {
 							t.Fatal("orphan control prevented next flow's exact SYN admission")
 						}
-						if f.tcp.ctx.Err() != nil || len(f.tcp.sendItems) != 1 || f.dials.Load() != 0 {
+						if f.tcp.ctx.Err() != nil || len(f.tcp.sendItems.first.items) != 1 || f.dials.Load() != 0 {
 							t.Fatal("orphan control disturbed the sibling flow or depended on a WAN ACK")
 						}
 					})
@@ -275,10 +275,10 @@ func TestProviderReliableTcpLiveFinWaitsForFinalAdmission(t *testing.T) {
 				if sequence.ctx.Err() != nil || f.tcp.ctx.Err() != nil {
 					t.Fatal("backpressured live FIN canceled its flow or shared lane")
 				}
-				(<-f.tcp.sendItems).release()
+				(<-f.tcp.sendItems.first.items).release()
 				synctest.Wait()
 				select {
-				case item := <-f.tcp.sendItems:
+				case item := <-f.tcp.sendItems.first.items:
 					if !item.tcp.fin || !item.tcp.ack || item.tcp.seq != 101 || len(item.tcp.payload) != 0 {
 						t.Error("final owner did not receive exact retained FIN")
 					}
@@ -327,7 +327,7 @@ func TestProviderReliableTcpHealthyControlBurstPreservesLane(t *testing.T) {
 					if present, head := reliableIngressCumulativeHead(sequence); !present || head.messageId != ids[count-1] {
 						t.Errorf("healthy control batch did not secure exact final head: present=%t head=%s want=%s", present, head.messageId, ids[count-1])
 					}
-					if f.tcp.ctx.Err() != nil || len(f.tcp.sendItems) != 1 || f.dials.Load() != 0 {
+					if f.tcp.ctx.Err() != nil || len(f.tcp.sendItems.first.items) != 1 || f.dials.Load() != 0 {
 						t.Error("control burst changed the blocked data owner or depended on a WAN connection")
 					}
 				})

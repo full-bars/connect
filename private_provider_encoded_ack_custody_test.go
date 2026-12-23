@@ -123,7 +123,7 @@ func testPrivateProviderEncodedAckCustodyWithCancel(t *testing.T, headFrameCount
 			t.Fatal("actual return chunk could not acquire NAT/root ownership")
 		}
 		retainedBefore := tcp.returnByteCount
-		if retainedBefore <= 0 || tcp.returnHead != 0 || len(tcp.returnChunks) != 1 || len(tcp.sendItems) != 1 {
+		if retainedBefore <= 0 || tcp.returnHead != 0 || len(tcp.returnChunks) != 1 || len(tcp.sendItems.first.items) != 1 {
 			t.Fatal("return chunk and full TCP queue were not live before encoded ingress")
 		}
 		gate := make(chan struct{})
@@ -250,7 +250,7 @@ func testPrivateProviderEncodedAckCustodyWithCancel(t *testing.T, headFrameCount
 		}
 		if f.deliveredCount != 11+headFrameCount || sequence.nextSequenceNumber != 12 ||
 			sequence.receiveQueue.Len() != 0 || rx.Stats() != pressure.before || recovery.Stats() != childBefore ||
-			len(tcp.sendItems) != 1 || f.receiver.ReceiveStats().ReceiveDecodePressureDropCount != before.ReceiveDecodePressureDropCount ||
+			len(tcp.sendItems.first.items) != 1 || f.receiver.ReceiveStats().ReceiveDecodePressureDropCount != before.ReceiveDecodePressureDropCount ||
 			f.receiver.ReceiveStats().ReceiveQueueEvictionCount != before.ReceiveQueueEvictionCount ||
 			f.receiver.ReceiveStats().ReceiveQueueTentativeEvictionCount != before.ReceiveQueueTentativeEvictionCount {
 			t.Fatal("actual count-one ACK train did not close protocol ownership without changing DATA custody")

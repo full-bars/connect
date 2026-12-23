@@ -83,11 +83,11 @@ func TestReceiveDeliveryPromisedDataHeadUsesExistingCredit(t *testing.T) {
 		}
 		// The occupied SYN is the real final-queue barrier. Release it, then
 		// each data owner; no new Pack or synthetic ACK drives progress.
-		(<-f.tcp.sendItems).release()
+		(<-f.tcp.sendItems.first.items).release()
 		for _, number := range []uint32{101, 1301} {
 			synctest.Wait()
 			select {
-			case item := <-f.tcp.sendItems:
+			case item := <-f.tcp.sendItems.first.items:
 				if item.tcp.seq != number || !bytes.Equal(item.tcp.payload, payload) {
 					t.Error("promised data arrived at the final TCP queue out of order")
 				}

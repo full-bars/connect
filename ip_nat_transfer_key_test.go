@@ -301,7 +301,7 @@ func TestNatSequencesReturnLatestTransferKey(t *testing.T) {
 				if err != nil || !success {
 					t.Fatalf("update udp lane: success=%t err=%v", success, err)
 				}
-				queued := <-sequence.sendItems
+				queued := <-sequence.sendItems.first.items
 				defer MessagePoolReturn(queued.ipPacket)
 				sequence.receivePacket(MessagePoolCopy([]byte{2}))
 				return received
@@ -327,7 +327,7 @@ func TestNatSequencesReturnLatestTransferKey(t *testing.T) {
 				if err != nil || !success {
 					t.Fatalf("update tcp lane: success=%t err=%v", success, err)
 				}
-				queued := <-sequence.sendItems
+				queued := <-sequence.sendItems.first.items
 				defer MessagePoolReturn(queued.ipPacket)
 				sequence.receivePacket(MessagePoolCopy([]byte{2}), receiveRecoveryModeTcpSocket)
 				return received

@@ -114,12 +114,12 @@ func runProviderReliableOrphanReplacement(t *testing.T, afterLookup bool, stop s
 					}
 					replacement = <-created
 					<-f.processed
-					if replacement == old || replacement.initialSynSeq != 700 || old.ctx.Err() == nil || len(replacement.sendItems) != 1 {
+					if replacement == old || replacement.initialSynSeq != 700 || old.ctx.Err() == nil || len(replacement.sendItems.first.items) != 1 {
 						t.Fatal("fixture did not atomically replace the selected TCP generation")
 					}
 					// A wrong retry could now actually enqueue stale bytes. Leaving
 					// this queue full would hide that corruption behind backpressure.
-					item := <-replacement.sendItems
+					item := <-replacement.sendItems.first.items
 					if !item.tcp.syn || item.tcp.seq != 700 {
 						t.Error("replacement lost its exact initiating SYN")
 					}
@@ -150,7 +150,7 @@ func runProviderReliableOrphanReplacement(t *testing.T, afterLookup bool, stop s
 					if ack := sequence.ackWindow.Snapshot(false); ack.selectiveAcks[oldId].messageId == oldId || ack.selectiveAcks[siblingId].messageId == siblingId {
 						t.Fatalf("%s shutdown falsely selectively ACKed retained data", stop)
 					}
-					if sequence.ctx.Err() == nil || len(replacement.sendItems) != 0 || returns.Load() != 0 {
+					if sequence.ctx.Err() == nil || len(replacement.sendItems.first.items) != 0 || returns.Load() != 0 {
 						t.Fatalf("%s shutdown gained an obsolete-generation exception", stop)
 					}
 					return
@@ -159,9 +159,9 @@ func runProviderReliableOrphanReplacement(t *testing.T, afterLookup bool, stop s
 					t.Fatalf("ipv%d protocol-%d after-lookup=%t replacement retirement canceled shared work: sequence=%v replacement=%v sibling=%v provider=%v",
 						version, protocolVersion, afterLookup, sequence.ctx.Err(), replacement.ctx.Err(), f.tcp.ctx.Err(), f.provider.ctx.Err())
 				}
-				if len(replacement.sendItems) != 0 || returns.Load() != 0 {
+				if len(replacement.sendItems.first.items) != 0 || returns.Load() != 0 {
 					t.Fatalf("ipv%d protocol-%d after-lookup=%t obsolete input crossed into its replacement: packets=%d resets=%d",
-						version, protocolVersion, afterLookup, len(replacement.sendItems), returns.Load())
+						version, protocolVersion, afterLookup, len(replacement.sendItems.first.items), returns.Load())
 				}
 				if present, head := reliableIngressCumulativeHead(sequence); !present || head.messageId != oldId {
 					t.Fatal("obsolete generation did not settle only its own receipt")
@@ -180,7 +180,7 @@ func runProviderReliableOrphanReplacement(t *testing.T, afterLookup bool, stop s
 				<-f.processed
 				providerReliableGenerationPack(t, f, sequence, &path, 3, freshId, tcpFlagPsh|tcpFlagAck, 701, freshPayload)
 				synctest.Wait()
-				if len(replacement.sendItems) != 1 || returns.Load() != 0 {
+				if len(replacement.sendItems.first.items) != 1 || returns.Load() != 0 {
 					t.Fatal("settled duplicate changed replacement custody")
 				}
 				if present, head := reliableIngressCumulativeHead(sequence); !present || head.messageId != oldId {
@@ -189,8 +189,8 @@ func runProviderReliableOrphanReplacement(t *testing.T, afterLookup bool, stop s
 				if ack := sequence.ackWindow.Snapshot(false); ack.selectiveAcks[siblingId].messageId == siblingId || ack.selectiveAcks[freshId].messageId == freshId {
 					t.Fatal("pending live-generation data gained a false selective ACK")
 				}
-				(<-f.tcp.sendItems).release()
-				(<-replacement.sendItems).release()
+				(<-f.tcp.sendItems.first.items).release()
+				(<-replacement.sendItems.first.items).release()
 				synctest.Wait()
 				for _, expected := range []struct {
 					flow    *TcpSequence
@@ -201,7 +201,7 @@ func runProviderReliableOrphanReplacement(t *testing.T, afterLookup bool, stop s
 					{flow: replacement, seq: 701, payload: freshPayload},
 				} {
 					select {
-					case item := <-expected.flow.sendItems:
+					case item := <-expected.flow.sendItems.first.items:
 						if item.tcp.seq != expected.seq || !bytes.Equal(item.tcp.payload, expected.payload) || item.memory.budget != natBudget {
 							t.Error("live generation lost its exact packet or prepaid owner")
 						}
@@ -216,7 +216,7 @@ func runProviderReliableOrphanReplacement(t *testing.T, afterLookup bool, stop s
 				providerReliableGenerationPack(t, f, sequence, f.path, 2, siblingId, tcpFlagPsh|tcpFlagAck, 101, siblingPayload)
 				providerReliableGenerationPack(t, f, sequence, &path, 3, freshId, tcpFlagPsh|tcpFlagAck, 701, freshPayload)
 				synctest.Wait()
-				if len(f.tcp.sendItems) != 0 || len(replacement.sendItems) != 0 || returns.Load() != 0 || f.dials.Load() != 0 {
+				if len(f.tcp.sendItems.first.items) != 0 || len(replacement.sendItems.first.items) != 0 || returns.Load() != 0 || f.dials.Load() != 0 {
 					t.Fatal("duplicates crossed generation ownership or depended on WAN delivery")
 				}
 			})
@@ -286,17 +286,17 @@ func TestProviderReliableRetirementControlsPreserveSameSequence(t *testing.T) {
 				providerReliableGenerationPack(t, f, sequence, &next, 1, nextId, tcpFlagSyn, 700, nil)
 				flow := <-created
 				synctest.Wait()
-				if present, head := reliableIngressCumulativeHead(sequence); !present || head.messageId != nextId || len(flow.sendItems) != 1 {
+				if present, head := reliableIngressCumulativeHead(sequence); !present || head.messageId != nextId || len(flow.sendItems.first.items) != 1 {
 					t.Fatal("terminal control prevented the new SYN's actual custody")
 				}
-				item := <-flow.sendItems
+				item := <-flow.sendItems.first.items
 				if !item.tcp.syn || item.tcp.seq != 700 {
 					t.Error("next generation did not own its exact initiating SYN")
 				}
 				item.release()
 				providerReliableGenerationPack(t, f, sequence, &next, 1, nextId, tcpFlagSyn, 700, nil)
 				synctest.Wait()
-				if len(flow.sendItems) != 0 || sequence.ctx.Err() != nil || f.dials.Load() != 0 {
+				if len(flow.sendItems.first.items) != 0 || sequence.ctx.Err() != nil || f.dials.Load() != 0 {
 					t.Fatal("new SYN duplicate repeated admission or depended on WAN delivery")
 				}
 			})

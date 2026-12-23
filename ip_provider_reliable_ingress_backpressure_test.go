@@ -33,7 +33,7 @@ func TestProviderReliableTcpAckAfterFinalAdmissionWithoutRemoteAck(t *testing.T)
 					t.Fatal("fixture opened a remote TCP connection")
 				}
 				// This is the actual queued SYN, not a mock admission result.
-				initial := <-fixture.tcp.sendItems
+				initial := <-fixture.tcp.sendItems.first.items
 				if !initial.tcp.syn || initial.tcp.seq != 100 {
 					initial.release()
 					t.Fatal("final TCP queue did not contain the initial SYN")
@@ -41,7 +41,7 @@ func TestProviderReliableTcpAckAfterFinalAdmissionWithoutRemoteAck(t *testing.T)
 				initial.release()
 				synctest.Wait()
 				select {
-				case admitted := <-fixture.tcp.sendItems:
+				case admitted := <-fixture.tcp.sendItems.first.items:
 					if admitted.tcp.seq != 101 || !bytes.Equal(admitted.tcp.payload, payload) {
 						t.Errorf("final admission changed original sequence/payload: seq=%d payload=%q", admitted.tcp.seq, admitted.tcp.payload)
 					}
@@ -128,7 +128,7 @@ func newReliableTcpIngressFixtureWithPath(t *testing.T, path *IpPath, budget *Tr
 	}
 	f.tcp = <-captured
 	<-f.processed
-	if len(f.tcp.sendItems) != 1 || len(f.nat.sendPackets) != 0 {
+	if len(f.tcp.sendItems.first.items) != 1 || len(f.nat.sendPackets) != 0 {
 		t.Fatal("fixture did not isolate the full final TCP queue")
 	}
 	return f
@@ -215,7 +215,7 @@ func TestProviderReliableTcpPendingDataAllowsSameLaneControl(t *testing.T) {
 					}
 					// Release both blockers; the original data, not a new TCP
 					// retry, must eventually reach the final sequence queue.
-					(<-f.tcp.sendItems).release()
+					(<-f.tcp.sendItems.first.items).release()
 					if budget != nil {
 						// The deferred fill release belongs to this test, so only
 						// assert cancellation ownership here. Dedicated credit
@@ -224,7 +224,7 @@ func TestProviderReliableTcpPendingDataAllowsSameLaneControl(t *testing.T) {
 					} else {
 						synctest.Wait()
 						select {
-						case item := <-f.tcp.sendItems:
+						case item := <-f.tcp.sendItems.first.items:
 							if !bytes.Equal(item.tcp.payload, payload) {
 								t.Error("capacity release admitted different bytes")
 							}
@@ -349,10 +349,10 @@ func TestProviderReliableTcpBatchAckStopsAtFirstUnsecuredItem(t *testing.T) {
 				if ack := sequence.ackWindow.Snapshot(false); ack.selectiveAcks[ids[1]].messageId == ids[1] {
 					t.Error("unsecured second item received selective service credit")
 				}
-				(<-f.tcp.sendItems).release()
+				(<-f.tcp.sendItems.first.items).release()
 				synctest.Wait()
 				select {
-				case item := <-f.tcp.sendItems:
+				case item := <-f.tcp.sendItems.first.items:
 					if !bytes.Equal(item.tcp.payload, payload) {
 						t.Error("retained second item changed bytes")
 					}
@@ -413,7 +413,7 @@ func TestProviderReliableTcpQueuedCreditNeedsNoSecondReservation(t *testing.T) {
 				budget := NewTransferMemoryBudget(mib(2))
 				f := newReliableTcpIngressFixture(t, version, budget)
 				synctest.Wait()
-				(<-f.tcp.sendItems).release()
+				(<-f.tcp.sendItems.first.items).release()
 				entered, release := make(chan struct{}), make(chan struct{})
 				f.nat.beforeSendPacketForTest = func(*SendPacket) { close(entered); <-release }
 				payload := bytes.Repeat([]byte{0x5a}, 1200)
@@ -429,7 +429,7 @@ func TestProviderReliableTcpQueuedCreditNeedsNoSecondReservation(t *testing.T) {
 				close(release)
 				synctest.Wait()
 				select {
-				case item := <-f.tcp.sendItems:
+				case item := <-f.tcp.sendItems.first.items:
 					if !bytes.Equal(item.tcp.payload, payload) || item.memory.budget != budget || item.memory.bytes == 0 {
 						t.Errorf("final queue lost exact prepaid packet claim: seq=%d claim=%+v", item.tcp.seq, item.memory)
 					}
@@ -527,10 +527,10 @@ func TestProviderReliableTcpSelectiveLeaseSurvivesFinalAdmissionPressure(t *test
 					assertReliableIngressRepairCustody(t, sequence, held) != repairBytes {
 					t.Error("selectively leased packet lost its exact roots or repair custody under final queue pressure")
 				}
-				(<-f.tcp.sendItems).release()
+				(<-f.tcp.sendItems.first.items).release()
 				synctest.Wait()
 				select {
-				case item := <-f.tcp.sendItems:
+				case item := <-f.tcp.sendItems.first.items:
 					if !bytes.Equal(item.tcp.payload, payload) {
 						t.Error("selectively leased item changed before admission")
 					}

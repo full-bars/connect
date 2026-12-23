@@ -85,10 +85,10 @@ func TestProviderReliableTcpFallbackSlotHeldByAnotherSourceDefers(t *testing.T) 
 			budget.Release(fill)
 			filled = false
 			synctest.Wait()
-			(<-f.tcp.sendItems).release()
+			(<-f.tcp.sendItems.first.items).release()
 			synctest.Wait()
 			select {
-			case item := <-f.tcp.sendItems:
+			case item := <-f.tcp.sendItems.first.items:
 				if item.tcp.seq != 101 || !bytes.Equal(item.tcp.payload, payload) {
 					t.Errorf("ipv%d the deferred segment changed: seq=%d payload=%q", version, item.tcp.seq, item.tcp.payload)
 				}
@@ -150,14 +150,14 @@ func TestProviderReliableTcpDeferredDecodeKeepsFlowOrder(t *testing.T) {
 			budget.Release(fill)
 			filled = false
 			synctest.Wait()
-			(<-f.tcp.sendItems).release()
+			(<-f.tcp.sendItems.first.items).release()
 			for _, want := range []struct {
 				seq     uint32
 				payload []byte
 			}{{seq: 101, payload: large}, {seq: uint32(101 + len(large)), payload: small}} {
 				synctest.Wait()
 				select {
-				case item := <-f.tcp.sendItems:
+				case item := <-f.tcp.sendItems.first.items:
 					if item.tcp.seq != want.seq || !bytes.Equal(item.tcp.payload, want.payload) {
 						t.Errorf("ipv%d segments reached TCP out of order: seq=%d want=%d", version, item.tcp.seq, want.seq)
 					}
@@ -222,10 +222,10 @@ func TestProviderReliableTcpDeferredDecodeLetsControlPass(t *testing.T) {
 			budget.Release(fill)
 			filled = false
 			synctest.Wait()
-			(<-f.tcp.sendItems).release()
+			(<-f.tcp.sendItems.first.items).release()
 			synctest.Wait()
 			select {
-			case item := <-f.tcp.sendItems:
+			case item := <-f.tcp.sendItems.first.items:
 				if item.tcp.seq != 101 || !bytes.Equal(item.tcp.payload, large) {
 					t.Errorf("ipv%d the deferred segment changed: seq=%d", version, item.tcp.seq)
 				}

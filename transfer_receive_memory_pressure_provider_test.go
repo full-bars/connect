@@ -125,7 +125,7 @@ func newReceiveProviderPressureFixtureWithHold(t *testing.T, smallPrefix bool, h
 	self.tcp = <-captured
 	<-processed
 	synctest.Wait()
-	if len(self.tcp.sendItems) != 1 || len(self.nat.sendPackets) != 0 || self.dials.Load() != 0 {
+	if len(self.tcp.sendItems.first.items) != 1 || len(self.nat.sendPackets) != 0 || self.dials.Load() != 0 {
 		t.Fatal("provider pressure did not isolate the real full TCP queue")
 	}
 	self.natStandingBytes = self.natBudget.UsedByteCount()
@@ -377,7 +377,7 @@ func (self *receiveProviderPressureFixture) proveNatCustody() {
 		item.messageId == RequireIdFromBytes(self.originals[1].pack.MessageId) && !receipt.secured
 	receipt.queue.mutex.Unlock()
 	if !valid || self.root.UsedByteCount() != self.rx.UsedByteCount()+self.natBudget.UsedByteCount()+self.foreignBytes ||
-		self.ackedCount != 1 || len(self.receiverOut) != 0 || len(self.tcp.sendItems) != 1 || self.dials.Load() != 0 {
+		self.ackedCount != 1 || len(self.receiverOut) != 0 || len(self.tcp.sendItems.first.items) != 1 || self.dials.Load() != 0 {
 		self.t.Fatal("partial provider handoff released decoded roots, double charged the root, or ACKed before final TCP admission")
 	}
 	self.t.Logf("[rx-provider-pressure-custody] decode=%d full=%d moved=%d retained=%d physical_roots=%d root=%d ack=1", self.decodeBytes, self.deliveryBytes, owner.memory.bytes, item.QueueByteCount(), physicalRoots, self.root.UsedByteCount())
@@ -393,7 +393,7 @@ func (self *receiveProviderPressureFixture) drain() {
 	if self.ackedCount != 1 || len(self.receiverOut) != 0 {
 		self.t.Fatal("full TCP queue was cumulatively ACKed")
 	}
-	(<-self.tcp.sendItems).release()
+	(<-self.tcp.sendItems.first.items).release()
 	self.releaseForeign(self.foreignBytes)
 	for number := uint64(1); number <= 11; number++ {
 		if number > 1 && self.sequence.nextSequenceNumber <= number {
@@ -405,7 +405,7 @@ func (self *receiveProviderPressureFixture) drain() {
 		}
 		synctest.Wait()
 		select {
-		case item := <-self.tcp.sendItems:
+		case item := <-self.tcp.sendItems.first.items:
 			payloadSize := 1240
 			sequenceNumber := uint32(101 + (number-1)*1240)
 			if self.smallPrefix && number == 2 {

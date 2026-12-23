@@ -266,10 +266,10 @@ func TestProviderReliableTcpSelectiveLeaseCancellationKeepsSibling(t *testing.T)
 			if present, head := reliableIngressCumulativeHead(sibling); !present || head.messageId != controlId {
 				t.Fatal("healthy sibling could not admit its promised predecessor")
 			}
-			(<-second.tcp.sendItems).release()
+			(<-second.tcp.sendItems.first.items).release()
 			synctest.Wait()
 			select {
-			case item := <-second.tcp.sendItems:
+			case item := <-second.tcp.sendItems.first.items:
 				if !bytes.Equal(item.tcp.payload, siblingPayload) {
 					t.Error("healthy sibling admitted different bytes")
 				}

@@ -95,10 +95,10 @@ func TestProviderReliableTcpPrepaidSharedRootHandoff(t *testing.T) {
 						t.Fatalf("same-root handoff changed more than predecessor retirement: promise=%d used=%d total=%d reserveDelta=%d releaseDelta=%d",
 							promised, root.UsedByteCount(), root.TotalByteCount(), root.reservedByteCount.Load()-rootReserved, root.releasedByteCount.Load()-rootReleased)
 					}
-					(<-f.tcp.sendItems).release()
+					(<-f.tcp.sendItems.first.items).release()
 					synctest.Wait()
 					select {
-					case item := <-f.tcp.sendItems:
+					case item := <-f.tcp.sendItems.first.items:
 						if !bytes.Equal(item.tcp.payload, payload) || item.memory.budget != natBudget {
 							t.Error("final TCP owner lost packet or exact NAT child claim")
 						}

@@ -176,7 +176,7 @@ func newReceiptAdmissionFixtureWithClientParent(
 	}
 	synctest.Wait()
 	f.firstTcp = f.takeTcp()
-	if cap(f.firstTcp.sendItems) != 1 || len(f.firstTcp.sendItems) != 1 {
+	if cap(f.firstTcp.sendItems.first.items) != 1 || len(f.firstTcp.sendItems.first.items) != 1 {
 		t.Fatal("initial SYN did not occupy the actual one-slot final queue")
 	}
 	return f
@@ -301,7 +301,7 @@ func (self *receiptAdmissionFixture) takeTcp() *TcpSequence {
 func (self *receiptAdmissionFixture) releaseTcp(sequence *TcpSequence, port int, payload []byte) {
 	self.t.Helper()
 	select {
-	case item := <-sequence.sendItems:
+	case item := <-sequence.sendItems.first.items:
 		if int(item.tcp.sourcePort) != port || !bytes.Equal(item.tcp.payload, payload) {
 			self.t.Errorf("final queue changed packet: port=%d payload=%q", item.tcp.sourcePort, item.tcp.payload)
 		}

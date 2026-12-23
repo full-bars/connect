@@ -89,7 +89,7 @@ func TestReceiveReceiptFixtureWaitsForOwnTcpCancellation(t *testing.T) {
 				default:
 					t.Error("second NAT returned before its actual TCP owner retired")
 				}
-				if tcp.ctx.Err() != context.Canceled || len(tcp.sendItems) != 0 {
+				if tcp.ctx.Err() != context.Canceled || len(tcp.sendItems.first.items) != 0 {
 					t.Error("joined TCP owner retained a live context or queued SYN")
 				}
 			}
@@ -105,7 +105,7 @@ func TestReceiveReceiptFixtureWaitsForOwnTcpCancellation(t *testing.T) {
 		synctest.Wait()
 		tcp = f.takeTcp()
 		if delayed.registrations.Load() != 1 || nat.ctx.Err() != nil || tcp.ctx.Err() != nil ||
-			cap(tcp.sendItems) != 1 || len(tcp.sendItems) != 1 {
+			cap(tcp.sendItems.first.items) != 1 || len(tcp.sendItems.first.items) != 1 {
 			t.Fatal("actual constructor did not establish a live, held one-SYN TCP owner")
 		}
 		select {
@@ -128,7 +128,7 @@ func TestReceiveReceiptFixtureWaitsForOwnTcpCancellation(t *testing.T) {
 		if f.dials.Load() != 0 {
 			t.Error("fixture allowed a live-context dial while child cancellation was held")
 		}
-		if len(tcp.sendItems) != 1 {
+		if len(tcp.sendItems.first.items) != 1 {
 			t.Error("fixture consumed its queued SYN before child cancellation")
 		}
 

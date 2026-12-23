@@ -282,8 +282,8 @@ func TestProviderReliableSeventeenControlFramesSecureOneReceipt(t *testing.T) {
 		go runReliableIngressFixtureDelivery(sequence)
 		synctest.Wait()
 		ack := sequence.ackWindow.Snapshot(false)
-		if processed.Load() != 17 || earlyAck.Load() || len(f.processed) != 17 || ack.ackUpdateCount != 1 || ack.headAck.messageId != messageID || len(f.tcp.sendItems) != 1 || sequence.deliveryQueue == nil || sequence.deliveryQueue.pending() {
-			t.Fatalf("17 control frames did not secure one exact receipt: processed=%d ack=%d finalQueue=%d", len(f.processed), ack.ackUpdateCount, len(f.tcp.sendItems))
+		if processed.Load() != 17 || earlyAck.Load() || len(f.processed) != 17 || ack.ackUpdateCount != 1 || ack.headAck.messageId != messageID || len(f.tcp.sendItems.first.items) != 1 || sequence.deliveryQueue == nil || sequence.deliveryQueue.pending() {
+			t.Fatalf("17 control frames did not secure one exact receipt: processed=%d ack=%d finalQueue=%d", len(f.processed), ack.ackUpdateCount, len(f.tcp.sendItems.first.items))
 		}
 		if f.dials.Load() != 0 {
 			t.Fatal("control receipt waited for an upstream socket")

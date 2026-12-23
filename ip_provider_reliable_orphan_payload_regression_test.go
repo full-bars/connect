@@ -376,7 +376,7 @@ func TestProviderReliableOrphanPayloadResetAckOwnership(t *testing.T) {
 						t.Fatal("pending orphan reset blocked unrelated SYN")
 					}
 					select {
-					case syn := <-sibling.sendItems:
+					case syn := <-sibling.sendItems.first.items:
 						if !syn.tcp.syn || syn.tcp.seq != 100 {
 							t.Error("unrelated SYN lost its exact downstream owner")
 						}
@@ -388,7 +388,7 @@ func TestProviderReliableOrphanPayloadResetAckOwnership(t *testing.T) {
 					reliableIngressPackForPath(t, f, sequence, &next, 2, dataID, tcpFlagPsh|tcpFlagAck, []byte{0})
 					synctest.Wait()
 					select {
-					case data := <-sibling.sendItems:
+					case data := <-sibling.sendItems.first.items:
 						if data.tcp.seq != 101 || len(data.tcp.payload) != 1 {
 							t.Error("unrelated data lost its exact downstream owner")
 						}

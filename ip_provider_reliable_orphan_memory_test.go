@@ -194,10 +194,10 @@ func runProviderReliableOrphanCapacityRefusal(t *testing.T, boundary string) {
 				// Stop its hook before draining so later sends cannot fill the barrier.
 				f.provider.returnSendStarted = nil
 				unblock()
-				(<-f.tcp.sendItems).release()
+				(<-f.tcp.sendItems.first.items).release()
 				synctest.Wait()
 				select {
-				case item := <-f.tcp.sendItems:
+				case item := <-f.tcp.sendItems.first.items:
 					if item.tcp.seq != 101 || !bytes.Equal(item.tcp.payload, siblingPayload) || item.memory.budget != natBudget {
 						t.Error("live sibling lost its exact payload or prepaid owner")
 					}
@@ -210,7 +210,7 @@ func runProviderReliableOrphanCapacityRefusal(t *testing.T, boundary string) {
 				}
 				reliableIngressPackForPath(t, f, sequence, f.path, 2, siblingId, tcpFlagPsh|tcpFlagAck, siblingPayload)
 				synctest.Wait()
-				if len(f.tcp.sendItems) != 0 || f.dials.Load() != 0 {
+				if len(f.tcp.sendItems.first.items) != 0 || f.dials.Load() != 0 {
 					t.Fatal("duplicate redelivered the sibling or depended on a WAN socket")
 				}
 			})

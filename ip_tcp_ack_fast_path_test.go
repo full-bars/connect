@@ -67,8 +67,8 @@ func TestEstablishedPureTcpAckBypassesSequenceQueueAndWakesWindow(t *testing.T) 
 	case <-time.After(time.Second):
 		t.Fatal("direct ACK did not wake the blocked return-window reader")
 	}
-	if len(sequence.sendItems) != 0 {
-		t.Fatalf("direct ACK queued %d sequence items, want zero", len(sequence.sendItems))
+	if len(sequence.sendItems.first.items) != 0 {
+		t.Fatalf("direct ACK queued %d sequence items, want zero", len(sequence.sendItems.first.items))
 	}
 	sequence.mutex.Lock()
 	ackNumber := sequence.receiveSeqAck
@@ -175,8 +175,8 @@ func TestTcpBufferDispatchesEstablishedPureAckWithoutQueueing(t *testing.T) {
 	if err != nil || !success {
 		t.Fatalf("pure ACK dispatch=(%t, %v), want success", success, err)
 	}
-	if len(sequence.sendItems) != 0 {
-		t.Fatalf("pure ACK dispatch queued %d items, want zero", len(sequence.sendItems))
+	if len(sequence.sendItems.first.items) != 0 {
+		t.Fatalf("pure ACK dispatch queued %d items, want zero", len(sequence.sendItems.first.items))
 	}
 	if got := MessagePoolPacketOutstandingByteCount(); got != baselineBytes {
 		t.Fatalf("pure ACK dispatch retained packet bytes=%d, baseline=%d", got, baselineBytes)

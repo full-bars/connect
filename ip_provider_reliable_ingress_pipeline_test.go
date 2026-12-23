@@ -69,14 +69,14 @@ func testProviderReliableTcpPipeline(t *testing.T, version int, budgeted bool) {
 		}
 		close(gate)
 		synctest.Wait()
-		if present, _ := reliableIngressCumulativeHead(sequence); present || len(f.tcp.sendItems) != 1 {
+		if present, _ := reliableIngressCumulativeHead(sequence); present || len(f.tcp.sendItems.first.items) != 1 {
 			t.Fatal("full TCP queue was bypassed after NAT admission")
 		}
-		(<-f.tcp.sendItems).release() // Release the original queued SYN.
+		(<-f.tcp.sendItems.first.items).release() // Release the original queued SYN.
 		for index, payload := range payloads {
 			synctest.Wait()
 			select {
-			case admitted := <-f.tcp.sendItems:
+			case admitted := <-f.tcp.sendItems.first.items:
 				if !bytes.Equal(admitted.tcp.payload, payload) {
 					t.Errorf("final TCP admission order changed at %d: got %q want %q", index, admitted.tcp.payload, payload)
 				}
