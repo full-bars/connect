@@ -192,7 +192,7 @@ func backupDohUrlsFor(settings *DohSettings, primaries []string, ipVersion int) 
 	defaults := DefaultDnsResolverSettings()
 	backups4 := settings.DnsResolverSettings.BackupDohServersIpv4
 	backups6 := settings.DnsResolverSettings.BackupDohServersIpv6
-	if ipVersion != 6 && slices.Equal(backups4, defaults.BackupDohServersIpv4) {
+	if ipVersion != 6 && (slices.Equal(backups4, defaults.BackupDohServersIpv4) || slices.Equal(backups4, carriedBackupDohUrlsIpv4())) {
 		for _, dohUrl := range defaults.RemoteDohUrlsIpv4 {
 			if !slices.Contains(primaries, dohUrl) {
 				backups4 = nil
@@ -200,7 +200,7 @@ func backupDohUrlsFor(settings *DohSettings, primaries []string, ipVersion int) 
 			}
 		}
 	}
-	if ipVersion != 4 && slices.Equal(backups6, defaults.BackupDohServersIpv6) {
+	if ipVersion != 4 && (slices.Equal(backups6, defaults.BackupDohServersIpv6) || slices.Equal(backups6, carriedBackupDohUrlsIpv6())) {
 		for _, dohUrl := range defaults.RemoteDohUrlsIpv6 {
 			if !slices.Contains(primaries, dohUrl) {
 				backups6 = nil

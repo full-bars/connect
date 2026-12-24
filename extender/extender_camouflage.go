@@ -586,7 +586,7 @@ func (self *extenderCamouflage) spliceDohCache() *connect.DohCache {
 		}
 		dohSettings := self.settings.DohSettings
 		if dohSettings == nil {
-			dohSettings = connect.DefaultDohSettings()
+			dohSettings = carriedDohSettings()
 		}
 		self.dohCache = connect.NewDohCache(dohSettings)
 	})

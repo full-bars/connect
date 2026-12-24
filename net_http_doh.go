@@ -270,7 +270,8 @@ func DefaultDnsResolverSettings() *DnsResolverSettings {
 			"2a11::",               // DNS.SB
 		},
 		// asked only when none of the servers above responded. Each one asked
-		// learns the name.
+		// learns the name, so these lists are for names the provider itself
+		// needs. Names it resolves for others use CarriedDohSettings.
 		BackupDohServersIpv4: []string{
 			"https://223.5.5.5/dns-query",     // AliDNS
 			"https://1.12.12.12/dns-query",    // DNSPod
