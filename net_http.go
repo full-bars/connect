@@ -4659,8 +4659,9 @@ func (self *clientDialer) newHttpClientWithLock(
 		transport.DialContext = httpPool.dialContext(self.settings.ConnectSettings.DialContext, false)
 	}
 	return &http.Client{
-		Transport: transport,
-		Timeout:   requestTimeout,
+		Transport:     transport,
+		Timeout:       requestTimeout,
+		CheckRedirect: apiCheckRedirect,
 	}
 }
 
@@ -4762,7 +4763,7 @@ func (self *clientDialer) Update(handleCtx context.Context, err error) {
 		admissionOnly, limited := len(causes) != 0, false
 		var retryAfter time.Duration
 		for _, cause := range causes {
-			if cause.err == errExtenderMemoryBudget {
+			if cause.err == errExtenderMemoryBudget || cause.err == errPlainHttpRefused {
 				continue
 			}
 			if limit, ok := cause.err.(*ExtenderLimitedError); ok && limit != nil && self.extenderConfig != nil {
@@ -5374,22 +5375,85 @@ func newHttpPostStreamTransport(settings *ConnectSettings) *http.Transport {
 		TLSHandshakeTimeout: settings.TlsTimeout,
 		ForceAttemptHTTP2:   true,
 		HTTP2:               nativeHttp2Config(settings),
+		// the transport lives for this one request, so keep no idle connection
+		DisableKeepAlives: true,
+	}
+}
+
+// A stream request body that can be rebuilt for another attempt: the reader
+// types net/http already marks replayable, and a seekable ReaderAt such as an
+// open file, whose sections read independently of the file offset.
+func prepareHttpPostStreamRequest(request *http.Request, body io.Reader) {
+	if request.GetBody != nil {
+		return
+	}
+	at, ok := body.(interface {
+		io.ReaderAt
+		io.Seeker
+	})
+	if !ok {
+		return
+	}
+	offset, offsetErr := at.Seek(0, io.SeekCurrent)
+	end, endErr := at.Seek(0, io.SeekEnd)
+	if offsetErr != nil || endErr != nil || offset < 0 || end < offset {
+		return
+	}
+	if _, err := at.Seek(offset, io.SeekStart); err != nil {
+		return
+	}
+	length := end - offset
+	request.ContentLength = length
+	request.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(io.NewSectionReader(at, offset, length)), nil
 	}
 }
 
 func HttpPostStreamWithStrategyRaw(
 	ctx context.Context,
+	clientStrategy *ClientStrategy,
 	requestUrl string,
 	body io.Reader,
 	byJwt string,
 ) ([]byte, error) {
-	// NOT http.DefaultClient: on the machine that provides a tunnel, the
-	// default transport's unbound sockets and OS name resolution both follow
-	// the tun default route into this process's own tunnel (R1). Dial through
-	// the connect settings so the socket is egress-bound and the hostname
-	// resolves in-process. See egress.go / egress_dial.go; identical behavior
-	// everywhere else.
-	return httpPostStreamRaw(ctx, DefaultConnectSettings(), requestUrl, body, byJwt)
+	// A replayable body follows the strategy route selection, including a proxy
+	// or extender, like any keyed POST. A one-shot stream uses the strategy's
+	// settings dial path, which holds the proxy, and refuses a redirect that
+	// leaves https.
+	settings := DefaultConnectSettings()
+	if clientStrategy != nil {
+		settings = clientStrategy.ConnectSettings()
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", requestUrl, body)
+	if err != nil {
+		return nil, err
+	}
+	if byJwt != "" {
+		req.Header.Set("Authorization", "Bearer "+byJwt)
+		setClientInfoHeader(ctx, req.Header)
+	}
+	setIdempotencyKeyHeader(ctx, req.Header)
+	prepareHttpPostStreamRequest(req, body)
+	if clientStrategy != nil && req.GetBody != nil {
+		helloRequest, err := HelloRequestFromUrl(ctx, requestUrl, byJwt)
+		if err != nil {
+			return nil, err
+		}
+		r, err := clientStrategy.httpSerial(req, helloRequest, 0)
+		if err != nil {
+			return nil, err
+		}
+		if r.response.StatusCode != http.StatusOK {
+			return nil, &HttpStatusError{
+				StatusCode: r.response.StatusCode,
+				Status:     r.response.Status,
+				Body:       r.bodyBytes,
+				RetryAfter: httpResponseRetryAfter(clientStrategy.settings.HttpRateLimitSettings, r.response.Header),
+			}
+		}
+		return r.bodyBytes, nil
+	}
+	return doHttpPostStreamRaw(ctx, settings, req)
 }
 
 // One streaming POST over its own native transport on the given settings.
@@ -5413,13 +5477,20 @@ func httpPostStreamRaw(
 	// api_idempotency.go), as the strategy's POST sends it. The transport
 	// never resends a stream, so the key goes on the operation's own retries
 	setIdempotencyKeyHeader(ctx, req.Header)
+	return doHttpPostStreamRaw(ctx, settings, req)
+}
 
+func doHttpPostStreamRaw(
+	ctx context.Context,
+	settings *ConnectSettings,
+	req *http.Request,
+) ([]byte, error) {
 	var transport http.RoundTripper = newHttpPostStreamTransport(settings)
 	if direct := platformDirectHttpTransport(); direct != nil {
 		// js/wasm: the browser's fetch, which no custom dialer can reach
 		transport = direct
 	}
-	client := &http.Client{Transport: transport}
+	client := &http.Client{Transport: transport, CheckRedirect: apiCheckRedirect}
 	release := ownOneRequestHttpClient(client)
 	defer release()
 	res, err := client.Do(req)
