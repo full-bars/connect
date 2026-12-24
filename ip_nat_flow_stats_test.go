@@ -59,7 +59,7 @@ func TestNatFlowStatsEvictionAndQueueFullDrop(t *testing.T) {
 	settings.Log = NewNoopLogger()
 	settings.SharedSocketLifecycle = false
 	settings.SequenceBufferSize = 1
-	settings.UserLimit = 2
+	settings.UserLimit = 1
 	settings.IdleTimeout = 5 * time.Second
 	settings.WriteTimeout = 5 * time.Second
 	settings.DialContextSettings = &DialContextSettings{
@@ -125,7 +125,7 @@ func TestNatFlowStatsEvictionAndQueueFullDrop(t *testing.T) {
 		t.Fatalf("FlowQueueFullDropCount = 0, want > 0")
 	}
 
-	// Open two more distinct flows to trigger UserLimit=2 eviction.
+	// Open two more distinct flows to trigger UserLimit=1 eviction.
 	pkt2, u2 := makeUdp(5002)
 	_, _ = buf.send(src, 0, u2, 0, pkt2)
 	pkt3, u3 := makeUdp(5003)
@@ -134,7 +134,9 @@ func TestNatFlowStatsEvictionAndQueueFullDrop(t *testing.T) {
 	if got := counters.udp.flowLimitEvictionCount.Load(); got == 0 {
 		t.Fatalf("UdpFlowLimitEvictionCount = 0, want > 0")
 	}
-	if got := counters.udp.peakFlowCount.Load(); got < 2 {
-		t.Fatalf("UdpPeakFlowCount = %d, want >= 2", got)
+	// The old flow leaves before the new one is admitted, so the peak never
+	// passes the limit of one.
+	if got := counters.udp.peakFlowCount.Load(); got != 1 {
+		t.Fatalf("UdpPeakFlowCount = %d, want 1", got)
 	}
 }
