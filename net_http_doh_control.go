@@ -217,8 +217,11 @@ func builtInDohServerSettings(settings *DohSettings) *DohSettings {
 		resolverSettings.LocalDnsIpv4 = defaultResolverSettings.LocalDnsIpv4
 		resolverSettings.LocalDnsIpv6 = defaultResolverSettings.LocalDnsIpv6
 		resolverSettings.DohServerHostAddrs = nil
+		resolverSettings.BackupDohServersIpv4 = defaultResolverSettings.BackupDohServersIpv4
+		resolverSettings.BackupDohServersIpv6 = defaultResolverSettings.BackupDohServersIpv6
 		copied.DnsResolverSettings = &resolverSettings
 	}
+	copied.fixedServers = true
 	copied.NamedRemoteDohUrls = nil
 	copied.ServerStatsSeed = nil
 	return &copied

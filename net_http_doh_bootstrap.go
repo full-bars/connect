@@ -79,6 +79,18 @@ func newBootstrapPlainDnsLookup(
 	lifecycle *dohCacheLifecycle,
 	netDialer *net.Dialer,
 ) func(ctx context.Context, network string, host string) ([]net.IP, error) {
+	return newBootstrapPlainDnsLookupWithView(func() (*DohSettings, *dohServerLists) {
+		return settings, servers
+	}, lifecycle, netDialer)
+}
+
+// newBootstrapPlainDnsLookupWithView reads the settings and lists at each dial,
+// so a running cache follows a change of the named servers.
+func newBootstrapPlainDnsLookupWithView(
+	view func() (*DohSettings, *dohServerLists),
+	lifecycle *dohCacheLifecycle,
+	netDialer *net.Dialer,
+) func(ctx context.Context, network string, host string) ([]net.IP, error) {
 	var next atomic.Uint64
 	resolver := &net.Resolver{
 		PreferGo: true,
@@ -87,6 +99,7 @@ func newBootstrapPlainDnsLookup(
 			if err != nil {
 				return nil, err
 			}
+			settings, servers := view()
 			dnsAddrs := servers.bootstrapPlainDnsServers(settings, network)
 			if len(dnsAddrs) == 0 {
 				return nil, fmt.Errorf("no bootstrap DNS resolvers")
