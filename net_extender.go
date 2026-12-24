@@ -215,6 +215,11 @@ type ExtenderConfig struct {
 	DnsPorts []int
 }
 
+// String leaves the secret out, since dialers print their config in log lines.
+func (self ExtenderConfig) String() string {
+	return fmt.Sprintf("{%v %s key=%x}", self.Profile, self.Ip, self.PublicKey[:min(8, len(self.PublicKey))])
+}
+
 func NewExtenderHttpClient(
 	connectSettings *ConnectSettings,
 	extenderConfig *ExtenderConfig,
