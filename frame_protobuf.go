@@ -36,6 +36,13 @@ const (
 	protoWireBytes  = 2
 )
 
+// maxDecodePackFrames bounds the number of frames one Pack may carry. Current
+// senders put one frame in a Pack, and batched group Packs send at most 16, so
+// 512 keeps long packs working (including the 257-frame geometry the receive
+// scanner tests) while bounding the decoded frame records a peer can keep in
+// the receive hold.
+const maxDecodePackFrames = 512
+
 func protoSizeVarint(v uint64) int {
 	n := 1
 	for v >= 0x80 {
@@ -1299,6 +1306,9 @@ func decodePack(b []byte) (pack *protocol.Pack, success bool) {
 				return nil, false
 			}
 			b = b[vn:]
+			if num == 5 && maxDecodePackFrames <= len(pack.Frames) {
+				return nil, false
+			}
 			f, ok := decodeFrame(v)
 			if !ok {
 				return nil, false
@@ -1454,6 +1464,9 @@ func decodePackOwned(b []byte, prepaid ...*decodedPackOwner) (owner *decodedPack
 				return nil, false
 			}
 			b = b[vn:]
+			if maxDecodePackFrames <= len(pack.Frames) {
+				return nil, false
+			}
 			frame := owner.nextFrame()
 			if !decodeFrameInto(v, frame) {
 				return nil, false

@@ -149,10 +149,24 @@ func protocolOnlyPack(pack *protocol.Pack) bool {
 // do not consume these slots, and current delivery and retained duplicates
 // resolve before this admission check. A rendezvous has one active owner.
 func (self *ReceiveSequence) canHoldProtocolItem() bool {
+	return self.canHoldProtocolItemWithin(0, 0)
+}
+
+// canHoldProtocolItemWithin keeps the protocol-only slot bound and, when
+// maxQueueByteCount is positive, the receive hold's retained-memory ceiling
+// for a protocol-only Pack whose backing memory its projected byte counts hide.
+func (self *ReceiveSequence) canHoldProtocolItemWithin(maxQueueByteCount ByteCount, retainedByteCount ByteCount) bool {
 	queue := self.receiveQueue
 	queue.stateLock.Lock()
 	defer queue.stateLock.Unlock()
-	return queue.protocolItemCount < max(1, cap(self.protocolPacks))
+	if max(1, cap(self.protocolPacks)) <= queue.protocolItemCount {
+		return false
+	}
+	if 0 < maxQueueByteCount && len(queue.orderedItems) != 0 &&
+		maxQueueByteCount <= queue.retainedByteCount+retainedByteCount {
+		return false
+	}
+	return true
 }
 
 // A local proof-only copy still represents its held DATA original. The

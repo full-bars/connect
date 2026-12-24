@@ -1583,6 +1583,25 @@ func (self *ReceivePack) receiveQueueByteCount() ByteCount {
 	return max(1, max(byteCount, self.MessageByteCount))
 }
 
+// receiveHoldRetainedByteCountMultiplier gives retained memory its own ceiling
+// above the advertised message-byte window, with a 16 MiB minimum so a small
+// hold can still carry small packs under loss and reordering.
+const receiveHoldRetainedByteCountMultiplier = ByteCount(16)
+const receiveHoldRetainedMinByteCount = ByteCount(16 * 1024 * 1024)
+
+func receiveHoldRetainedMaxByteCount(maxByteCount ByteCount) ByteCount {
+	if maxByteCount <= 0 {
+		return maxByteCount
+	}
+	if math.MaxInt64/receiveHoldRetainedByteCountMultiplier < maxByteCount {
+		return math.MaxInt64
+	}
+	return max(
+		receiveHoldRetainedByteCountMultiplier*maxByteCount,
+		receiveHoldRetainedMinByteCount,
+	)
+}
+
 func (self *ReceivePack) messagePoolReturn() {
 	if self == nil {
 		return
@@ -19410,20 +19429,23 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 	if self.receiveBufferSettings.ReceiveQueueRetainedByteAccounting {
 		queueByteCount = receivePack.receiveQueueByteCount()
 	}
+	retainedByteCount := receivePack.receiveQueueByteCount()
 	// Classification may inspect the root-owned repair identity; do it before locking that root.
 	noBudget := protocolOnlyReceivePack(receivePack)
 	paidBudget, paidBytes := item.memoryBudget, item.queueByteCount
 	if paidBudget != nil {
 		queueByteCount = paidBytes
+		retainedByteCount = paidBytes
 		paidBudget.admissionRoot().admissionLock.Lock()
 	}
 	*item = receiveItem{
 		transferItem: transferItem{
-			memoryBudget:     paidBudget,
-			messageId:        messageId,
-			sequenceNumber:   sequenceNumber,
-			messageByteCount: receivePack.MessageByteCount,
-			queueByteCount:   queueByteCount,
+			memoryBudget:      paidBudget,
+			messageId:         messageId,
+			sequenceNumber:    sequenceNumber,
+			messageByteCount:  receivePack.MessageByteCount,
+			queueByteCount:    queueByteCount,
+			retainedByteCount: retainedByteCount,
 		},
 
 		contractId:            contractId,
@@ -19667,16 +19689,21 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 		promised := self.holdPromised(sequenceNumber)
 		canQueue := func(item *receiveItem) bool {
 			if item.noBudget {
-				return self.canHoldProtocolItem()
+				return self.canHoldProtocolItemWithin(
+					receiveHoldRetainedMaxByteCount(self.receiveBufferSettings.ReceiveQueueMaxByteCount),
+					item.transferItem.RetainedQueueByteCount(),
+				)
 			}
 			credit := self.holdPromiseCredit(promised)
 			if item.memoryBudget == self.receiveQueue.budget && item.memoryBudget != nil {
 				credit = addReceiveQueueByteCount(credit, item.QueueByteCount())
 			}
-			return self.receiveQueue.CanAddWithQueueByteCountAndCredit(
+			return self.receiveQueue.CanAddWithinByteCountsAndCredit(
 				item.MessageByteCount(),
 				item.QueueByteCount(),
 				self.receiveBufferSettings.ReceiveQueueMaxByteCount,
+				receiveHoldRetainedMaxByteCount(self.receiveBufferSettings.ReceiveQueueMaxByteCount),
+				item.transferItem.RetainedQueueByteCount(),
 				credit,
 			)
 		}
@@ -19961,20 +19988,23 @@ func (self *ReceiveSequence) receiveNack(receivePack *ReceivePack) (bool, error)
 	if self.receiveBufferSettings.ReceiveQueueRetainedByteAccounting {
 		queueByteCount = receivePack.receiveQueueByteCount()
 	}
+	retainedByteCount := receivePack.receiveQueueByteCount()
 	// Classification may inspect the root-owned repair identity; do it before locking that root.
 	noBudget := protocolOnlyReceivePack(receivePack)
 	paidBudget, paidBytes := item.memoryBudget, item.queueByteCount
 	if paidBudget != nil {
 		queueByteCount = paidBytes
+		retainedByteCount = paidBytes
 		paidBudget.admissionRoot().admissionLock.Lock()
 	}
 	*item = receiveItem{
 		transferItem: transferItem{
-			memoryBudget:     paidBudget,
-			messageId:        messageId,
-			sequenceNumber:   sequenceNumber,
-			messageByteCount: receivePack.MessageByteCount,
-			queueByteCount:   queueByteCount,
+			memoryBudget:      paidBudget,
+			messageId:         messageId,
+			sequenceNumber:    sequenceNumber,
+			messageByteCount:  receivePack.MessageByteCount,
+			queueByteCount:    queueByteCount,
+			retainedByteCount: retainedByteCount,
 		},
 		contractId:            contractId,
 		receiveTime:           receiveTime,
@@ -20657,9 +20687,10 @@ func (self *ReceiveSequence) updateContract(item *receiveItem) bool {
 			if receiveContract.expired() {
 				return false
 			}
-			if receiveContract.update(item.messageByteCount) {
-				return true
-			}
+			// A named open contract is authoritative for this item. If its
+			// debit fails, the no-contract rule must not accept the item:
+			// the head would credit that same contract and find no debit.
+			return receiveContract.update(item.messageByteCount)
 		}
 	} else if self.receiveContract != nil {
 		if self.receiveContract.expired() {

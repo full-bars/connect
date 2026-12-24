@@ -25,6 +25,9 @@ type transferItem struct {
 	// the base MessageByteCount charge; sendItem supplies its encoded-frame
 	// override explicitly.
 	queueByteCount ByteCount
+	// retainedByteCount is the backing charge before any protocol-only
+	// projection, used by the receive hold's retained ceiling.
+	retainedByteCount ByteCount
 	// Retained mobile owners keep their reservation while temporarily removed
 	// from a queue (retry, ordered delivery, or teardown).
 	memoryBudget   *TransferMemoryBudget
@@ -53,6 +56,16 @@ func (self *transferItem) QueueByteCount() ByteCount {
 	return self.messageByteCount
 }
 
+// RetainedQueueByteCount is the raw retained charge before a queue item's
+// protocol-only projection. The receive hold's retained ceiling reads it so
+// protocol-only Packs that carry no DATA bytes still count their backing.
+func (self *transferItem) RetainedQueueByteCount() ByteCount {
+	if 0 < self.retainedByteCount {
+		return self.retainedByteCount
+	}
+	return self.QueueByteCount()
+}
+
 func (self *transferItem) SequenceNumber() uint64 {
 	return self.sequenceNumber
 }
@@ -75,6 +88,16 @@ func (self *transferItem) SetMaxHeapIndex(maxHeapIndex int) {
 
 type TransferQueueCmpFunction[T transferQueueItem] func(a T, b T) int
 
+// transferQueueItemRetainedByteCount is the raw retained charge of a queue
+// item, before a receive item's protocol-only projection. Items that do not
+// publish one charge their data byte count as before.
+func transferQueueItemRetainedByteCount[T transferQueueItem](item T) ByteCount {
+	if retained, ok := any(item).(interface{ RetainedQueueByteCount() ByteCount }); ok {
+		return retained.RetainedQueueByteCount()
+	}
+	return item.QueueByteCount()
+}
+
 // ordered by sequenceNumber
 type transferQueue[T transferQueueItem] struct {
 	orderedItems []T
@@ -87,8 +110,9 @@ type transferQueue[T transferQueueItem] struct {
 	// optional shared budget. They are identical for legacy/send queues; mobile
 	// receive queues can charge backing size classes without shrinking the
 	// useful per-flow payload window.
-	byteCount      ByteCount
-	queueByteCount ByteCount
+	byteCount         ByteCount
+	queueByteCount    ByteCount
+	retainedByteCount ByteCount
 	// Receive protocol owners consume no DATA bytes. Track their queued
 	// cardinality through the heap, without scanning unrelated DATA owners.
 	protocolItemCount int
@@ -254,6 +278,21 @@ func (self *transferQueue[T]) CanAddWithQueueByteCountAndCredit(
 	maxByteCount ByteCount,
 	creditByteCount ByteCount,
 ) bool {
+	return self.CanAddWithinByteCountsAndCredit(byteCount, queueByteCount, maxByteCount, 0, 0, creditByteCount)
+}
+
+// CanAddWithinByteCountsAndCredit gates the protocol window by maxByteCount
+// and the retained-memory total by maxQueueByteCount. A receive hold has no
+// shared budget by default, so the retained ceiling keeps empty packs and
+// large contract frames bounded inside the per-sequence limit.
+func (self *transferQueue[T]) CanAddWithinByteCountsAndCredit(
+	byteCount ByteCount,
+	queueByteCount ByteCount,
+	maxByteCount ByteCount,
+	maxQueueByteCount ByteCount,
+	retainedByteCount ByteCount,
+	creditByteCount ByteCount,
+) bool {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
@@ -262,6 +301,9 @@ func (self *transferQueue[T]) CanAddWithQueueByteCountAndCredit(
 		return true
 	}
 	if !transferQueueWindowAdmits(self.windowByteCountWithLock(), byteCount, maxByteCount) {
+		return false
+	}
+	if 0 < maxQueueByteCount && maxQueueByteCount <= self.retainedByteCount+retainedByteCount {
 		return false
 	}
 	if self.budget == nil {
@@ -302,6 +344,7 @@ func (self *transferQueue[T]) Clear() []T {
 	clear(self.messageIdItems)
 	clear(self.sequenceNumberItems)
 	self.updateByteCountWithLock(-self.byteCount, -self.queueByteCount)
+	self.retainedByteCount = 0
 	// Outstanding control leases release independently after teardown.
 	self.retainedControlClosed = true
 	// Teardown drops the queue wholesale, so its guaranteed floor is no longer
@@ -346,6 +389,7 @@ func (self *transferQueue[T]) add(item T) {
 	self.sequenceNumberItems[item.SequenceNumber()] = item
 	heap.Push(self, item)
 	heap.Push(self.maxHeap, item)
+	self.retainedByteCount += transferQueueItemRetainedByteCount(item)
 	self.updateByteCountWithLock(item.MessageByteCount(), item.QueueByteCount())
 }
 
@@ -416,6 +460,7 @@ func (self *transferQueue[T]) remove(item T) T {
 		panic("Heap invariant broken.")
 	}
 	heap.Remove(self.maxHeap, item.MaxHeapIndex())
+	self.retainedByteCount -= transferQueueItemRetainedByteCount(item)
 	self.updateByteCountWithLock(-item.MessageByteCount(), -item.QueueByteCount())
 	return item
 }
@@ -433,6 +478,7 @@ func (self *transferQueue[T]) RemoveFirst() T {
 	heap.Remove(self.maxHeap, item.MaxHeapIndex())
 	delete(self.messageIdItems, item.MessageId())
 	delete(self.sequenceNumberItems, item.SequenceNumber())
+	self.retainedByteCount -= transferQueueItemRetainedByteCount(item)
 	self.updateByteCountWithLock(-item.MessageByteCount(), -item.QueueByteCount())
 	return item
 }
