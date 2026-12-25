@@ -180,7 +180,8 @@ type ExtenderSettings struct {
 	// version this policy excludes is answered with a Version Negotiation
 	// packet naming the versions it does accept.
 	QuicVersionPolicy connect.QuicVersionPolicy
-	// Concurrent connections from one source address (A9). <= 0 disables.
+	// Concurrent connections from one source (A9), which here and in every other
+	// per-source bound is an ipv4 address or an ipv6 /64. <= 0 disables.
 	MaxConnectionCountPerSource int
 	// Concurrent connections over every carrier (A9). <= 0 disables.
 	MaxConnectionCount int
@@ -530,6 +531,8 @@ type ExtenderServer struct {
 	connectionCount        int
 	sourceConnectionCounts map[string]int
 	quicConnCarriers       map[*quic.Conn]string
+	// the handshakes of the udp carriers that are not connections yet
+	quicHandshakes *extenderQuicHandshakes
 
 	usage extenderUsage
 
@@ -728,6 +731,7 @@ func NewExtenderServer(
 		connections:              map[*extenderOwnedConnection]bool{},
 		closers:                  map[*extenderOwnedCloser]bool{},
 		sourceConnectionCounts:   map[string]int{},
+		quicHandshakes:           newExtenderQuicHandshakes(settings),
 		quicConnCarriers:         map[*quic.Conn]string{},
 		allowedSecrets:           allowedSecrets,
 		allowedHosts:             allowedHosts,
@@ -785,6 +789,9 @@ func NewExtenderServer(
 	// make its request; a proxied exchange on it is bounded by the proxy
 	self.http2Server = &http2.Server{
 		IdleTimeout: settings.HeaderTimeout,
+		// a client that stops reading its socket holds every stream of the
+		// connection, which the write deadline of one stream cannot end
+		WriteByteTimeout: settings.ProxyIdleTimeout,
 	}
 	self.httpServer = &http.Server{
 		Handler:           handler,
@@ -821,6 +828,9 @@ func NewExtenderServer(
 	self.h3Server = &http3.Server{
 		Handler:     handler,
 		IdleTimeout: settings.QuicIdleTimeout,
+		// the headers of a request have the budget the tcp server gives them, and
+		// the handler bounds the body, which this server does not (A9)
+		ReadHeaderTimeout: settings.HeaderTimeout,
 		// the udp carriers take the sni from the request, which carries the
 		// terminated connection state, so only the proxy budget and carrier
 		// identity are per connection here
@@ -1043,15 +1053,35 @@ func remoteAddressString(remoteAddr net.Addr) string {
 	return remoteAddr.String()
 }
 
-// The limit key of a connection: the address without the port, so a source
-// cannot multiply its budget by using more ports.
+// The prefix of an ipv6 source that counts as one. It is the least a network is
+// given, so one host usually has all of it.
+const extenderSourceIpv6PrefixBitCount = 64
+
+// The limit key of a connection: the source without the port, so it cannot
+// multiply its budget by using more ports.
 func connectionSource(remoteAddr net.Addr) string {
 	return connectionSourceAddress(remoteAddressString(remoteAddr))
 }
 
 // The limit key of an address in text form, which is how a request carries the
-// peer it arrived from.
+// peer it arrived from: an ipv4 address, or the /64 of an ipv6 one, so a source
+// cannot multiply its budget by using more of its addresses either.
 func connectionSourceAddress(address string) string {
+	host := connectionHost(address)
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return host
+	}
+	addr = addr.Unmap().WithZone("")
+	if addr.Is4() {
+		return addr.String()
+	}
+	return netip.PrefixFrom(addr, extenderSourceIpv6PrefixBitCount).Masked().String()
+}
+
+// The whole address of a peer in text form, without its port. The admission
+// limits judge this one, since they have prefixes of their own (A12).
+func connectionHost(address string) string {
 	if host, _, err := net.SplitHostPort(address); err == nil {
 		return host
 	}
@@ -1483,6 +1513,10 @@ func (self *ExtenderServer) serveQuicCarrier(
 
 	quicTransport := &quic.Transport{
 		Conn: carrierPacketConn,
+		// a handshake is bounded before it is a connection that beginConnection
+		// can count (A9)
+		VerifySourceAddress: self.quicHandshakes.needsAddressProof,
+		ConnContext:         self.quicHandshakes.connContext,
 	}
 	transportCloser, ok := self.addCloser(func() { quicTransport.Close() })
 	if !ok {
@@ -1538,6 +1572,7 @@ func (self *ExtenderServer) serveQuicCarrier(
 			}
 			return err
 		}
+		self.quicHandshakes.complete(quicConn)
 		if !self.beginConnection(quicConn.RemoteAddr()) {
 			quicConn.CloseWithError(0, "")
 			continue
@@ -2648,7 +2683,9 @@ func (self *ExtenderServer) serveHttpConnection(
 }
 
 // The v1 path: the header length has already been read. There is no response
-// frame and no service, exactly as the first release.
+// frame and no service, exactly as the first release. The header is read under
+// the header budget the connection already has (A9): a deadline set per read
+// would let a client that sends one byte at a time hold the connection.
 func (self *ExtenderServer) handleV1Connection(
 	ctx context.Context,
 	cancel context.CancelFunc,
@@ -2657,7 +2694,6 @@ func (self *ExtenderServer) handleV1Connection(
 ) {
 	headerBytes := make([]byte, headerByteCount)
 	for i := 0; i < headerByteCount; {
-		clientConn.SetReadDeadline(time.Now().Add(self.settings.ReadTimeout))
 		n, err := clientConn.Read(headerBytes[i:headerByteCount])
 		i += n
 		if err != nil {

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	quic "github.com/urnetwork/quic-go"
 	"github.com/urnetwork/quic-go/http3"
 
 	"google.golang.org/protobuf/proto"
@@ -38,6 +39,7 @@ type extenderHandler struct {
 
 func (self *extenderHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	server := self.server
+	self.boundRequest(w, req)
 
 	// each http server's own record of a panic names the client or repeats the
 	// value, and none of them records this one, which ends the request the same way
@@ -219,6 +221,31 @@ func (self *extenderHandler) ServeHTTP(w http.ResponseWriter, req *http.Request)
 	server.relay(handleCtx, handleCancel, clientConn, forwardConn)
 }
 
+// Bounds what the client of one request can hold (A9): the body of an h3 request,
+// which its server does not bound as the tcp server's read timeout does, and the
+// first write on a carrier whose write deadline ends only a write. An h2 write
+// deadline ends its stream even when nothing is being written, so there each
+// write sets its own.
+func (self *extenderHandler) boundRequest(w http.ResponseWriter, req *http.Request) {
+	timeout := self.server.settings.HeaderTimeout
+	if req.ProtoMajor == 3 && 0 < timeout {
+		http.NewResponseController(w).SetReadDeadline(time.Now().Add(timeout))
+	}
+	if req.ProtoMajor != 2 {
+		setClientWriteDeadline(w, timeout)
+	}
+}
+
+// Gives the next write to a client its own budget, replacing the one before. A
+// budget that is not positive leaves the write unbounded.
+func setClientWriteDeadline(w http.ResponseWriter, timeout time.Duration) {
+	deadline := time.Time{}
+	if 0 < timeout {
+		deadline = time.Now().Add(timeout)
+	}
+	http.NewResponseController(w).SetWriteDeadline(deadline)
+}
+
 // Refuses with 403 and no body, closing the connection (A4).
 func (self *extenderHandler) refuse(w http.ResponseWriter, req *http.Request, stage string, err error) {
 	refuseRequest(self.server, w, req, http.StatusForbidden, stage, err)
@@ -260,6 +287,7 @@ func (self *extenderHandler) writeResponse(
 		// DATA stream, and a length would bound the reader the client keeps.
 		w.Header().Set("Content-Length", strconv.Itoa(len(responseFrameBytes)))
 	}
+	setClientWriteDeadline(w, self.server.settings.HeaderTimeout)
 	w.WriteHeader(http.StatusOK)
 	if _, err := w.Write(responseFrameBytes); err != nil {
 		self.server.reportError("response", err)
@@ -312,8 +340,16 @@ func readExtenderHeader(req *http.Request) (*protocol.ExtenderHeader, error) {
 // one before it dials on that context (A11).
 func takeOverConn(w http.ResponseWriter, req *http.Request) (net.Conn, error) {
 	if streamer, ok := w.(http3.HTTPStreamer); ok {
+		// taking the stream flushes the response under the deadline of its write.
+		// The budget of the request ends here, as a hijack ends it on tcp
+		stream := streamer.HTTPStream()
+		if err := stream.SetDeadline(time.Time{}); err != nil {
+			stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
+			stream.CancelWrite(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
+			return nil, err
+		}
 		return newStreamConn(
-			streamer.HTTPStream(),
+			stream,
 			streamAddr{network: "udp", address: ""},
 			streamAddr{network: "udp", address: req.RemoteAddr},
 		), nil
