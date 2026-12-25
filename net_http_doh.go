@@ -312,6 +312,9 @@ type DohSettings struct {
 	disableStaleAnswers bool
 	// fixedServers keeps the owner's named servers out of these settings.
 	fixedServers bool
+	// namedPlainDns is set while the plain DNS servers of these settings are the
+	// owner's named ones (effectiveDohSettings).
+	namedPlainDns bool
 	// CacheMaxByteCount bounds the bytes the cached answers hold, as
 	// dohCacheEntryByteCount estimates them: an answer's addresses, or a raw
 	// response's wire, can make one entry many times another, so the entry
@@ -505,9 +508,9 @@ type DohSettings struct {
 	// own control names, matched as the name or a subdomain) that may fall
 	// back to unencrypted dns, and only after every encrypted resolver failed
 	// to answer. A DoH answer, a DoH NXDOMAIN included, is final. The fallback
-	// asks the plain resolvers of the ingress country when it has them
-	// (`RegionalDnsServerIps`), else the local (host) plain resolvers. No
-	// other name ever takes it. Only the control-name resolver
+	// asks the plain resolvers the owner named (`SetUserDnsServers`), else
+	// those of the ingress country when it has them (`RegionalDnsServerIps`),
+	// else the local (host) plain resolvers. No other name ever takes it. Only the control-name resolver
 	// (`internalDohSettings`) sets these.
 	BootstrapPlainDnsDomains []string
 	// The part of a lookup's own deadline the bootstrap plain dns fallback
