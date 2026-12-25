@@ -307,7 +307,7 @@ func dohTiered[T any](
 	primaries []string,
 	backups []string,
 	ask func(ctx context.Context, client *dohClient, dohUrls []string, settings *DohSettings) T,
-	outcome func(result T) (responded bool, exhausted bool),
+	outcome func(result T) (responded bool, exhausted bool, answered bool),
 ) (result T, fromBackup bool) {
 	primaryCtx, cancel, primarySettings := ctx, context.CancelFunc(func() {}), settings
 	if 0 < len(backups) {
@@ -316,9 +316,9 @@ func dohTiered[T any](
 	defer cancel()
 	startTime := time.Now()
 	result = ask(primaryCtx, client, primaries, primarySettings)
-	responded, exhausted := outcome(result)
+	responded, exhausted, answered := outcome(result)
 	state.observe(startTime, responded, exhausted)
-	family.end(responded)
+	family.end(responded, answered)
 	if len(backups) == 0 || !exhausted {
 		return result, false
 	}
@@ -327,7 +327,7 @@ func dohTiered[T any](
 		if others := family.otherDohUrls(settings, primaries); 0 < len(others) && ctx.Err() == nil {
 			askedOther = true
 			result = ask(ctx, client, others, settings)
-			if _, exhausted := outcome(result); !exhausted {
+			if _, exhausted, _ := outcome(result); !exhausted {
 				return result, false
 			}
 		}
@@ -336,11 +336,11 @@ func dohTiered[T any](
 	if ctx.Err() == nil && !dohBackupDisabled.Load() {
 		result = ask(ctx, client.backupClient(), backups, settings)
 		fromBackup = true
-		if responded, _ := outcome(result); responded {
+		if responded, _, _ := outcome(result); responded {
 			return result, true
 		}
 	}
-	if !askedOther && family.waitOtherResponded(ctx) {
+	if !askedOther && family.waitOtherRespondedWithoutAddress(ctx) {
 		if others := family.otherDohUrls(settings, primaries); 0 < len(others) && ctx.Err() == nil {
 			return ask(ctx, client, others, settings), false
 		}
@@ -363,7 +363,9 @@ func (self *dohClient) queryTiered(
 		func(ctx context.Context, client *dohClient, dohUrls []string, settings *DohSettings) *dohQueryResult {
 			return client.queryResult(ctx, dohUrls, recordType, settings, domains...)
 		},
-		func(result *dohQueryResult) (bool, bool) { return result.Responded, result.Exhausted },
+		func(result *dohQueryResult) (bool, bool, bool) {
+			return result.Responded, result.Exhausted, 0 < len(result.AddrTtls)
+		},
 	)
 	result.FromBackup = fromBackup
 	return result
@@ -383,7 +385,9 @@ func (self *dohClient) forwardTiered(
 		func(ctx context.Context, client *dohClient, dohUrls []string, settings *DohSettings) dohForwardResult {
 			return client.forwardRaw(ctx, dohUrls, qType, settings, domain)
 		},
-		func(result dohForwardResult) (bool, bool) { return result.responded, result.exhausted },
+		func(result dohForwardResult) (bool, bool, bool) {
+			return result.responded, result.exhausted, false
+		},
 	)
 	result.fromBackup = fromBackup
 	return result

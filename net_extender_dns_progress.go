@@ -291,7 +291,7 @@ func (self *ExtenderNetworkClient) resolveDnsProgress(
 			workers.Add(1)
 			go func() {
 				defer workers.Done()
-				defer stage.end(false)
+				defer stage.end(false, false)
 				var addrs []netip.Addr
 				for ip := range dohQueryWithState(queryCtx, self.dohStates.family(ipVersion), stage, ipVersion, recordType, dohSettings, name) {
 					addrs = append(addrs, ip)
