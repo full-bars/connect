@@ -2553,6 +2553,10 @@ func DohQueryWithDefaults(ctx context.Context, recordType string, domains ...str
 // extender bootstrap runs it once per pass and the value is a signed record
 // that carries its own expiry.
 func DohQueryTxt(ctx context.Context, settings *DohSettings, name string) []string {
+	return dohQueryTxtWithState(ctx, settings, nil, name)
+}
+
+func dohQueryTxtWithState(ctx context.Context, settings *DohSettings, state *dohPrimaryState, name string) []string {
 	settings = effectiveDohSettings(settings)
 	callerCtx := ctx
 	path := dohRemoteDialPath(settings)
@@ -2570,7 +2574,7 @@ func DohQueryTxt(ctx context.Context, settings *DohSettings, name string) []stri
 	)
 	c := newOneShotDohClient(settings, httpClient, postQuantumHttpClient, path, lifecycle)
 	// both families' servers: a txt answer has no family of its own
-	result := c.queryTiered(ctx, nil, settings, remoteDohUrls(settings, 0), oneShotBackupDohUrls(settings, 0), "TXT", name)
+	result := c.queryTiered(ctx, state, settings, remoteDohUrls(settings, 0), oneShotBackupDohUrls(settings, 0), "TXT", name)
 	txts := result.Txts
 	observation.finish(settings.Log, dohFinalResolverOutcome(callerCtx, 0 < len(txts), result.Miss, false))
 	lifecycle.shutdown()
@@ -2614,6 +2618,10 @@ func newOneShotDohClient(
 // return ip -> ttl (seconds)
 // use `ipVersion=0` to try all versions
 func DohQuery(ctx context.Context, ipVersion int, recordType string, settings *DohSettings, domains ...string) map[netip.Addr]int {
+	return dohQueryWithState(ctx, nil, ipVersion, recordType, settings, domains...)
+}
+
+func dohQueryWithState(ctx context.Context, state *dohPrimaryState, ipVersion int, recordType string, settings *DohSettings, domains ...string) map[netip.Addr]int {
 	settings = effectiveDohSettings(settings)
 	// A one-shot query can return as soon as its fastest server answers while
 	// slower hedge requests and net/http's reusable dials are still winding
@@ -2636,6 +2644,7 @@ func DohQuery(ctx context.Context, ipVersion int, recordType string, settings *D
 		ctx,
 		httpClient,
 		postQuantumHttpClient,
+		state,
 		ipVersion,
 		recordType,
 		settings,
@@ -2663,6 +2672,7 @@ func DohQueryWithClient(
 		ctx,
 		httpClient,
 		nil,
+		nil,
 		ipVersion,
 		recordType,
 		effectiveDohSettings(settings),
@@ -2678,6 +2688,7 @@ func dohQueryWithClient(
 	ctx context.Context,
 	httpClient *http.Client,
 	postQuantumHttpClient *dohLazyHttpClient,
+	state *dohPrimaryState,
 	ipVersion int,
 	recordType string,
 	settings *DohSettings,
@@ -2692,7 +2703,7 @@ func dohQueryWithClient(
 	}
 	ctx, observation := newDohResolverObservation(ctx, path, dohScopeOneShot)
 	c := newOneShotDohClient(settings, httpClient, postQuantumHttpClient, path, lifecycle)
-	result := c.queryTiered(ctx, nil, settings, remoteDohUrls(settings, ipVersion), oneShotBackupDohUrls(settings, ipVersion), recordType, domains...)
+	result := c.queryTiered(ctx, state, settings, remoteDohUrls(settings, ipVersion), oneShotBackupDohUrls(settings, ipVersion), recordType, domains...)
 	observation.finish(settings.Log, dohFinalResolverOutcome(callerCtx, 0 < len(result.AddrTtls), result.Miss, false))
 	return result.AddrTtls
 }

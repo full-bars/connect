@@ -402,6 +402,9 @@ type ExtenderNetworkClient struct {
 	directory      *ExtenderDirectory
 	settings       *ExtenderNetworkClientSettings
 
+	// Remember silent default servers across bootstrap queries.
+	dohPrimaryState dohPrimaryState
+
 	// retry logs are throttled per class (see the intervals above)
 	bootstrapLogThrottle *logThrottle
 	dnsLogThrottle       *logThrottle
@@ -1181,7 +1184,7 @@ func (self *ExtenderNetworkClient) resolveDnsTxt(
 	dohSettings, systemFallback := self.bootstrapResolution()
 	if dohSettings != nil {
 		dohCtx, cancel := bootstrapDohContext(ctx, systemFallback)
-		txts := DohQueryTxt(dohCtx, dohSettings, name)
+		txts := dohQueryTxtWithState(dohCtx, dohSettings, &self.dohPrimaryState, name)
 		cancel()
 		if 0 < len(txts) {
 			return txts, nil
@@ -1200,8 +1203,8 @@ func (self *ExtenderNetworkClient) resolveDnsTxt(
 // bootstrapDohContext is the context of the DoH step of a bootstrap lookup.
 // With a system resolver to fall back to and a deadline to share, DoH gets
 // three quarters of the time left. A network that drops all DoH then still has
-// time for the system resolver, and the backup servers still have time after
-// silent default servers.
+// time for the system resolver. Remembered silent defaults get half of a
+// later step, leaving time for the backup servers.
 func bootstrapDohContext(ctx context.Context, systemFallback bool) (context.Context, context.CancelFunc) {
 	if deadline, ok := ctx.Deadline(); ok && systemFallback {
 		remaining := time.Until(deadline)
