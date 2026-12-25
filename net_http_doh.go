@@ -1477,6 +1477,7 @@ func newDohFollowerSem(httpConcurrency int, leadReserve int, leadDohUrls map[str
 func (self *DohCache) CloseIdleConnections() {
 	// a server that failed on the last network may work on this one
 	self.remoteClient.evidence.clear()
+	self.primaryState.reset()
 	self.remoteClient.closeIdleConnections()
 	self.localClient.closeIdleConnections()
 }
