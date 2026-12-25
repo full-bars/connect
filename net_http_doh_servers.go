@@ -29,9 +29,15 @@ func (self DnsServers) Empty() bool {
 }
 
 // ParseDnsServers reads a comma separated list of https DoH urls and ip
-// addresses. "" and "off" name no server.
+// addresses. "" and "off" name no server. A server named twice counts once.
 func ParseDnsServers(value string) (DnsServers, error) {
 	servers := DnsServers{}
+	add := func(list []string, server string) []string {
+		if slices.Contains(list, server) {
+			return list
+		}
+		return append(list, server)
+	}
 	if strings.EqualFold(strings.TrimSpace(value), "off") {
 		return servers, nil
 	}
@@ -42,9 +48,9 @@ func ParseDnsServers(value string) (DnsServers, error) {
 		}
 		if addr, err := netip.ParseAddr(entry); err == nil && addr.Zone() == "" {
 			if addr.Unmap().Is4() {
-				servers.PlainIpv4 = append(servers.PlainIpv4, addr.Unmap().String())
+				servers.PlainIpv4 = add(servers.PlainIpv4, addr.Unmap().String())
 			} else {
-				servers.PlainIpv6 = append(servers.PlainIpv6, addr.String())
+				servers.PlainIpv6 = add(servers.PlainIpv6, addr.String())
 			}
 			continue
 		}
@@ -53,7 +59,7 @@ func ParseDnsServers(value string) (DnsServers, error) {
 			// the entry is not echoed: a url may carry a password
 			return DnsServers{}, fmt.Errorf("each DNS server must be an ip address without a port, or an https DoH url without a user or a query")
 		}
-		servers.DohUrls = append(servers.DohUrls, entry)
+		servers.DohUrls = add(servers.DohUrls, entry)
 	}
 	return servers, nil
 }
@@ -105,7 +111,7 @@ func effectiveDohSettings(settings *DohSettings) *DohSettings {
 		known := slices.Concat(resolver.RemoteDohUrlsIpv4, resolver.RemoteDohUrlsIpv6)
 		added := []string{}
 		for _, dohUrl := range servers.DohUrls {
-			if !slices.Contains(known, dohUrl) {
+			if !slices.Contains(known, dohUrl) && !slices.Contains(added, dohUrl) {
 				added = append(added, dohUrl)
 			}
 		}
