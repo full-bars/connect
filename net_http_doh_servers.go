@@ -322,8 +322,10 @@ func dohTiered[T any](
 	if len(backups) == 0 || !exhausted {
 		return result, false
 	}
+	askedOther := false
 	if family.otherResponded(ctx) {
 		if others := family.otherDohUrls(settings, primaries); 0 < len(others) && ctx.Err() == nil {
+			askedOther = true
 			result = ask(ctx, client, others, settings)
 			if _, exhausted := outcome(result); !exhausted {
 				return result, false
@@ -331,10 +333,19 @@ func dohTiered[T any](
 		}
 	}
 	// the switch is read again: it may have been turned off since the lookup began
-	if ctx.Err() != nil || dohBackupDisabled.Load() {
-		return result, false
+	if ctx.Err() == nil && !dohBackupDisabled.Load() {
+		result = ask(ctx, client.backupClient(), backups, settings)
+		fromBackup = true
+		if responded, _ := outcome(result); responded {
+			return result, true
+		}
 	}
-	return ask(ctx, client.backupClient(), backups, settings), true
+	if !askedOther && family.waitOtherResponded(ctx) {
+		if others := family.otherDohUrls(settings, primaries); 0 < len(others) && ctx.Err() == nil {
+			return ask(ctx, client, others, settings), false
+		}
+	}
+	return result, fromBackup
 }
 
 // queryTiered is dohTiered for an address or TXT query.
