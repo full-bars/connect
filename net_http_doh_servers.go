@@ -278,11 +278,13 @@ func (self *dohClient) backupClient() *dohClient {
 // dohTiered asks the primary servers, and the backup servers only when none of
 // the primaries responded. A response of any kind, a failure code included, is
 // a primary that works. A nil state remembers nothing. fromBackup reports that
-// the result is the backups'.
+// the result is the backups'. While the primaries of the other ip family respond
+// (family), those are asked before the backups.
 func dohTiered[T any](
 	ctx context.Context,
 	client *dohClient,
 	state *dohPrimaryState,
+	family *dohFamilyStage,
 	settings *DohSettings,
 	primaries []string,
 	backups []string,
@@ -297,8 +299,20 @@ func dohTiered[T any](
 	result = ask(primaryCtx, client, primaries, primarySettings)
 	responded, exhausted := outcome(result)
 	state.observe(responded, exhausted)
+	family.end(responded)
+	if len(backups) == 0 || !exhausted {
+		return result, false
+	}
+	if family.otherResponded(ctx) {
+		if others := family.otherDohUrls(settings, primaries); 0 < len(others) && ctx.Err() == nil {
+			result = ask(ctx, client, others, settings)
+			if _, exhausted := outcome(result); !exhausted {
+				return result, false
+			}
+		}
+	}
 	// the switch is read again: it may have been turned off since the lookup began
-	if len(backups) == 0 || !exhausted || ctx.Err() != nil || dohBackupDisabled.Load() {
+	if ctx.Err() != nil || dohBackupDisabled.Load() {
 		return result, false
 	}
 	return ask(ctx, client.backupClient(), backups, settings), true
@@ -308,13 +322,14 @@ func dohTiered[T any](
 func (self *dohClient) queryTiered(
 	ctx context.Context,
 	state *dohPrimaryState,
+	family *dohFamilyStage,
 	settings *DohSettings,
 	primaries []string,
 	backups []string,
 	recordType string,
 	domains ...string,
 ) *dohQueryResult {
-	result, fromBackup := dohTiered(ctx, self, state, settings, primaries, backups,
+	result, fromBackup := dohTiered(ctx, self, state, family, settings, primaries, backups,
 		func(ctx context.Context, client *dohClient, dohUrls []string, settings *DohSettings) *dohQueryResult {
 			return client.queryResult(ctx, dohUrls, recordType, settings, domains...)
 		},
@@ -334,7 +349,7 @@ func (self *dohClient) forwardTiered(
 	qType dnsmessage.Type,
 	domain string,
 ) dohForwardResult {
-	result, fromBackup := dohTiered(ctx, self, state, settings, primaries, backups,
+	result, fromBackup := dohTiered(ctx, self, state, nil, settings, primaries, backups,
 		func(ctx context.Context, client *dohClient, dohUrls []string, settings *DohSettings) dohForwardResult {
 			return client.forwardRaw(ctx, dohUrls, qType, settings, domain)
 		},

@@ -403,7 +403,7 @@ type ExtenderNetworkClient struct {
 	settings       *ExtenderNetworkClientSettings
 
 	// Remember silent default servers across bootstrap queries.
-	dohPrimaryState dohPrimaryState
+	dohStates dohFamilyStates
 
 	// retry logs are throttled per class (see the intervals above)
 	bootstrapLogThrottle *logThrottle
@@ -1184,7 +1184,8 @@ func (self *ExtenderNetworkClient) resolveDnsTxt(
 	dohSettings, systemFallback := self.bootstrapResolution()
 	if dohSettings != nil {
 		dohCtx, cancel := bootstrapDohContext(ctx, systemFallback)
-		txts := dohQueryTxtWithState(dohCtx, dohSettings, &self.dohPrimaryState, name)
+		txts := dohQueryTxtWithState(dohCtx, dohSettings, &self.dohStates.dual, name)
+		self.dohStates.afterDual()
 		cancel()
 		if 0 < len(txts) {
 			return txts, nil
