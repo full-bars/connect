@@ -534,7 +534,9 @@ func (self *extenderCamouflage) verifiedTargetCount() int {
 // Opens the tcp connection to a borrowed site for the splice (P3). The injected
 // seam takes precedence; the default resolves the name over a DoH cache on the
 // client's family and dials the result over the forward egress, falling back to
-// an egress dial by name.
+// an egress dial by name. All of it is bounded as one forward dial, and the DoH
+// lookup gets half of that, so a network that drops DoH leaves time for the
+// dial by name.
 func (self *extenderCamouflage) spliceDial(ctx context.Context, network string, target string) (net.Conn, error) {
 	if self.isClosed() {
 		return nil, net.ErrClosed
@@ -553,7 +555,11 @@ func (self *extenderCamouflage) spliceDial(ctx context.Context, network string, 
 	if dohCache == nil {
 		return nil, net.ErrClosed
 	}
-	addrs := dohCache.Query(ctx, recordType, target)
+	ctx, dialCancel := self.server.forwardDialContext(ctx)
+	defer dialCancel()
+	lookupCtx, lookupCancel := spliceLookupContext(ctx)
+	addrs := dohCache.Query(lookupCtx, recordType, target)
+	lookupCancel()
 	if self.isClosed() {
 		return nil, net.ErrClosed
 	}
@@ -574,6 +580,14 @@ func (self *extenderCamouflage) spliceDial(ctx context.Context, network string, 
 	// the egress resolver, so a borrowed name the DoH cache could not resolve
 	// still reaches its site over the family-narrowed egress
 	return self.server.dialContext()(ctx, network, net.JoinHostPort(target, "443"))
+}
+
+// The context of the DoH lookup of a splice dial: half of the time the dial has.
+func spliceLookupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if deadline, ok := ctx.Deadline(); ok {
+		return context.WithTimeout(ctx, time.Until(deadline)/2)
+	}
+	return context.WithCancel(ctx)
 }
 
 // The DoH cache the default splice dial resolves over, built once from the
