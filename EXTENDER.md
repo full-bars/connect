@@ -413,7 +413,10 @@ same budget. A client that stops reading a proxied response is released
 after the idle bound of A5. Forward dial 5 s (A7). A source is an IPv4
 address or an IPv6 /64, here and in the per-source bounds of A5, A6 and the
 probe service; the admission subnet of A12 is its own prefix. Per-source concurrent connections 64, total 4096, both
-settings. Idle QUIC connections close after 30 s.
+settings. Idle QUIC connections close after 30 s. A QUIC handshake is not a
+connection until it completes, so it has a count of its own under the same
+two settings; past 64 at once a new client is asked for a Retry first, and
+only an address proven by one is counted against its source.
 
 A10. Spoof list and dial. `SpoofDomains()` in connect root returns the
 bundled list, loaded from an embedded xor-masked gzip resource decoded on

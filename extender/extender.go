@@ -531,6 +531,8 @@ type ExtenderServer struct {
 	connectionCount        int
 	sourceConnectionCounts map[string]int
 	quicConnCarriers       map[*quic.Conn]string
+	// the handshakes of the udp carriers that are not connections yet
+	quicHandshakes *extenderQuicHandshakes
 
 	usage extenderUsage
 
@@ -729,6 +731,7 @@ func NewExtenderServer(
 		connections:              map[*extenderOwnedConnection]bool{},
 		closers:                  map[*extenderOwnedCloser]bool{},
 		sourceConnectionCounts:   map[string]int{},
+		quicHandshakes:           newExtenderQuicHandshakes(settings),
 		quicConnCarriers:         map[*quic.Conn]string{},
 		allowedSecrets:           allowedSecrets,
 		allowedHosts:             allowedHosts,
@@ -1510,6 +1513,10 @@ func (self *ExtenderServer) serveQuicCarrier(
 
 	quicTransport := &quic.Transport{
 		Conn: carrierPacketConn,
+		// a handshake is bounded before it is a connection that beginConnection
+		// can count (A9)
+		VerifySourceAddress: self.quicHandshakes.needsAddressProof,
+		ConnContext:         self.quicHandshakes.connContext,
 	}
 	transportCloser, ok := self.addCloser(func() { quicTransport.Close() })
 	if !ok {
@@ -1565,6 +1572,7 @@ func (self *ExtenderServer) serveQuicCarrier(
 			}
 			return err
 		}
+		self.quicHandshakes.complete(quicConn)
 		if !self.beginConnection(quicConn.RemoteAddr()) {
 			quicConn.CloseWithError(0, "")
 			continue
