@@ -408,7 +408,9 @@ callback until its consumer releases the connection.
 
 A9. Limits. Relay read and write timeouts 30 s as today. Header read
 deadline 10 s, which also bounds the outer handshake and, as the HTTP
-server's read timeout, the request body. Forward dial 5 s (A7). Per-source concurrent connections 64, total 4096, both
+server's read timeout, the request body; the handler gives an H3 body the
+same budget. A client that stops reading a proxied response is released
+after the idle bound of A5. Forward dial 5 s (A7). Per-source concurrent connections 64, total 4096, both
 settings. Idle QUIC connections close after 30 s.
 
 A10. Spoof list and dial. `SpoofDomains()` in connect root returns the
