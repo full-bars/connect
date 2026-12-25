@@ -1472,14 +1472,21 @@ func newDohFollowerSem(httpConcurrency int, leadReserve int, leadDohUrls map[str
 }
 
 // CloseIdleConnections releases the cache's currently idle pooled DoH
-// connections while keeping the cache usable. Network changes and memory
-// pressure use this operation before a later query or warm re-dials.
+// connections while keeping the cache usable. Memory pressure uses this
+// operation before a later query or warm re-dials; what the cache learned
+// about the last network stays.
 func (self *DohCache) CloseIdleConnections() {
 	// a server that failed on the last network may work on this one
 	self.remoteClient.evidence.clear()
-	self.primaryState.reset()
 	self.remoteClient.closeIdleConnections()
 	self.localClient.closeIdleConnections()
+}
+
+// NetworkChanged ends what the cache learned about the last network: the
+// silent default servers and the idle pooled connections.
+func (self *DohCache) NetworkChanged() {
+	self.primaryState.reset()
+	self.CloseIdleConnections()
 }
 
 // Close permanently retires the cache. It cancels and joins both HTTP

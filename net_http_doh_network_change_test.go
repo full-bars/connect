@@ -26,7 +26,7 @@ func TestDohNetworkChangeForgetsSilentDefaults(t *testing.T) {
 		if cache.primaryState.downUntil.Load() == 0 {
 			t.Fatal("silent default servers were not marked as down")
 		}
-		cache.CloseIdleConnections()
+		cache.NetworkChanged()
 		if cache.primaryState.downUntil.Load() != 0 {
 			t.Error("the mark survived the network change")
 		}
@@ -37,12 +37,69 @@ func TestDohNetworkChangeForgetsSilentDefaults(t *testing.T) {
 			query("second.example")
 		}()
 		time.Sleep(time.Second)
-		cache.CloseIdleConnections()
+		cache.NetworkChanged()
 		<-ended
 		if cache.primaryState.downUntil.Load() != 0 {
 			t.Error("a lookup of the old network marked the default servers as down")
 		}
 	})
+}
+
+// Memory pressure releases the cache's pooled connections without forgetting
+// that the default servers are silent: a short lookup after the shed still has
+// time for the backups.
+func TestDohShedMemoryKeepsSilentDefaultMark(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, backups := shippedDohTiers(4)
+		network := newDohTierTestNetwork(t, backups, nil)
+		settings := network.use(DefaultDohSettings())
+		settings.IpVersion = 4
+		cache := NewDohCache(settings)
+		defer cache.Close()
+		query := func(name string, timeout time.Duration) bool {
+			ctx, cancel := context.WithTimeout(t.Context(), timeout)
+			defer cancel()
+			return 0 < len(cache.Query(ctx, "A", name))
+		}
+
+		if !query("first.example", 30*time.Second) {
+			t.Fatal("the backups did not answer the first lookup")
+		}
+		if cache.primaryState.downUntil.Load() == 0 {
+			t.Fatal("the silent default servers were not marked as down")
+		}
+		cache.ShedMemory()
+		if cache.primaryState.downUntil.Load() == 0 {
+			t.Error("the memory shed forgot the silent default servers")
+		}
+		if !query("second.example", 5*time.Second) {
+			t.Error("the lookup after the memory shed was not answered by the backups")
+		}
+		time.Sleep(time.Minute)
+	})
+}
+
+// A client strategy's memory shed keeps the silent default servers of its
+// internal DoH resolver; a network change forgets them.
+func TestClientStrategyShedAndNetworkChangeForSilentDefaults(t *testing.T) {
+	settings := DefaultClientStrategySettings()
+	settings.Log = NewNoopLogger()
+	settings.InternalDohDomains = []string{"space.example"}
+	strategy := NewClientStrategy(t.Context(), settings)
+	defer strategy.Close()
+	state := &strategy.internalDohResolver.getCache().primaryState
+	state.observe(time.Now(), false, true)
+	if state.downUntil.Load() == 0 {
+		t.Fatal("silent default servers were not marked as down")
+	}
+	strategy.shedMemory()
+	if state.downUntil.Load() == 0 {
+		t.Error("the memory shed forgot the silent default servers")
+	}
+	strategy.networkChanged()
+	if state.downUntil.Load() != 0 {
+		t.Error("the network change kept the silent default servers")
+	}
 }
 
 // The same holds for the bootstrap lookups of an extender client.

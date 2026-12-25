@@ -324,6 +324,10 @@ func (self *internalDohResolver) CloseIdleConnections() {
 	self.getCache().CloseIdleConnections()
 }
 
+func (self *internalDohResolver) NetworkChanged() {
+	self.getCache().NetworkChanged()
+}
+
 func (self *internalDohResolver) Close() {
 	cache := func() *DohCache {
 		self.stateLock.Lock()
