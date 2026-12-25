@@ -1046,9 +1046,15 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 }
 
 // Releases every strategy-owned idle HTTP connection without making the
-// strategy terminal. Network changes use the same operation before lazy
-// redial on the new path.
+// strategy terminal.
 func (self *ClientStrategy) CloseIdleConnections() {
+	self.closeIdleConnections(false)
+}
+
+// closeIdleConnections releases the pooled connections. A network change also
+// forgets the silent default servers of the internal DoH resolver; memory
+// pressure keeps them.
+func (self *ClientStrategy) closeIdleConnections(networkChanged bool) {
 	dialers := func() []*clientDialer {
 		self.mutex.Lock()
 		defer self.mutex.Unlock()
@@ -1058,7 +1064,11 @@ func (self *ClientStrategy) CloseIdleConnections() {
 		dialer.Close()
 	}
 	if self.internalDohResolver != nil {
-		self.internalDohResolver.CloseIdleConnections()
+		if networkChanged {
+			self.internalDohResolver.NetworkChanged()
+		} else {
+			self.internalDohResolver.CloseIdleConnections()
+		}
 	}
 }
 
@@ -1135,7 +1145,7 @@ func (self *ClientStrategy) networkChanged() {
 	// the new network holds no mode yet: a transport waiting out a hold dials
 	// at once, as the kicks of the others do
 	self.h3PathHold.networkChanged()
-	self.CloseIdleConnections()
+	self.closeIdleConnections(true)
 }
 
 // The QUIC hold of this strategy, nil for none (quic_unanswered_hold.go).

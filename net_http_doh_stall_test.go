@@ -221,7 +221,7 @@ func TestDohRawResponseCacheFollowsTheAddressRules(t *testing.T) {
 	now := time.Unix(1000, 0)
 	question := dnsmessage.Question{Name: dnsmessage.MustNewName("raw.example."), Type: dnsTypeHttps, Class: dnsmessage.ClassINET}
 	positive := dnsFailoverResponse(t, 0, question, dnsFailoverAnswer{httpsHint: netip.MustParseAddr("192.0.2.40"), ttl: 120})
-	cache.storeForward(dnsmessage.TypeHTTPS, "raw.example", positive, "https://192.0.2.41/dns-query", now)
+	cache.storeForward(dnsmessage.TypeHTTPS, "raw.example", positive, "https://192.0.2.41/dns-query", false, now)
 
 	response, ok := cache.cachedForward(dnsmessage.TypeHTTPS, "raw.example", now.Add(20*time.Second))
 	if !ok {
@@ -245,7 +245,7 @@ func TestDohRawResponseCacheFollowsTheAddressRules(t *testing.T) {
 	}
 
 	nodata := dnsFailoverResponse(t, 0, question, dnsFailoverAnswer{ttl: 120})
-	cache.storeForward(dnsmessage.TypeHTTPS, "nodata.example", nodata, "https://192.0.2.41/dns-query", now)
+	cache.storeForward(dnsmessage.TypeHTTPS, "nodata.example", nodata, "https://192.0.2.41/dns-query", false, now)
 	if _, ok := cache.cachedForward(dnsmessage.TypeHTTPS, "nodata.example", now.Add(time.Minute)); !ok {
 		t.Fatal("a NODATA answer was not cached as a miss")
 	}
@@ -254,7 +254,7 @@ func TestDohRawResponseCacheFollowsTheAddressRules(t *testing.T) {
 	}
 
 	txt := dnsFailoverResponse(t, 0, dnsmessage.Question{Name: question.Name, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET}, dnsFailoverAnswer{ttl: 120})
-	cache.storeForward(dnsmessage.TypeTXT, "raw.example", txt, "https://192.0.2.41/dns-query", now)
+	cache.storeForward(dnsmessage.TypeTXT, "raw.example", txt, "https://192.0.2.41/dns-query", false, now)
 	if _, ok := cache.cachedForward(dnsmessage.TypeTXT, "raw.example", now); ok {
 		t.Fatal("a TXT answer was cached")
 	}

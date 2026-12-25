@@ -44,8 +44,9 @@ func bootstrapPlainDnsName(settings *DohSettings, name string) bool {
 }
 
 // The plain dns servers of the bootstrap fallback, read at each lookup: the
-// plain resolvers of the ingress country when it has them, else the local
-// (host) plain resolvers of the settings, else of the defaults.
+// plain resolvers the owner named, else those of the ingress country when it has
+// them, else the local (host) plain resolvers of the settings, else of the
+// defaults.
 func bootstrapPlainDnsServers(settings *DohSettings, network string) []string {
 	return bootstrapPlainDnsServersWithIpv6(settings, network, remoteIpv6Unroutable(settings))
 }
@@ -55,7 +56,7 @@ func bootstrapPlainDnsServers(settings *DohSettings, network string) []string {
 // servers out, as for the remote resolvers.
 func bootstrapPlainDnsServersWithIpv6(settings *DohSettings, network string, ipv6Unroutable bool) []string {
 	ingressDnsStrategy := IngressDnsStrategyForCountry(settings.IngressCountryCode)
-	if 0 < len(ingressDnsStrategy.PlainDnsIpv4) || 0 < len(ingressDnsStrategy.PlainDnsIpv6) {
+	if !settings.namedPlainDns && (0 < len(ingressDnsStrategy.PlainDnsIpv4) || 0 < len(ingressDnsStrategy.PlainDnsIpv6)) {
 		regionalSettings := *settings
 		regionalSettings.DnsResolverSettings = &DnsResolverSettings{
 			RemoteDnsIpv4: ingressDnsStrategy.PlainDnsIpv4,

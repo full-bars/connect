@@ -1827,12 +1827,12 @@ func (self *UpgradeMux) WarmDns() {
 // resolver (see markTunnelDohUnproven).
 func (self *UpgradeMux) NetworkChanged() {
 	self.markTunnelDohUnproven()
-	self.mux.Tun().DohCache().CloseIdleConnections()
+	self.mux.Tun().DohCache().NetworkChanged()
 	if failover := self.failoverDohCache.Load(); failover != nil {
-		failover.CloseIdleConnections()
+		failover.NetworkChanged()
 	}
 	if fallback := self.fallbackDohCache.Load(); fallback != nil {
-		fallback.CloseIdleConnections()
+		fallback.NetworkChanged()
 	}
 	self.wakeColdProber()
 	self.warmFallbackDns()
