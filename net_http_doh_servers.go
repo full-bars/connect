@@ -297,7 +297,8 @@ func dohTiered[T any](
 	result = ask(primaryCtx, client, primaries, primarySettings)
 	responded, exhausted := outcome(result)
 	state.observe(responded, exhausted)
-	if len(backups) == 0 || !exhausted || ctx.Err() != nil {
+	// the switch is read again: it may have been turned off since the lookup began
+	if len(backups) == 0 || !exhausted || ctx.Err() != nil || dohBackupDisabled.Load() {
 		return result, false
 	}
 	return ask(ctx, client.backupClient(), backups, settings), true
