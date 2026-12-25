@@ -827,7 +827,7 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 	httpClient := &http.Client{
 		Timeout:       settings.RequestTimeout,
 		Transport:     tr,
-		CheckRedirect: apiCheckRedirect,
+		CheckRedirect: dohCheckRedirect,
 	}
 	return httpClient
 }
