@@ -105,7 +105,9 @@ func TestRuIngressResolvesThroughItsDohPresetsWhenDefaultsBlocked(t *testing.T) 
 		t.Fatalf("ru lookup = %v, expected %v from a ru preset", addrs, answer)
 	}
 
-	// an undisclosed region never asks them
+	// an undisclosed region never asks them. The backups, which include
+	// some of the same servers, are off so that only the presets are tested.
+	defer SetDohBackupEnabled(SetDohBackupEnabled(false))
 	settings = IngressDohSettings("", nil, nil)
 	settings.DohServerStagger = 0
 	if addrs := DohQueryWithClient(context.Background(), client, 4, "A", settings, "api.example.test"); len(addrs) != 0 {
@@ -192,7 +194,9 @@ func TestRegionalRemoteDohResolvesWhenDefaultsBlocked(t *testing.T) {
 		t.Fatalf("cn lookup = %v, expected %v from a cn preset", addrs, answer)
 	}
 
-	// outside cn the presets are never asked
+	// outside cn the presets are never asked. The backups, which include
+	// some of the same servers, are off so that only the presets are tested.
+	defer SetDohBackupEnabled(SetDohBackupEnabled(false))
 	settings = IngressDohSettings("us", nil, nil)
 	settings.DohServerStagger = 0
 	if addrs := DohQueryWithClient(context.Background(), client, 4, "A", settings, "api.example.test"); len(addrs) != 0 {

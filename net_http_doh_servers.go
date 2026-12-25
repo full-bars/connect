@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -111,6 +112,9 @@ func effectiveDohSettings(settings *DohSettings) *DohSettings {
 		resolver.RemoteDohUrlsIpv4 = slices.Concat(added, resolver.RemoteDohUrlsIpv4)
 		resolver.RemoteDohUrlsIpv6 = slices.Concat(added, resolver.RemoteDohUrlsIpv6)
 		copied.NamedRemoteDohUrls = slices.Concat(servers.DohUrls, settings.NamedRemoteDohUrls)
+		// a race would ask the default servers at the same moment, so every lookup
+		// gives the named servers the stagger
+		copied.DohServerRaceMaxInFlight = 0
 	}
 	if 0 < len(servers.PlainIpv4) || 0 < len(servers.PlainIpv6) {
 		resolver.LocalDnsIpv4, resolver.LocalDnsIpv6 = servers.PlainIpv4, servers.PlainIpv6
@@ -127,6 +131,27 @@ type dohView struct {
 	settings       *DohSettings
 	lists          *dohServerLists
 	dohServerNames map[string]bool
+	// whether named servers changed the settings of the cache
+	named bool
+	// the lead servers, their share of the request slots and the operator
+	// pairs of the changed settings (see dohClient)
+	leadDohUrls map[string]bool
+	followerSem chan struct{}
+	siblings    map[string]string
+}
+
+// client is a client of the cache under the view: the client itself, or a copy
+// that shares its connections, slots and stats and has the view's servers.
+func (self *dohView) client(client *dohClient) *dohClient {
+	if !self.named {
+		return client
+	}
+	copied := *client
+	copied.servers = self.lists
+	copied.leadDohUrls = self.leadDohUrls
+	copied.followerSem = self.followerSem
+	copied.siblings = self.siblings
+	return &copied
 }
 
 func collectDohServerNames(settings *DohSettings) map[string]bool {
@@ -161,31 +186,34 @@ func collectDohServerNames(settings *DohSettings) map[string]bool {
 	return dohServerNames
 }
 
-func (self *DohCache) view() (*DohSettings, *dohServerLists, map[string]bool) {
+func (self *DohCache) view() *dohView {
 	generation := userDnsServersGeneration.Load()
 	if view := self.currentView.Load(); view != nil && view.generation == generation {
-		return view.settings, view.lists, view.dohServerNames
+		return view
 	}
-	settings := effectiveDohSettings(self.settings)
-	lists := self.servers
-	dohServerNames := self.dohServerNames
-	if settings != self.settings {
-		lists = newDohServerLists(settings)
-		dohServerNames = collectDohServerNames(settings)
-	}
-	self.currentView.Store(&dohView{
+	view := &dohView{
 		generation:     generation,
-		settings:       settings,
-		lists:          lists,
-		dohServerNames: dohServerNames,
-	})
-	return settings, lists, dohServerNames
+		settings:       effectiveDohSettings(self.settings),
+		lists:          self.servers,
+		dohServerNames: self.dohServerNames,
+	}
+	if view.settings != self.settings {
+		view.named = true
+		view.lists = newDohServerLists(view.settings)
+		view.dohServerNames = collectDohServerNames(view.settings)
+		view.leadDohUrls = dohLeadUrls(view.settings)
+		view.followerSem = newDohFollowerSem(maxConcurrentHttpRequests(view.settings), view.settings.DohServerLeadReserve, view.leadDohUrls)
+		view.siblings = dohServerSiblings(view.settings.DnsResolverSettings)
+	}
+	self.currentView.Store(view)
+	return view
 }
 
 // backupDohUrlsFor are the backups that go with primaries. The shipped
 // public backups go only with the shipped default servers: a caller that
-// replaced those keeps its names with its own servers.
-func backupDohUrlsFor(settings *DohSettings, primaries []string, ipVersion int) []string {
+// replaced those keeps its names with its own servers. The ipv6 backups are
+// left out while the remote path cannot carry ipv6, as the ipv6 primaries are.
+func backupDohUrlsFor(settings *DohSettings, primaries []string, ipVersion int, ipv6Unroutable bool) []string {
 	if settings == nil || settings.DnsResolverSettings == nil {
 		return nil
 	}
@@ -208,76 +236,106 @@ func backupDohUrlsFor(settings *DohSettings, primaries []string, ipVersion int) 
 			}
 		}
 	}
-	if remoteIpv6Unroutable(settings) {
+	if ipv6Unroutable {
 		backups6 = nil
-		if ipVersion == 6 {
-			backups4 = nil
-		}
 	}
 	return dohUrlsFor(backups4, backups6, ipVersion)
 }
 
-// backupDohUrls are the servers to ask after the primaries, none when the
-// backups are off.
-func backupDohUrls(lists *dohServerLists) []string {
-	if lists == nil || dohBackupDisabled.Load() {
+// backupDohUrls are the servers a lookup of the owner asks after the primaries
+// now, none when the backups are off.
+func (self *dohServerLists) backupDohUrls(settings *DohSettings) []string {
+	if self == nil || dohBackupDisabled.Load() {
 		return nil
 	}
-	return lists.backup
+	if remoteIpv6Unroutable(settings) {
+		return self.backupIpv6Unroutable
+	}
+	return self.backup
 }
 
-// queryRemoteTiered asks the primary remote DoH servers, and the backup
-// servers only when none of the primaries responded. A response of any kind, a
-// failure code included, is a primary that works.
-func (self *DohCache) queryRemoteTiered(
-	ctx context.Context,
-	settings *DohSettings,
-	lists *dohServerLists,
-	recordType string,
-	domain string,
-) *dohQueryResult {
-	primaries := lists.remoteDohUrls(settings)
-	backups := backupDohUrls(lists)
-	if len(primaries) == 0 {
-		return newDohQueryResult()
+// oneShotBackupDohUrls is backupDohUrls for a lookup outside a cache. The
+// backups follow the asked ip version.
+func oneShotBackupDohUrls(settings *DohSettings, ipVersion int) []string {
+	if dohBackupDisabled.Load() {
+		return nil
 	}
+	return backupDohUrlsFor(settings, remoteDohUrlsWithIpv6(settings, ipVersion, false), ipVersion, remoteIpv6Unroutable(settings))
+}
+
+// backupClient is the client the backups are asked on. It shares everything
+// with the primaries' client but the request slots, which silent primaries hold
+// until their lookups end.
+func (self *dohClient) backupClient() *dohClient {
+	copied := *self
+	copied.httpSem = self.backupSem
+	copied.primarySem = nil
+	copied.followerSem = nil
+	copied.leadDohUrls = nil
+	return &copied
+}
+
+// dohTiered asks the primary servers, and the backup servers only when none of
+// the primaries responded. A response of any kind, a failure code included, is
+// a primary that works. A nil state remembers nothing.
+func dohTiered[T any](
+	ctx context.Context,
+	client *dohClient,
+	state *dohPrimaryState,
+	settings *DohSettings,
+	primaries []string,
+	backups []string,
+	ask func(ctx context.Context, client *dohClient, dohUrls []string, settings *DohSettings) T,
+	outcome func(result T) (responded bool, exhausted bool),
+) T {
 	primaryCtx, cancel, primarySettings := ctx, context.CancelFunc(func() {}), settings
 	if 0 < len(backups) {
-		primaryCtx, cancel, primarySettings = self.primaryState.bound(ctx, settings, len(primaries))
+		primaryCtx, cancel, primarySettings = state.bound(ctx, settings, len(primaries))
 	}
 	defer cancel()
-	result := self.remoteClient.queryResult(primaryCtx, primaries, recordType, primarySettings, domain)
-	self.primaryState.observe(result.Responded, result.Exhausted)
-	if len(backups) == 0 || !result.Exhausted || ctx.Err() != nil {
+	result := ask(primaryCtx, client, primaries, primarySettings)
+	responded, exhausted := outcome(result)
+	state.observe(responded, exhausted)
+	if len(backups) == 0 || !exhausted || ctx.Err() != nil {
 		return result
 	}
-	return self.remoteClient.queryResult(ctx, backups, recordType, settings, domain)
+	return ask(ctx, client.backupClient(), backups, settings)
 }
 
-// forwardRemoteTiered is queryRemoteTiered for an opaque raw forwarding.
-func (self *DohCache) forwardRemoteTiered(
+// queryTiered is dohTiered for an address or TXT query.
+func (self *dohClient) queryTiered(
 	ctx context.Context,
+	state *dohPrimaryState,
 	settings *DohSettings,
-	lists *dohServerLists,
+	primaries []string,
+	backups []string,
+	recordType string,
+	domains ...string,
+) *dohQueryResult {
+	return dohTiered(ctx, self, state, settings, primaries, backups,
+		func(ctx context.Context, client *dohClient, dohUrls []string, settings *DohSettings) *dohQueryResult {
+			return client.queryResult(ctx, dohUrls, recordType, settings, domains...)
+		},
+		func(result *dohQueryResult) (bool, bool) { return result.Responded, result.Exhausted },
+	)
+}
+
+// forwardTiered is dohTiered for an opaque raw forwarding.
+func (self *dohClient) forwardTiered(
+	ctx context.Context,
+	state *dohPrimaryState,
+	settings *DohSettings,
+	primaries []string,
+	backups []string,
 	qType dnsmessage.Type,
 	domain string,
 ) dohForwardResult {
-	primaries := lists.remoteDohUrls(settings)
-	backups := backupDohUrls(lists)
-	if len(primaries) == 0 {
-		return dohForwardResult{}
-	}
-	primaryCtx, cancel, primarySettings := ctx, context.CancelFunc(func() {}), settings
-	if 0 < len(backups) {
-		primaryCtx, cancel, primarySettings = self.primaryState.bound(ctx, settings, len(primaries))
-	}
-	defer cancel()
-	result := self.remoteClient.forwardRaw(primaryCtx, primaries, qType, primarySettings, domain)
-	self.primaryState.observe(result.responded, result.exhausted)
-	if len(backups) == 0 || !result.exhausted || ctx.Err() != nil {
-		return result
-	}
-	return self.remoteClient.forwardRaw(ctx, backups, qType, settings, domain)
+	return dohTiered(ctx, self, state, settings, primaries, backups,
+		func(ctx context.Context, client *dohClient, dohUrls []string, settings *DohSettings) dohForwardResult {
+			return client.forwardRaw(ctx, dohUrls, qType, settings, domain)
+		},
+		func(result dohForwardResult) (bool, bool) { return result.responded, result.exhausted },
+	)
 }
 
 // How long a cache keeps part of each lookup for the backups after no primary
@@ -318,8 +376,102 @@ func (self *dohPrimaryState) observe(responded bool, exhausted bool) {
 	}
 }
 
-// dohExhausted reports that every server was asked and none responded. A
-// caller that gave up early says nothing about the servers.
-func dohExhausted(ctx context.Context, launched int, serverCount int, responded bool) bool {
-	return 0 < serverCount && serverCount <= launched && !responded && !errors.Is(ctx.Err(), context.Canceled)
+// dohServerEvidence is when each server of a client last responded to any
+// lookup, and when it last failed to with no response since. Safe for concurrent
+// use. A nil one knows nothing.
+type dohServerEvidence struct {
+	stateLock   sync.Mutex
+	respondedAt map[string]time.Time
+	failedAt    map[string]time.Time
+}
+
+func newDohServerEvidence() *dohServerEvidence {
+	return &dohServerEvidence{
+		respondedAt: map[string]time.Time{},
+		failedAt:    map[string]time.Time{},
+	}
+}
+
+func (self *dohServerEvidence) record(dohUrl string, responded bool) {
+	if self == nil {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if responded {
+		self.respondedAt[dohUrl] = time.Now()
+		delete(self.failedAt, dohUrl)
+	} else {
+		self.failedAt[dohUrl] = time.Now()
+	}
+}
+
+func (self *dohServerEvidence) anyRespondedSince(dohUrls []string, startTime time.Time) bool {
+	if self == nil {
+		return false
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return slices.ContainsFunc(dohUrls, func(dohUrl string) bool {
+		respondedAt, ok := self.respondedAt[dohUrl]
+		return ok && !respondedAt.Before(startTime)
+	})
+}
+
+func (self *dohServerEvidence) allFailing(dohUrls []string) bool {
+	if self == nil {
+		return false
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return !slices.ContainsFunc(dohUrls, func(dohUrl string) bool {
+		failedAt, ok := self.failedAt[dohUrl]
+		return !ok || dohPrimaryDownExpiration <= time.Since(failedAt)
+	})
+}
+
+func (self *dohServerEvidence) clear() {
+	if self == nil {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	clear(self.respondedAt)
+	clear(self.failedAt)
+}
+
+// dohFanOut is what one fan-out did, for dohClient.exhausted.
+type dohFanOut struct {
+	startTime time.Time
+	// the servers of the tier, and how many of them the fan-out may ask
+	// (DohSettings.MaxServersPerQuery)
+	dohUrls     []string
+	serverCount int
+	// the requests of the fan-out, and those launched
+	requestCount int
+	launched     atomic.Int64
+	// a launch had to wait for a request slot or for memory
+	waited atomic.Bool
+}
+
+// exhausted reports that the servers of a fan-out that ended with no response
+// are down. Every one of them was asked, or requests that got no response held
+// the slots until the deadline.
+//
+// A lookup that waited for a slot had less time, so it says nothing when one of
+// the servers responded to another lookup meanwhile. A fan-out that may ask only
+// some of the servers says nothing about the others, so each of those must have
+// failed its own last request. A caller that gave up early says nothing.
+func (self *dohClient) exhausted(ctx context.Context, fanOut *dohFanOut, responded bool, deadline bool) bool {
+	if responded || errors.Is(ctx.Err(), context.Canceled) {
+		return false
+	}
+	starved := deadline && fanOut.waited.Load()
+	if int(fanOut.launched.Load()) < fanOut.requestCount && !starved {
+		return false
+	}
+	if starved && self.evidence.anyRespondedSince(fanOut.dohUrls, fanOut.startTime) {
+		return false
+	}
+	return len(fanOut.dohUrls) <= fanOut.serverCount || self.evidence.allFailing(fanOut.dohUrls)
 }

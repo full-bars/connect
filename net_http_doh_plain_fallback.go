@@ -27,7 +27,7 @@ func recordDohPlainFallback(log Logger) {
 		return
 	}
 	if ok, _ := dohPlainFallbackWarn.Allow(time.Now()); ok {
-		log.Warningf("[doh]secure DNS keeps failing: %d names in a row were resolved by plain DNS, which the network can read and change. See dns-servers in 'urnet-tools set help'.", dohPlainFallbackStreak.Load())
+		log.Warningf("[doh]secure DNS keeps failing: %d names in a row were resolved by plain DNS, which the network can read and change.", dohPlainFallbackStreak.Load())
 	}
 }
 

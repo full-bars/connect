@@ -56,7 +56,8 @@ func TestUserDnsServersApplyToARunningCache(t *testing.T) {
 	SetUserDnsServers(servers)
 	defer SetUserDnsServers(DnsServers{})
 
-	viewSettings, lists, _ := cache.view()
+	view := cache.view()
+	viewSettings, lists := view.settings, view.lists
 	if got := lists.remoteDohUrls(viewSettings); len(got) == 0 || got[0] != own.url {
 		t.Fatalf("named server not first in %v", got)
 	}
@@ -75,7 +76,7 @@ func TestUserDnsServersApplyToARunningCache(t *testing.T) {
 	}
 
 	SetUserDnsServers(DnsServers{})
-	_, lists, _ = cache.view()
+	lists = cache.view().lists
 	if !slices.Equal(lists.localDnsAddrs, []string{"9.9.9.9"}) {
 		t.Errorf("after clear: %v", lists.localDnsAddrs)
 	}

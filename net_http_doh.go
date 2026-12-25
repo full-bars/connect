@@ -1285,8 +1285,8 @@ func NewDohCache(settings *DohSettings) *DohCache {
 	var cache *DohCache
 	view := func() (*DohSettings, *dohServerLists) {
 		if cache != nil {
-			settings, lists, _ := cache.view()
-			return settings, lists
+			current := cache.view()
+			return current.settings, current.lists
 		}
 		return settings, servers
 	}
@@ -1364,6 +1364,8 @@ func NewDohCache(settings *DohSettings) *DohCache {
 	// so the cap bounds the cache's total concurrent DoH requests
 	httpConcurrency := maxConcurrentHttpRequests(settings)
 	httpSem := make(chan struct{}, httpConcurrency)
+	backupSem := make(chan struct{}, httpConcurrency)
+	evidence := newDohServerEvidence()
 	primarySem := newDohPrimarySem(httpConcurrency, settings.DohServerHedgeReserve)
 	// the lead servers' reserve is cache wide too, so the defaults of every
 	// lookup together leave it free
@@ -1384,8 +1386,8 @@ func NewDohCache(settings *DohSettings) *DohCache {
 	siblings := dohServerSiblings(settings.DnsResolverSettings)
 
 	cache = &DohCache{
-		remoteClient:          &dohClient{httpClient: httpClient, postQuantumHttpClient: postQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: remoteDialPath, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, captureRoute: settings.DialContextSettings != nil, siblings: siblings, leadDohUrls: leadDohUrls, servers: servers},
-		localClient:           &dohClient{httpClient: localHttpClient, postQuantumHttpClient: localPostQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: dohPathHost, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, siblings: siblings, leadDohUrls: leadDohUrls, servers: servers},
+		remoteClient:          &dohClient{httpClient: httpClient, postQuantumHttpClient: postQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: remoteDialPath, log: loggerOrDefault(settings.Log), httpSem: httpSem, backupSem: backupSem, evidence: evidence, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, captureRoute: settings.DialContextSettings != nil, siblings: siblings, leadDohUrls: leadDohUrls, servers: servers},
+		localClient:           &dohClient{httpClient: localHttpClient, postQuantumHttpClient: localPostQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: dohPathHost, log: loggerOrDefault(settings.Log), httpSem: httpSem, backupSem: backupSem, evidence: evidence, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, siblings: siblings, leadDohUrls: leadDohUrls, servers: servers},
 		remoteResolver:        remoteResolver,
 		localResolver:         localResolver,
 		bootstrapLookupIP:     newBootstrapPlainDnsLookupWithView(view, lifecycle, netDialer),
@@ -1469,6 +1471,8 @@ func newDohFollowerSem(httpConcurrency int, leadReserve int, leadDohUrls map[str
 // connections while keeping the cache usable. Network changes and memory
 // pressure use this operation before a later query or warm re-dials.
 func (self *DohCache) CloseIdleConnections() {
+	// a server that failed on the last network may work on this one
+	self.remoteClient.evidence.clear()
 	self.remoteClient.closeIdleConnections()
 	self.localClient.closeIdleConnections()
 }
@@ -1509,7 +1513,8 @@ func (self *DohCache) Warm(ctx context.Context, serverCount int) bool {
 	defer queryLifetimeDone()
 	ctx = queryLifetimeCtx
 
-	settings, lists, _ := self.view()
+	view := self.view()
+	settings, lists := view.settings, view.lists
 	rs := settings.DnsResolverSettings
 	if rs == nil || settings.RequestTimeout <= 0 {
 		return false
@@ -1518,10 +1523,10 @@ func (self *DohCache) Warm(ctx context.Context, serverCount int) bool {
 	var dohUrls []string
 	switch {
 	case rs.EnableRemoteDoh:
-		client = self.remoteClient
+		client = view.client(self.remoteClient)
 		dohUrls = lists.remoteDohUrls(settings)
 	case rs.EnableLocalDoh:
-		client = self.localClient
+		client = view.client(self.localClient)
 		dohUrls = lists.localDohUrls(settings)
 	default:
 		return false
@@ -1550,7 +1555,7 @@ func (self *DohCache) Warm(ctx context.Context, serverCount int) bool {
 		// byte budget like any real request, so a warm can never crowd out a
 		// user query
 		follower := !client.leadDohUrls[dohUrl]
-		if !client.admitRequest(queryCtx, false, follower) {
+		if !client.admitRequest(queryCtx, false, follower, nil) {
 			break
 		}
 		warmWg.Add(1)
@@ -1617,7 +1622,8 @@ func (self *DohCache) probe(ctx context.Context, name string) []DnsResolverProbe
 	}
 	defer probeLifetimeDone()
 
-	settings, lists, _ := self.view()
+	view := self.view()
+	settings, lists := view.settings, view.lists
 	rs := settings.DnsResolverSettings
 	if rs == nil || !rs.EnableRemoteDoh || settings.RequestTimeout <= 0 {
 		return nil
@@ -2223,9 +2229,9 @@ func (self *DohCache) forward(ctx context.Context, qType dnsmessage.Type, domain
 	defer forwardDone()
 	ctx = forwardCtx
 
-	rs := self.settings.DnsResolverSettings
-	viewSettings, viewLists, viewNames := self.view()
-	rs = viewSettings.DnsResolverSettings
+	view := self.view()
+	viewSettings, viewLists, viewNames := view.settings, view.lists, view.dohServerNames
+	rs := viewSettings.DnsResolverSettings
 	if viewNames[domain] || self.pinnedHost(domain) {
 		// a doh server name must not resolve through doh (circular), and a
 		// pinned host is never looked up at all
@@ -2237,10 +2243,12 @@ func (self *DohCache) forward(ctx context.Context, qType dnsmessage.Type, domain
 	now := time.Now()
 	capped := false
 	if rs.EnableRemoteDoh {
-		remote := self.forwardRemoteTiered(
+		remote := view.client(self.remoteClient).forwardTiered(
 			ctx,
+			&self.primaryState,
 			viewSettings,
-			viewLists,
+			viewLists.remoteDohUrls(viewSettings),
+			viewLists.backupDohUrls(viewSettings),
 			qType,
 			domain,
 		)
@@ -2251,7 +2259,7 @@ func (self *DohCache) forward(ctx context.Context, qType dnsmessage.Type, domain
 		capped = remote.capped
 	}
 	if rs.EnableLocalDoh {
-		local := self.localClient.forwardRaw(
+		local := view.client(self.localClient).forwardRaw(
 			ctx,
 			viewLists.localDohUrls(viewSettings),
 			qType,
@@ -2302,7 +2310,8 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 	// EnableRemoteDns is false, so a hostname-form doh server resolves
 	// remotely rather than falling through to the local resolver. remote dns
 	// remains disabled for every other name.
-	viewSettings, viewLists, viewNames := self.view()
+	view := self.view()
+	viewSettings, viewLists, viewNames := view.settings, view.lists, view.dohServerNames
 	dohServerName := viewNames[q.Domain]
 
 	// the resolvers ahead of the bootstrap plain dns fallback leave it a share
@@ -2322,7 +2331,15 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 
 	if !dohServerName && viewSettings.DnsResolverSettings.EnableRemoteDoh {
 		dohRequested = true
-		queryResult := self.queryRemoteTiered(resolverCtx, viewSettings, viewLists, q.RecordType, q.Domain)
+		queryResult := view.client(self.remoteClient).queryTiered(
+			resolverCtx,
+			&self.primaryState,
+			viewSettings,
+			viewLists.remoteDohUrls(viewSettings),
+			viewLists.backupDohUrls(viewSettings),
+			q.RecordType,
+			q.Domain,
+		)
 		if queryResult.Responded {
 			dohAnswered = true
 			recordDohResponse()
@@ -2357,7 +2374,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 
 	if len(addrExpirations) == 0 && !dohServerName && viewSettings.DnsResolverSettings.EnableLocalDoh {
 		dohRequested = true
-		queryResult := self.localClient.queryResult(resolverCtx, viewLists.localDohUrls(viewSettings), q.RecordType, viewSettings, q.Domain)
+		queryResult := view.client(self.localClient).queryResult(resolverCtx, viewLists.localDohUrls(viewSettings), q.RecordType, viewSettings, q.Domain)
 		if queryResult.Responded {
 			dohAnswered = true
 			recordDohResponse()
@@ -2463,6 +2480,9 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 			if 0 < len(addrExpirations) {
 				// plain dns answered, which names no DoH server
 				server = ""
+				if dohRequested && !dohAnswered {
+					recordDohPlainFallback(self.log)
+				}
 				self.log.Infof("[doh]bootstrap plain dns fallback (%s)\n", q.Domain)
 			}
 		} else if log := self.log.V(2); log.Enabled() {
@@ -2533,39 +2553,24 @@ func DohQueryWithDefaults(ctx context.Context, recordType string, domains ...str
 // extender bootstrap runs it once per pass and the value is a signed record
 // that carries its own expiry.
 func DohQueryTxt(ctx context.Context, settings *DohSettings, name string) []string {
+	settings = effectiveDohSettings(settings)
 	callerCtx := ctx
-	ctx, observation := newDohResolverObservation(ctx, dohRemoteDialPath(settings), dohScopeOneShot)
+	path := dohRemoteDialPath(settings)
+	ctx, observation := newDohResolverObservation(ctx, path, dohScopeOneShot)
 	lifecycle := newDohCacheLifecycle()
 	httpClient, postQuantumHttpClient := newDohHttpClients(
 		settings,
 		lifecycle.dialContext(dohPinnedDialContext(
 			dohPinnedHostAddrs(settings.DnsResolverSettings),
 			nil,
-			wrapDohDial(settings.Log, dohRemoteDialPath(settings), settings.DialContext),
+			wrapDohDial(settings.Log, path, settings.DialContext),
 		)),
 		&dohTlsNameCounts{},
-		dohRemoteDialPath(settings),
+		path,
 	)
-	leadDohUrls := dohLeadUrls(settings)
-	c := &dohClient{
-		httpClient:            httpClient,
-		postQuantumHttpClient: postQuantumHttpClient,
-		postQuantumRequired:   settings.PostQuantumRequired,
-		testingBuiltInDohUrl:  settings.testingBuiltInDohUrl,
-		path:                  dohRemoteDialPath(settings),
-		log:                   loggerOrDefault(settings.Log),
-		httpSem:               make(chan struct{}, maxConcurrentHttpRequests(settings)),
-		primarySem:            newDohPrimarySem(maxConcurrentHttpRequests(settings), settings.DohServerHedgeReserve),
-		followerSem:           newDohFollowerSem(maxConcurrentHttpRequests(settings), settings.DohServerLeadReserve, leadDohUrls),
-		activeQueries:         &atomic.Int64{},
-		stats:                 nil,
-		memoryTarget:          settings.MemoryTarget,
-		lifecycle:             lifecycle,
-		siblings:              dohServerSiblings(settings.DnsResolverSettings),
-		leadDohUrls:           leadDohUrls,
-	}
+	c := newOneShotDohClient(settings, httpClient, postQuantumHttpClient, path, lifecycle)
 	// both families' servers: a txt answer has no family of its own
-	result := c.queryResult(ctx, remoteDohUrls(settings, 0), "TXT", settings, name)
+	result := c.queryTiered(ctx, nil, settings, remoteDohUrls(settings, 0), oneShotBackupDohUrls(settings, 0), "TXT", name)
 	txts := result.Txts
 	observation.finish(settings.Log, dohFinalResolverOutcome(callerCtx, 0 < len(txts), result.Miss, false))
 	lifecycle.shutdown()
@@ -2573,9 +2578,43 @@ func DohQueryTxt(ctx context.Context, settings *DohSettings, name string) []stri
 	return txts
 }
 
+// newOneShotDohClient is the client of a lookup outside a cache. It bounds its
+// in-flight requests and keeps no per-server stats, so the order of its fan-out
+// is uniform-random within the lead and the other servers.
+func newOneShotDohClient(
+	settings *DohSettings,
+	httpClient *http.Client,
+	postQuantumHttpClient *dohLazyHttpClient,
+	path dohDialPath,
+	lifecycle *dohCacheLifecycle,
+) *dohClient {
+	httpConcurrency := maxConcurrentHttpRequests(settings)
+	leadDohUrls := dohLeadUrls(settings)
+	return &dohClient{
+		httpClient:            httpClient,
+		postQuantumHttpClient: postQuantumHttpClient,
+		postQuantumRequired:   settings.PostQuantumRequired,
+		testingBuiltInDohUrl:  settings.testingBuiltInDohUrl,
+		path:                  path,
+		log:                   loggerOrDefault(settings.Log),
+		httpSem:               make(chan struct{}, httpConcurrency),
+		backupSem:             make(chan struct{}, httpConcurrency),
+		evidence:              newDohServerEvidence(),
+		primarySem:            newDohPrimarySem(httpConcurrency, settings.DohServerHedgeReserve),
+		followerSem:           newDohFollowerSem(httpConcurrency, settings.DohServerLeadReserve, leadDohUrls),
+		activeQueries:         &atomic.Int64{},
+		stats:                 nil,
+		memoryTarget:          settings.MemoryTarget,
+		lifecycle:             lifecycle,
+		siblings:              dohServerSiblings(settings.DnsResolverSettings),
+		leadDohUrls:           leadDohUrls,
+	}
+}
+
 // return ip -> ttl (seconds)
 // use `ipVersion=0` to try all versions
 func DohQuery(ctx context.Context, ipVersion int, recordType string, settings *DohSettings, domains ...string) map[netip.Addr]int {
+	settings = effectiveDohSettings(settings)
 	// A one-shot query can return as soon as its fastest server answers while
 	// slower hedge requests and net/http's reusable dials are still winding
 	// down. Give it the same request+dial join used by a permanent DohCache;
@@ -2626,14 +2665,15 @@ func DohQueryWithClient(
 		nil,
 		ipVersion,
 		recordType,
-		settings,
+		effectiveDohSettings(settings),
 		nil,
 		domains...,
 	)
 }
 
 // postQuantumHttpClient is the client a lookup goes out on while the settings
-// require post-quantum (newDohHttpClients), nil for none.
+// require post-quantum (newDohHttpClients), nil for none. settings have the
+// named servers applied (effectiveDohSettings).
 func dohQueryWithClient(
 	ctx context.Context,
 	httpClient *http.Client,
@@ -2651,27 +2691,8 @@ func dohQueryWithClient(
 		path = dohPathUnknown
 	}
 	ctx, observation := newDohResolverObservation(ctx, path, dohScopeOneShot)
-	// a one-shot client: bound its in-flight requests, but keep no persistent per-server stats
-	// (nil stats -> uniform-random fan-out order within the lead and the other servers)
-	leadDohUrls := dohLeadUrls(settings)
-	c := &dohClient{
-		httpClient:            httpClient,
-		postQuantumHttpClient: postQuantumHttpClient,
-		postQuantumRequired:   settings.PostQuantumRequired,
-		testingBuiltInDohUrl:  settings.testingBuiltInDohUrl,
-		path:                  path,
-		log:                   loggerOrDefault(settings.Log),
-		httpSem:               make(chan struct{}, maxConcurrentHttpRequests(settings)),
-		primarySem:            newDohPrimarySem(maxConcurrentHttpRequests(settings), settings.DohServerHedgeReserve),
-		followerSem:           newDohFollowerSem(maxConcurrentHttpRequests(settings), settings.DohServerLeadReserve, leadDohUrls),
-		activeQueries:         &atomic.Int64{},
-		stats:                 nil,
-		memoryTarget:          settings.MemoryTarget,
-		lifecycle:             lifecycle,
-		siblings:              dohServerSiblings(settings.DnsResolverSettings),
-		leadDohUrls:           leadDohUrls,
-	}
-	result := c.queryResult(ctx, remoteDohUrls(settings, ipVersion), recordType, settings, domains...)
+	c := newOneShotDohClient(settings, httpClient, postQuantumHttpClient, path, lifecycle)
+	result := c.queryTiered(ctx, nil, settings, remoteDohUrls(settings, ipVersion), oneShotBackupDohUrls(settings, ipVersion), recordType, domains...)
 	observation.finish(settings.Log, dohFinalResolverOutcome(callerCtx, 0 < len(result.AddrTtls), result.Miss, false))
 	return result.AddrTtls
 }
@@ -2767,8 +2788,10 @@ type dohServerLists struct {
 	// carries ipv6 and while it cannot
 	bootstrapDnsAddrs               []string
 	bootstrapDnsAddrsIpv6Unroutable []string
-	// the backup servers asked when no primary responded
-	backup []string
+	// the backup servers asked when no primary responded, while the remote path
+	// carries ipv6 and while it cannot
+	backup               []string
+	backupIpv6Unroutable []string
 }
 
 // What one DoH url's parse says.
@@ -2798,8 +2821,9 @@ func newDohServerLists(settings *DohSettings) *dohServerLists {
 	lists.remote = remoteDohUrlsWithIpv6(settings, settings.IpVersion, false)
 	lists.remoteIpv6Unroutable = remoteDohUrlsWithIpv6(settings, settings.IpVersion, true)
 	lists.local = localDohUrls(settings, settings.IpVersion)
-	lists.backup = backupDohUrlsFor(settings, remoteDohUrlsWithIpv6(settings, settings.IpVersion, false), settings.IpVersion)
-	for _, dohUrl := range slices.Concat(lists.remote, lists.remoteIpv6Unroutable, lists.local, lists.backup) {
+	lists.backup = backupDohUrlsFor(settings, lists.remote, settings.IpVersion, false)
+	lists.backupIpv6Unroutable = backupDohUrlsFor(settings, lists.remote, settings.IpVersion, true)
+	for _, dohUrl := range slices.Concat(lists.remote, lists.remoteIpv6Unroutable, lists.local, lists.backup, lists.backupIpv6Unroutable) {
 		if _, ok := lists.urls[dohUrl]; ok {
 			continue
 		}
@@ -2974,8 +2998,12 @@ type dohClient struct {
 	// the path the client dials over, which its refusals are counted under
 	path dohDialPath
 	// the owner's logger (DohSettings.Log)
-	log        Logger
-	httpSem    chan struct{}
+	log     Logger
+	httpSem chan struct{}
+	// the request slots of the backup servers (backupClient)
+	backupSem chan struct{}
+	// what the servers last did, shared like httpSem (dohClient.exhausted)
+	evidence   *dohServerEvidence
 	primarySem chan struct{}
 	// the share of httpSem the servers outside the lead tier may hold, all
 	// but the lead reserve (newDohFollowerSem); shared like httpSem. nil when
@@ -3146,7 +3174,7 @@ func dualStackList(ipv4 []string, ipv6 []string, known [][2]string) []string {
 	return list
 }
 
-// dohServerSiblings is the sibling map over both DoH url lists, for the
+// dohServerSiblings is the sibling map over the DoH url lists, for the
 // launch waves.
 func dohServerSiblings(rs *DnsResolverSettings) map[string]string {
 	siblings := map[string]string{}
@@ -3155,6 +3183,7 @@ func dohServerSiblings(rs *DnsResolverSettings) map[string]string {
 	}
 	maps.Copy(siblings, familySiblings(rs.RemoteDohUrlsIpv4, rs.RemoteDohUrlsIpv6, knownDohUrlPairs))
 	maps.Copy(siblings, familySiblings(rs.LocalDohUrlsIpv4, rs.LocalDohUrlsIpv6, knownDohUrlPairs))
+	maps.Copy(siblings, familySiblings(rs.BackupDohServersIpv4, rs.BackupDohServersIpv6, knownDohUrlPairs))
 	return siblings
 }
 
@@ -3309,20 +3338,24 @@ func (self *dohFanOutStalls) completed(dohUrl string) {
 	self.completedUrls[dohUrl] = true
 }
 
-// Demotes every launched server that has no completed request.
-func (self *dohFanOutStalls) record(stats *serverStats) {
-	var stalledUrls []string
-	func() {
-		self.stateLock.Lock()
-		defer self.stateLock.Unlock()
-		for dohUrl := range self.launchedUrls {
-			if !self.completedUrls[dohUrl] {
-				stalledUrls = append(stalledUrls, dohUrl)
-			}
+// The launched servers that have no completed request.
+func (self *dohFanOutStalls) unanswered() []string {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	var unansweredUrls []string
+	for dohUrl := range self.launchedUrls {
+		if !self.completedUrls[dohUrl] {
+			unansweredUrls = append(unansweredUrls, dohUrl)
 		}
-	}()
-	for _, dohUrl := range stalledUrls {
+	}
+	return unansweredUrls
+}
+
+// Demotes every launched server that has no completed request.
+func (self *dohFanOutStalls) record(stats *serverStats, evidence *dohServerEvidence) {
+	for _, dohUrl := range self.unanswered() {
 		stats.recordStall(dohUrl)
+		evidence.record(dohUrl, false)
 	}
 }
 
@@ -3412,12 +3445,27 @@ func (self *dohClient) launchOrder(dohUrls []string) []string {
 // holds for up to a full response read. Waiting work parks in the launcher
 // rather than in one goroutine per request. It takes nothing and returns
 // false when ctx ends first. A true return hands the admission to the
-// request, which gives it back with releaseRequest and the same flags.
-func (self *dohClient) admitRequest(ctx context.Context, primary bool, follower bool) bool {
+// request, which gives it back with releaseRequest and the same flags. waited,
+// when not nil, is set when the request could not be admitted at once.
+func (self *dohClient) admitRequest(ctx context.Context, primary bool, follower bool, waited *atomic.Bool) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	setWaited := func() {
+		if waited != nil {
+			waited.Store(true)
+		}
+	}
 	acquire := func(sem chan struct{}) bool {
 		if sem == nil {
 			return true
 		}
+		select {
+		case sem <- struct{}{}:
+			return true
+		default:
+		}
+		setWaited()
 		select {
 		case sem <- struct{}{}:
 			return true
@@ -3450,11 +3498,14 @@ func (self *dohClient) admitRequest(ctx context.Context, primary bool, follower 
 		release(primarySem)
 		return false
 	}
-	if !self.memoryTarget.Acquire(ctx, dohQueryReserveByteCount) {
-		release(self.httpSem)
-		release(followerSem)
-		release(primarySem)
-		return false
+	if !self.memoryTarget.TryReserve(dohQueryReserveByteCount) {
+		setWaited()
+		if !self.memoryTarget.Acquire(ctx, dohQueryReserveByteCount) {
+			release(self.httpSem)
+			release(followerSem)
+			release(primarySem)
+			return false
+		}
 	}
 	return true
 }
@@ -3540,7 +3591,7 @@ func (self *dohClient) queryResultPass(
 	waves := dohLaunchWaves(ordered, self.siblings)
 
 	queryCount := len(ordered) * len(names)
-	var launched atomic.Int64
+	fanOut := &dohFanOut{startTime: time.Now(), dohUrls: dohUrls, serverCount: len(ordered), requestCount: queryCount}
 	receiveResults := make(chan *dohQueryResult, queryCount)
 
 	// launchCtx additionally ends when an early server wins (stop), so a
@@ -3578,11 +3629,11 @@ func (self *dohClient) queryResultPass(
 				follower := !self.leadDohUrls[dohUrl]
 				for _, name := range names {
 					// launchCtx ends at stop or at the deadline
-					if !self.admitRequest(launchCtx, primary, follower) {
+					if !self.admitRequest(launchCtx, primary, follower, &fanOut.waited) {
 						return
 					}
 					stalls.launched(dohUrl)
-					launched.Add(1)
+					fanOut.launched.Add(1)
 					go HandleError(func() {
 						defer self.releaseRequest(primary, follower)
 						result, err := self.queryWireDetailed(queryCtx, dohUrl, recordType, name)
@@ -3599,6 +3650,10 @@ func (self *dohClient) queryResultPass(
 						// earlier server was slow or failed.
 						answered := 0 < len(result.AddrTtls) || 0 < len(result.Txts) || result.Miss
 						self.stats.record(dohUrl, answered)
+						// a request the fan-out ended says nothing about its server
+						if result.Responded || queryCtx.Err() == nil {
+							self.evidence.record(dohUrl, result.Responded)
+						}
 						if !answered && queryCtx.Err() == nil && dohRequestTimedOut(err) {
 							// a dial or handshake through a stalled exit: the next
 							// fan-outs take the other servers first
@@ -3635,7 +3690,7 @@ func (self *dohClient) queryResultPass(
 		case <-queryCtx.Done():
 			if errors.Is(queryCtx.Err(), context.DeadlineExceeded) {
 				// demoted before the caller can retry
-				stalls.record(self.stats)
+				stalls.record(self.stats, self.evidence)
 			}
 			miss := mergedResult.Miss && ctx.Err() == nil
 			missServer := ""
@@ -3651,7 +3706,7 @@ func (self *dohClient) queryResultPass(
 				Blocked:   miss && blockedMiss,
 				LoneMiss:  miss && len(missSources) == 1 && builtInMisses,
 				Responded: mergedResult.Responded,
-				Exhausted: dohExhausted(ctx, int(launched.Load()), queryCount, mergedResult.Responded),
+				Exhausted: self.exhausted(ctx, fanOut, mergedResult.Responded, true),
 				// our own cap ended an unanswered fan-out
 				Capped: capApplied && !miss && ctx.Err() == nil &&
 					len(mergedResult.AddrTtls) == 0 && len(mergedResult.Txts) == 0,
@@ -3709,7 +3764,7 @@ func (self *dohClient) queryResultPass(
 	}
 	mergedResult.Blocked = mergedResult.Miss && blockedMiss
 	mergedResult.LoneMiss = mergedResult.Miss && len(missSources) == 1 && builtInMisses
-	mergedResult.Exhausted = dohExhausted(ctx, int(launched.Load()), queryCount, mergedResult.Responded)
+	mergedResult.Exhausted = self.exhausted(ctx, fanOut, mergedResult.Responded, false)
 	return mergedResult
 }
 
@@ -3974,7 +4029,7 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 		responded bool
 		server    string
 	}
-	var launched atomic.Int64
+	fanOut := &dohFanOut{startTime: time.Now(), dohUrls: dohUrls, serverCount: len(ordered), requestCount: len(ordered)}
 	results := make(chan rawResult, len(ordered))
 
 	// A winner cancels both launch admission and every losing HTTP request.
@@ -4007,11 +4062,11 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 			for _, dohUrl := range wave {
 				follower := !self.leadDohUrls[dohUrl]
 				// launchCtx ends at stop or at the deadline
-				if !self.admitRequest(launchCtx, primary, follower) {
+				if !self.admitRequest(launchCtx, primary, follower, &fanOut.waited) {
 					return
 				}
 				stalls.launched(dohUrl)
-				launched.Add(1)
+				fanOut.launched.Add(1)
 
 				go HandleError(func() {
 					defer self.releaseRequest(primary, follower)
@@ -4023,6 +4078,10 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 						!(self.servers.guarded(dohUrl) && dnsResponseFiltered(data))
 					responded := err == nil && dnsResponseResponded(data)
 					self.stats.record(dohUrl, usable)
+					// see queryResult
+					if responded || queryCtx.Err() == nil {
+						self.evidence.record(dohUrl, responded)
+					}
 					if !usable && queryCtx.Err() == nil && dohRequestTimedOut(err) {
 						// a dial or handshake through a stalled exit (see queryResult)
 						self.stats.recordStall(dohUrl)
@@ -4042,13 +4101,13 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 		case <-queryCtx.Done():
 			if errors.Is(queryCtx.Err(), context.DeadlineExceeded) {
 				// demoted before the caller can retry
-				stalls.record(self.stats)
+				stalls.record(self.stats, self.evidence)
 			}
 			// our own cap ended the unanswered fan-out
 			return dohForwardResult{
 				capped:    capApplied && ctx.Err() == nil,
 				responded: responded,
-				exhausted: dohExhausted(ctx, int(launched.Load()), len(ordered), responded),
+				exhausted: self.exhausted(ctx, fanOut, responded, true),
 			}
 		case result := <-results:
 			stalls.completed(result.server)
@@ -4062,7 +4121,7 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 	}
 	return dohForwardResult{
 		responded: responded,
-		exhausted: dohExhausted(ctx, int(launched.Load()), len(ordered), responded),
+		exhausted: self.exhausted(ctx, fanOut, responded, false),
 	}
 }
 
@@ -4412,7 +4471,7 @@ func dohEndpointKey(dohUrl string) string {
 }
 
 // The DoH endpoints connect ships, by endpoint key (dohEndpointKey): the default
-// remote and local DoH lists and the regional bootstrap DoH presets of every
+// remote, local and backup DoH lists and the regional bootstrap DoH presets of every
 // country. The policy-filter guard (dohGuardedResult) applies to their
 // responses only, and the post quantum hold (DohSettings.PostQuantumRequired)
 // to their connections only. It exists so that filtering or censorship by URnetwork's own
@@ -4432,6 +4491,7 @@ var dohBuiltInEndpoints = sync.OnceValue(func() map[string]bool {
 	for _, dohUrl := range slices.Concat(
 		resolver.RemoteDohUrlsIpv4, resolver.RemoteDohUrlsIpv6,
 		resolver.LocalDohUrlsIpv4, resolver.LocalDohUrlsIpv6,
+		resolver.BackupDohServersIpv4, resolver.BackupDohServersIpv6,
 	) {
 		endpoints[dohEndpointKey(dohUrl)] = true
 	}
