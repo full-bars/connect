@@ -3240,7 +3240,14 @@ func dohUrlFamily(dohUrl string) int {
 // family badly then cannot stall a whole fan-out: ordered by score, two ipv6
 // servers often came first, and on a path that black-holes ipv6 the lookup
 // waited out its deadline. A lead server is never given up for it, and one
-// server keeps its place. maxServers zero or negative, or at least
+// server keeps its place.
+//
+// The lead servers never take every place of two or more: a server outside the
+// lead tier takes the last one, one that no stall demotes first. Named servers
+// that are all down would otherwise leave no server that answers, and no
+// failure on record for the others that would bring in the backups.
+//
+// maxServers zero or negative, or at least
 // len(ordered), launches every server.
 func (self *dohClient) fanOutServers(ordered []string, maxServers int) []string {
 	if maxServers <= 0 || len(ordered) <= maxServers {
@@ -3248,6 +3255,26 @@ func (self *dohClient) fanOutServers(ordered []string, maxServers int) []string 
 	}
 	selected := slices.Clone(ordered[:maxServers])
 	if maxServers < 2 {
+		return selected
+	}
+	now := time.Now()
+	if !slices.ContainsFunc(selected, func(dohUrl string) bool { return !self.leadDohUrls[dohUrl] }) {
+		other := ""
+		for _, dohUrl := range ordered[maxServers:] {
+			if self.leadDohUrls[dohUrl] {
+				continue
+			}
+			if !self.stats.stalled(dohUrl, now) {
+				other = dohUrl
+				break
+			}
+			if other == "" {
+				other = dohUrl
+			}
+		}
+		if other != "" {
+			selected[maxServers-1] = other
+		}
 		return selected
 	}
 	family := self.servers.family(selected[0])
@@ -3263,7 +3290,6 @@ func (self *dohClient) fanOutServers(ordered []string, maxServers int) []string 
 		sibling, ok := self.siblings[dohUrl]
 		return ok && slices.Contains(selected, sibling)
 	}
-	now := time.Now()
 	replacement := ""
 	for _, dohUrl := range ordered[maxServers:] {
 		otherFamily := self.servers.family(dohUrl)
@@ -3446,13 +3472,14 @@ func (self *dohClient) launchOrder(dohUrls []string) []string {
 // rather than in one goroutine per request. It takes nothing and returns
 // false when ctx ends first. A true return hands the admission to the
 // request, which gives it back with releaseRequest and the same flags. waited,
-// when not nil, is set when the request could not be admitted at once.
+// when not nil, is set when the request could not be admitted at once, except
+// for a wait on a memory target that others hold (dohServerEvidence).
 func (self *dohClient) admitRequest(ctx context.Context, primary bool, follower bool, waited *atomic.Bool) bool {
 	if ctx.Err() != nil {
 		return false
 	}
 	setWaited := func() {
-		if waited != nil {
+		if waited != nil && !self.evidence.behindForeignMemory() {
 			waited.Store(true)
 		}
 	}
@@ -3499,19 +3526,27 @@ func (self *dohClient) admitRequest(ctx context.Context, primary bool, follower 
 		return false
 	}
 	if !self.memoryTarget.TryReserve(dohQueryReserveByteCount) {
-		setWaited()
-		if !self.memoryTarget.Acquire(ctx, dohQueryReserveByteCount) {
+		// with a reservation of its own the cache waits on its own requests
+		if waited != nil && self.evidence.holdsMemory() {
+			waited.Store(true)
+		}
+		endWait := self.evidence.beginMemoryWait()
+		acquired := self.memoryTarget.Acquire(ctx, dohQueryReserveByteCount)
+		endWait()
+		if !acquired {
 			release(self.httpSem)
 			release(followerSem)
 			release(primarySem)
 			return false
 		}
 	}
+	self.evidence.addReservation(1)
 	return true
 }
 
 // Gives back an admission of admitRequest, with its flags.
 func (self *dohClient) releaseRequest(primary bool, follower bool) {
+	self.evidence.addReservation(-1)
 	self.memoryTarget.Release(dohQueryReserveByteCount)
 	if self.httpSem != nil {
 		<-self.httpSem

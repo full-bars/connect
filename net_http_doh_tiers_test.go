@@ -559,3 +559,111 @@ func TestDohBackupPairsAndIpv6Verdict(t *testing.T) {
 		}
 	})
 }
+
+// Named servers that are all down do not fill every place of a server cap: a
+// default server keeps one, so the lookups are still answered.
+func TestDohServerCapKeepsAPlaceBehindDeadNamedServers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		defer SetUserDnsServers(UserDnsServers())
+		named := []string{"https://192.0.2.1/dns-query", "https://192.0.2.2/dns-query"}
+		SetUserDnsServers(DnsServers{DohUrls: named})
+		primaries, backups := shippedDohTiers(4)
+		network := newDohTierTestNetwork(t, slices.Concat(primaries, backups), named)
+		settings := network.use(DefaultDohSettings())
+		settings.IpVersion = 4
+		settings.MaxServersPerQuery = 2
+		cache := NewDohCache(settings)
+		defer cache.Close()
+		for i := range 20 {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			if len(cache.Query(ctx, "A", fmt.Sprintf("n%d.example", i))) == 0 {
+				t.Errorf("lookup %d was not answered", i)
+			}
+			cancel()
+		}
+		asked := network.take()
+		for _, host := range dohTierTestHosts(t, backups) {
+			if slices.Contains(asked, host) {
+				t.Errorf("backup %s was asked while a default works", host)
+			}
+		}
+	})
+}
+
+// A lookup that asked nothing, because another user of the memory target holds
+// all of it, says nothing about the servers. The same holds for a lookup that
+// waits for the request slot of such a lookup.
+func TestDohForeignMemoryPressureIsNotAnOutage(t *testing.T) {
+	for _, lookups := range []int{1, 2} {
+		t.Run(fmt.Sprintf("%d lookups", lookups), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				primaries, backups := shippedDohTiers(4)
+				network := newDohTierTestNetwork(t, slices.Concat(primaries, backups), nil)
+				settings := network.use(DefaultDohSettings())
+				settings.IpVersion = 4
+				settings.MaxConcurrentHttpRequests = 1
+				target := NewMemoryTarget(dohQueryReserveByteCount)
+				settings.MemoryTarget = target
+				cache := NewDohCache(settings)
+				defer cache.Close()
+				if !target.TryReserve(dohQueryReserveByteCount) {
+					t.Fatal("could not fill the memory target")
+				}
+				done := make(chan struct{})
+				for i := range lookups {
+					go func() {
+						defer func() { done <- struct{}{} }()
+						ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+						defer cancel()
+						cache.Query(ctx, "A", fmt.Sprintf("m%d.example", i))
+					}()
+					synctest.Wait()
+				}
+				time.Sleep(settings.RequestTimeout + time.Second)
+				target.Release(dohQueryReserveByteCount)
+				for range lookups {
+					<-done
+				}
+				asked := network.take()
+				for _, host := range dohTierTestHosts(t, backups) {
+					if slices.Contains(asked, host) {
+						t.Errorf("backup %s was asked", host)
+					}
+				}
+				if cache.primaryState.downUntil.Load() != 0 {
+					t.Error("the default servers were marked down")
+				}
+			})
+		})
+	}
+}
+
+// A memory target held by the cache's own requests to silent servers still
+// counts: the lookup behind them reaches the backups.
+func TestDohOwnMemoryPressureStillReachesTheBackups(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		primaries, backups := shippedDohTiers(4)
+		network := newDohTierTestNetwork(t, backups, nil)
+		settings := network.use(DefaultDohSettings())
+		settings.IpVersion = 4
+		settings.DnsResolverSettings.RemoteDohUrlsIpv4 = primaries[:1]
+		settings.DnsResolverSettings.BackupDohServersIpv4 = backups[:1]
+		settings.MemoryTarget = NewMemoryTarget(dohQueryReserveByteCount)
+		cache := NewDohCache(settings)
+		defer cache.Close()
+		answered := make(chan bool, 2)
+		for i := range 2 {
+			go func() {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				answered <- 0 < len(cache.Query(ctx, "A", fmt.Sprintf("o%d.example", i)))
+			}()
+			synctest.Wait()
+		}
+		for range 2 {
+			if !<-answered {
+				t.Error("a lookup behind the silent server was not answered")
+			}
+		}
+	})
+}

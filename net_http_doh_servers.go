@@ -383,6 +383,40 @@ type dohServerEvidence struct {
 	stateLock   sync.Mutex
 	respondedAt map[string]time.Time
 	failedAt    map[string]time.Time
+
+	// the admitted requests, each holding a memory reservation, and the
+	// launchers blocked on the memory target
+	reservations  atomic.Int64
+	memoryWaiters atomic.Int64
+}
+
+func (self *dohServerEvidence) addReservation(count int64) {
+	if self != nil {
+		self.reservations.Add(count)
+	}
+}
+
+func (self *dohServerEvidence) holdsMemory() bool {
+	return self != nil && 0 < self.reservations.Load()
+}
+
+// beginMemoryWait counts a launcher blocked on the memory target until the
+// returned function is called.
+func (self *dohServerEvidence) beginMemoryWait() func() {
+	if self == nil {
+		return func() {}
+	}
+	self.memoryWaiters.Add(1)
+	return func() {
+		self.memoryWaiters.Add(-1)
+	}
+}
+
+// behindForeignMemory reports that a launcher is blocked on a memory target of
+// which this cache holds nothing. The wait, and a wait for the request slot of
+// that launcher, says nothing about the servers.
+func (self *dohServerEvidence) behindForeignMemory() bool {
+	return self != nil && 0 < self.memoryWaiters.Load() && !self.holdsMemory()
 }
 
 func newDohServerEvidence() *dohServerEvidence {
@@ -457,6 +491,9 @@ type dohFanOut struct {
 // exhausted reports that the servers of a fan-out that ended with no response
 // are down. Every one of them was asked, or requests that got no response held
 // the slots until the deadline.
+//
+// A wait on a memory target that others hold does not count: a lookup that
+// launched nothing behind it asked no server.
 //
 // A lookup that waited for a slot had less time, so it says nothing when one of
 // the servers responded to another lookup meanwhile. A fan-out that may ask only
