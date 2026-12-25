@@ -521,9 +521,10 @@ type DohSettings struct {
 	// RequestTimeout for them, as does every other name. Zero or negative
 	// leaves them the caller's whole deadline.
 	BootstrapPlainDnsReserve time.Duration
-	// How long a plain dns answer of the bootstrap fallback is held at most,
-	// so DoH is asked again soon; LocalExpiration bounds it too. Zero or
-	// negative holds it for LocalExpiration.
+	// How long a plain dns answer of the bootstrap fallback, or an answer of a
+	// backup DoH server, is held at most, so the default servers are asked
+	// again soon; LocalExpiration bounds it too. Zero or negative holds it for
+	// LocalExpiration.
 	BootstrapPlainDnsExpiration time.Duration
 	// DohServerResolvedCallback, when set, is called after a doh server name
 	// (the hostname of a remote doh url) resolves, with the resolved
@@ -2034,9 +2035,10 @@ func (self *DohCache) staleForward(qType dnsmessage.Type, domain string, now tim
 // least ttl (floored by MinCacheTtl) and then stale-usable within
 // dohStaleServeBound; NXDOMAIN or NODATA as a miss, for LoneMissExpiration when
 // the one server that answered is a built-in endpoint and MissExpiration
-// otherwise. A response over CacheMaxResponseBytes, or one that does not
-// parse, is not kept.
-func (self *DohCache) storeForward(qType dnsmessage.Type, domain string, response []byte, server string, now time.Time) {
+// otherwise. A response of a backup server is kept for fallbackExpiration at
+// most. A response over CacheMaxResponseBytes, or one that does not parse, is
+// not kept.
+func (self *DohCache) storeForward(qType dnsmessage.Type, domain string, response []byte, server string, fromBackup bool, now time.Time) {
 	if !dohRawCacheable(qType) || self.settings.CacheMaxResponseBytes < len(response) {
 		return
 	}
@@ -2047,6 +2049,9 @@ func (self *DohCache) storeForward(qType dnsmessage.Type, domain string, respons
 	r := &DohResult{
 		Time:     now,
 		Response: slices.Clone(response),
+	}
+	if fromBackup {
+		r.HardExpiration = now.Add(self.settings.fallbackExpiration())
 	}
 	if !positive {
 		r.Miss = true
@@ -2253,7 +2258,7 @@ func (self *DohCache) forward(ctx context.Context, qType dnsmessage.Type, domain
 			domain,
 		)
 		if remote.usable {
-			self.storeForward(qType, domain, remote.response, remote.server, now)
+			self.storeForward(qType, domain, remote.response, remote.server, remote.fromBackup, now)
 			return remote
 		}
 		capped = remote.capped
@@ -2267,7 +2272,7 @@ func (self *DohCache) forward(ctx context.Context, qType dnsmessage.Type, domain
 			domain,
 		)
 		if local.usable {
-			self.storeForward(qType, domain, local.response, local.server, now)
+			self.storeForward(qType, domain, local.response, local.server, false, now)
 			return local
 		}
 		capped = capped || local.capped
@@ -2299,7 +2304,9 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 	// the DoH url whose response the resolution took (dohLookupResult.server)
 	server := ""
 	minCacheTtl := self.settings.MinCacheTtl
-	var bootstrapHardExpiration time.Time
+	// set for an answer that only a fallback gave: a backup DoH server or the
+	// bootstrap plain dns
+	var hardExpiration time.Time
 	// whether a DoH path was asked and whether one responded, for the plain
 	// DNS fallback warning
 	dohRequested := false
@@ -2347,6 +2354,16 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 
 		for addr, ttlSeconds := range queryResult.AddrTtls {
 			addrExpirations[addr] = now.Add(max(time.Duration(ttlSeconds)*time.Second, minCacheTtl))
+		}
+		if queryResult.FromBackup && (0 < len(addrExpirations) || queryResult.Miss) {
+			// a network can forge the answers of some backups, so the default
+			// servers are asked again soon whatever the ttl says
+			hardExpiration = now.Add(self.settings.fallbackExpiration())
+			for addr, expireTime := range addrExpirations {
+				if hardExpiration.Before(expireTime) {
+					addrExpirations[addr] = hardExpiration
+				}
+			}
 		}
 		if 0 < len(queryResult.AddrTtls) && queryResult.Route != nil && self.settings.DohResultCallback != nil {
 			addrs := make([]netip.Addr, 0, len(queryResult.AddrTtls))
@@ -2467,14 +2484,11 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 		resolvedIps, err := self.bootstrapLookupIP(ctx, lookupNetwork, normalizeInternalDohName(q.Domain))
 		self.settings.MemoryTarget.Release(dnsLookupReserveByteCount)
 		if err == nil {
-			bootstrapExpiration := self.settings.LocalExpiration
-			if 0 < self.settings.BootstrapPlainDnsExpiration {
-				bootstrapExpiration = min(bootstrapExpiration, self.settings.BootstrapPlainDnsExpiration)
-			}
+			bootstrapExpiration := self.settings.fallbackExpiration()
 			for _, ip := range resolvedIps {
 				if addr, ok := netIPAddr(ip); ok {
 					addrExpirations[addr] = now.Add(bootstrapExpiration)
-					bootstrapHardExpiration = now.Add(bootstrapExpiration)
+					hardExpiration = now.Add(bootstrapExpiration)
 				}
 			}
 			if 0 < len(addrExpirations) {
@@ -2510,7 +2524,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 			AddrExpirations: addrExpirations,
 			Miss:            cacheMiss && len(addrExpirations) == 0,
 			Blocked:         blocked,
-			HardExpiration:  bootstrapHardExpiration,
+			HardExpiration:  hardExpiration,
 		}
 		if r.Miss && loneMiss {
 			r.MissExpiration = self.settings.LoneMissExpiration
@@ -2718,6 +2732,15 @@ func dohUrlsFor(ipv4 []string, ipv6 []string, ipVersion int) []string {
 		// both families, operator-paired (see dualStackList)
 		return dualStackList(ipv4, ipv6, knownDohUrlPairs)
 	}
+}
+
+// How long an answer that only a fallback gave is held at most: that of a backup
+// DoH server or of the bootstrap plain dns (BootstrapPlainDnsExpiration).
+func (self *DohSettings) fallbackExpiration() time.Duration {
+	if 0 < self.BootstrapPlainDnsExpiration {
+		return min(self.LocalExpiration, self.BootstrapPlainDnsExpiration)
+	}
+	return self.LocalExpiration
 }
 
 // Whether the remote path cannot carry ipv6 now (DohSettings.RemoteIpv6Unroutable).
@@ -2956,6 +2979,8 @@ type dohQueryResult struct {
 	Responded bool
 	// Exhausted is set when every server was asked and none responded.
 	Exhausted bool
+	// FromBackup is set when the result is the backup servers'.
+	FromBackup bool
 	// A policy-filtered response (see parseDohWire). For a built-in endpoint
 	// the guard (dohGuardedResult) makes it empty with no Miss, so it counts
 	// as that endpoint failing; any other endpoint's response keeps its
@@ -4026,6 +4051,8 @@ type dohForwardResult struct {
 	responded bool
 	// Exhausted is set when every server was asked and none responded.
 	exhausted bool
+	// fromBackup is set when the result is the backup servers'.
+	fromBackup bool
 }
 
 // forwardRaw resolves qType for domain across dohUrls (lead servers, then best
@@ -5020,7 +5047,8 @@ func NewDohKey(recordType string, domain string) DohKey {
 }
 
 type DohResult struct {
-	// HardExpiration caps serving bootstrap fallback answers, including stale answers.
+	// HardExpiration caps serving the answers of a fallback, a backup DoH server
+	// or the bootstrap plain dns, including stale answers.
 	HardExpiration  time.Time
 	Time            time.Time
 	AddrExpirations map[netip.Addr]time.Time
