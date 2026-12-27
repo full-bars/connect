@@ -114,7 +114,17 @@ func dialProviderNatDestination(policy *providerNatDialPolicy, settings *Connect
 			ctx = context.WithValue(ctx, providerNatDialKey{}, guard)
 		}
 	}
-	return settings.DialContext(ctx, network, address)
+	return settings.DialContext(context.WithValue(ctx, providerNatClientKey{}, true), network, address)
+}
+
+// providerNatClientKey marks a dial made for a client's flow, as opposed to one
+// of the provider's own.
+type providerNatClientKey struct{}
+
+// isProviderNatClientDial reports whether ctx carries a client flow's dial.
+func isProviderNatClientDial(ctx context.Context) bool {
+	marked, _ := ctx.Value(providerNatClientKey{}).(bool)
+	return marked
 }
 
 // Carries the destination policy to the final numeric socket on a direct dial.
