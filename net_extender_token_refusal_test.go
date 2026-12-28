@@ -361,6 +361,44 @@ func TestExtenderPingReporterStopsWhileItsTokenIsRefused(t *testing.T) {
 	}
 }
 
+// The camouflage report is neither retried nor made again while its token is refused,
+// and what was counted meanwhile goes out under the next one.
+func TestExtenderCamouflageReporterStopsWhileItsTokenIsRefused(t *testing.T) {
+	harness := newTestCamouflageReportHarness(t, nil)
+	wait := harness.enable()
+	count := func() {
+		harness.addCounts(func(counters *ExtenderTcpCamouflageClientStats) {
+			counters.RefusedCount += 1
+		})
+	}
+	count()
+	harness.postAfter(wait, "the report").fail(
+		&HttpStatusError{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized"})
+	for i := range 3 {
+		wait := harness.requireParked("refused")
+		if wait != 6*time.Hour {
+			t.Fatalf("wait %d = %s", i, wait)
+		}
+		count()
+		if i == 2 {
+			harness.setByJwt(testSignedInJwt)
+		}
+		harness.fireAfter(wait)
+	}
+	post := harness.requirePost("the report under the new token")
+	if post.byJwt != testSignedInJwt {
+		t.Fatalf("posted with %q", post.byJwt)
+	}
+	if client := post.args(t).Client; client == nil || client.Refused != 3 {
+		t.Fatalf("client counts = %+v, expected the three counted meanwhile", client)
+	}
+	post.answer(ExtenderCamouflageReportAccepted)
+	harness.requireParked("delivered")
+	if stats := harness.reporter.Stats(); stats.AttemptCount != 2 || stats.RefusedCount != 1 || stats.DeliveredCount != 1 {
+		t.Fatalf("stats = %+v", stats)
+	}
+}
+
 func TestExtenderTokenRefusal(t *testing.T) {
 	refused := &HttpStatusError{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized"}
 	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)

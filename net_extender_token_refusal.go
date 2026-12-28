@@ -10,7 +10,8 @@ import (
 // they post with (EXTENDER.md G3).
 //
 // An extender posts to the operator under its client's token from several loops:
-// the activation and the ping reports. When its network removes the client, every one of
+// the activation, the ping reports, the camouflage report, and the measurement
+// certificate and reports. When its network removes the client, every one of
 // those posts is answered 401, and no wait changes that: a removed client does not
 // come back, its host signs in again as a new client, with a new token. A loop that
 // retries on its own backoff therefore posts for as long as the process runs, and
