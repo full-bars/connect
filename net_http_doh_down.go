@@ -178,6 +178,21 @@ func askWhileDown[R any](
 	}
 	staged := *settings
 	staged.DohServerStagger = stagger
+	// one reservation for the lookup: the stages overlap, and each reserving
+	// would leave a small budget's later stages waiting for the first. The
+	// reservation is released on return so a detached probe does not block the
+	// next lookup on a one-query budget.
+	stageClient := client
+	if client != nil && client.memoryTarget != nil {
+		if !client.memoryTarget.Acquire(ctx, dohQueryReserveByteCount) {
+			family.end(false, false)
+			return dohStageReply[R]{}
+		}
+		defer client.memoryTarget.Release(dohQueryReserveByteCount)
+		copied := *client
+		copied.memoryTarget = nil
+		stageClient = &copied
+	}
 	// a group of servers holds its miss until all of them finish, so the cap
 	// starts when the first one arrives
 	missSeen := make(chan struct{}, 1)
@@ -221,7 +236,7 @@ func askWhileDown[R any](
 		return reply
 	}
 	start := func(runCtx context.Context, dohUrls []string) chan dohStageReply[R] {
-		return startWith(runCtx, client, stageSettings, dohUrls, ask)
+		return startWith(runCtx, stageClient, stageSettings, dohUrls, ask)
 	}
 
 	firstSettings := stageSettings
@@ -230,7 +245,7 @@ func askWhileDown[R any](
 		noStagger.DohServerStagger = 0
 		firstSettings = &noStagger
 	}
-	firstC := startWith(firstCtx, client, firstSettings, first, ask)
+	firstC := startWith(firstCtx, stageClient, firstSettings, first, ask)
 	var backupC, restC chan dohStageReply[R]
 	backupStarted, restStarted := false, false
 	backupTimer := time.NewTimer(stagger*time.Duration(len(named)) + head)
@@ -274,7 +289,7 @@ func askWhileDown[R any](
 				}
 				if useOther {
 					if others := family.otherDohUrls(settings, primaries); 0 < len(others) && backupCtx.Err() == nil {
-						otherReply := askOther(backupCtx, client, runSettings, others)
+						otherReply := askOther(backupCtx, stageClient, runSettings, others)
 						if !otherReply.exhausted {
 							reply <- otherReply
 							return
@@ -287,7 +302,7 @@ func askWhileDown[R any](
 				reply <- dohStageReply[R]{}
 				return
 			}
-			backupReply := ask(backupCtx, client.backupClient(), runSettings, backups)
+			backupReply := ask(backupCtx, stageClient.backupClient(), runSettings, backups)
 			backupReply.fromBackup = true
 			reply <- backupReply
 		})
@@ -387,10 +402,9 @@ wait:
 					return end(reply)
 				}
 				backupSaid = &reply
-				if reply.miss {
-					startMissCap()
-				}
+				startMissCap()
 				restTimer = nil
+				startRest()
 			} else {
 				startRest()
 			}

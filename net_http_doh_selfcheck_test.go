@@ -2,16 +2,20 @@ package connect
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
 )
 
-func dohSelfcheckAddrs(settings *DohSettings, scripts map[string]dohScript, servers []string, name string) []string {
+func dohSelfcheckAddrs(settings *DohSettings, scripts map[string]dohScript, servers []string, recordType string, name string) []string {
 	urls := make([]string, 0, len(servers))
 	for _, host := range servers {
 		urls = append(urls, "https://"+host+"/dns-query")
@@ -23,7 +27,7 @@ func dohSelfcheckAddrs(settings *DohSettings, scripts map[string]dohScript, serv
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	c := newOneShotDohClient(settings, dohScriptClient(scripts), nil, dohPathUnknown, nil)
-	result := c.queryResult(ctx, urls, "A", settings, name)
+	result := c.queryResult(ctx, urls, recordType, settings, name)
 	addrs := []string{}
 	for addr := range result.AddrTtls {
 		addrs = append(addrs, addr.String())
@@ -47,13 +51,17 @@ func TestDohPlatformNameRejectsImpossibleAnswers(t *testing.T) {
 	for _, name := range []string{"api.bringyour.com", "extender.ur.network", "API.BringYour.com", "bringyour.com"} {
 		for _, bad := range impossible {
 			synctest.Test(t, func(t *testing.T) {
+				recordType, honest := "A", "192.0.2.1"
+				if netip.MustParseAddr(bad).Is6() {
+					recordType, honest = "AAAA", "2001:db8::1"
+				}
 				scripts := map[string]dohScript{
 					"liar.test":   {say: bad},
-					"honest.test": {say: "192.0.2.1"},
+					"honest.test": {say: honest},
 				}
-				got := dohSelfcheckAddrs(DefaultDohSettings(), scripts, []string{"liar.test", "honest.test"}, name)
-				if !slices.Equal(got, []string{"192.0.2.1"}) {
-					t.Errorf("%s answered %s: got %v, want the other server's answer", name, bad, got)
+				got := dohSelfcheckAddrs(DefaultDohSettings(), scripts, []string{"liar.test", "honest.test"}, recordType, name)
+				if !slices.Equal(got, []string{honest}) {
+					t.Errorf("%s answered %s: got %v, want the other server's answer %s", name, bad, got, honest)
 				}
 			})
 		}
@@ -62,11 +70,16 @@ func TestDohPlatformNameRejectsImpossibleAnswers(t *testing.T) {
 
 func TestDohPlatformNameKeepsUsableAnswers(t *testing.T) {
 	// NAT64 (64:ff9b::/96) and the IPv4 fake-ip range (198.18.0.0/15) are kept
-	for _, good := range []string{"192.0.2.1", "198.18.0.1", "100.64.0.1"} {
+	for _, good := range []string{"192.0.2.1", "64:ff9b::c000:201", "198.18.0.1", "100.64.0.1", "2001:db8::1"} {
 		synctest.Test(t, func(t *testing.T) {
-			scripts := map[string]dohScript{"one.test": {say: good}}
-			got := dohSelfcheckAddrs(DefaultDohSettings(), scripts, []string{"one.test"}, "api.bringyour.com")
-			want := netip.MustParseAddr(good).String()
+			addr := netip.MustParseAddr(good)
+			recordType, mixed := "A", good+",10.0.0.1"
+			if addr.Is6() {
+				recordType, mixed = "AAAA", good+",fd00::1"
+			}
+			scripts := map[string]dohScript{"one.test": {say: mixed}}
+			got := dohSelfcheckAddrs(DefaultDohSettings(), scripts, []string{"one.test"}, recordType, "api.bringyour.com")
+			want := addr.String()
 			if !slices.Equal(got, []string{want}) {
 				t.Errorf("got %v, want %s alone", got, want)
 			}
@@ -88,7 +101,7 @@ func TestDohOtherNamesKeepPrivateAnswers(t *testing.T) {
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			scripts := map[string]dohScript{"one.test": {say: "10.0.0.1"}}
-			got := dohSelfcheckAddrs(test.settings, scripts, []string{"one.test"}, test.name)
+			got := dohSelfcheckAddrs(test.settings, scripts, []string{"one.test"}, "A", test.name)
 			if !slices.Equal(got, []string{"10.0.0.1"}) {
 				t.Errorf("%s: got %v, want the private answer", test.name, got)
 			}
@@ -222,6 +235,120 @@ func TestDohLastResortIsNotServedStale(t *testing.T) {
 		addrs, _, _ := dohScriptQuery(cache, 15*time.Second, "A", dohPlatformTestName)
 		if len(addrs) != 0 {
 			t.Errorf("got %v, private address was served stale", addrs)
+		}
+	})
+}
+
+// In-memory plain DNS resolver that answers every A/AAAA query with addr.
+// net.Pipe returns a stream net.Conn (not a net.PacketConn), so Go's pure-Go
+// net.Resolver always uses 2-byte TCP length framing on it.
+func dohPlainTestResolver(answer string) *net.Resolver {
+	addr := netip.MustParseAddr(answer)
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, _ string, _ string) (net.Conn, error) {
+			clientConn, serverConn := net.Pipe()
+			go func() {
+				defer serverConn.Close()
+				var lenBuf [2]byte
+				if _, err := io.ReadFull(serverConn, lenBuf[:]); err != nil {
+					return
+				}
+				wire := make([]byte, binary.BigEndian.Uint16(lenBuf[:]))
+				if _, err := io.ReadFull(serverConn, wire); err != nil {
+					return
+				}
+				var msg dnsmessage.Message
+				if err := msg.Unpack(wire); err != nil || len(msg.Questions) == 0 {
+					return
+				}
+				q := msg.Questions[0]
+				msg.Header.Response = true
+				header := dnsmessage.ResourceHeader{Name: q.Name, Type: q.Type, Class: dnsmessage.ClassINET, TTL: 60}
+				if q.Type == dnsmessage.TypeA && addr.Is4() {
+					msg.Answers = []dnsmessage.Resource{{Header: header, Body: &dnsmessage.AResource{A: addr.As4()}}}
+				} else if q.Type == dnsmessage.TypeAAAA && addr.Is6() {
+					msg.Answers = []dnsmessage.Resource{{Header: header, Body: &dnsmessage.AAAAResource{AAAA: addr.As16()}}}
+				}
+				out, err := msg.Pack()
+				if err != nil {
+					return
+				}
+				binary.BigEndian.PutUint16(lenBuf[:], uint16(len(out)))
+				_, _ = serverConn.Write(lenBuf[:])
+				_, _ = serverConn.Write(out)
+			}()
+			return clientConn, nil
+		},
+	}
+}
+
+// A private address from a plain DNS server named with dns-servers is trusted
+// directly, with full LocalExpiration and without asking the system resolver.
+// Impossible addresses are still dropped, and unnamed plain servers still keep
+// private answers as a brief last resort.
+func TestDohNamedPlainServerPrivateAnswerIsTrusted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		prev := UserDnsServers()
+		defer SetUserDnsServers(prev)
+		SetUserDnsServers(DnsServers{PlainIpv4: []string{"10.0.0.53"}})
+
+		settings := dohDownSettings()
+		settings.DnsResolverSettings.EnableRemoteDoh = false
+		settings.DnsResolverSettings.EnableRemoteDns = true
+		settings.BootstrapPlainDnsDomains = []string{"bringyour.com"}
+		cache := NewDohCache(settings)
+		defer cache.Close()
+		cache.remoteResolver = dohPlainTestResolver("10.0.0.1")
+		bootstrapAsked := false
+		cache.bootstrapLookupIP = func(context.Context, string, string) ([]net.IP, error) {
+			bootstrapAsked = true
+			return []net.IP{net.ParseIP("192.0.2.1")}, nil
+		}
+
+		addrs, authoritative, _ := dohScriptQuery(cache, 15*time.Second, "A", dohPlatformTestName)
+		if !authoritative || !slices.Equal(addrs, []netip.Addr{netip.MustParseAddr("10.0.0.1")}) {
+			t.Fatalf("got %v authoritative=%t, want trusted private answer 10.0.0.1", addrs, authoritative)
+		}
+		if bootstrapAsked {
+			t.Error("system resolver was asked despite a trusted named plain DNS answer")
+		}
+		// Kept for LocalExpiration (not demoted to the 30s last-resort TTL).
+		time.Sleep(cache.settings.MinCacheTtl + time.Second)
+		cache.remoteResolver = dohPlainTestResolver("192.0.2.9")
+		addrs, _, _ = dohScriptQuery(cache, 15*time.Second, "A", dohPlatformTestName)
+		if !slices.Equal(addrs, []netip.Addr{netip.MustParseAddr("10.0.0.1")}) {
+			t.Errorf("after MinCacheTtl: got %v, named plain answer was demoted to brief last-resort TTL", addrs)
+		}
+
+		// Impossible addresses are still dropped even from a named plain server.
+		cache.remoteResolver = dohPlainTestResolver("0.0.0.0")
+		addrs, _, _ = dohScriptQuery(cache, 15*time.Second, "A", "api2.bringyour.com")
+		if !slices.Equal(addrs, []netip.Addr{netip.MustParseAddr("192.0.2.1")}) {
+			t.Errorf("named plain 0.0.0.0: got %v, want fallback 192.0.2.1", addrs)
+		}
+
+		// Without dns-servers, a plain private answer is still demoted to last resort.
+		SetUserDnsServers(DnsServers{})
+		cache.remoteResolver = dohPlainTestResolver("10.0.0.1")
+		addrs, _, _ = dohScriptQuery(cache, 15*time.Second, "A", "api3.bringyour.com")
+		if !slices.Equal(addrs, []netip.Addr{netip.MustParseAddr("192.0.2.1")}) {
+			t.Errorf("unnamed plain 10.0.0.1: got %v, want public fallback 192.0.2.1", addrs)
+		}
+
+		// A plain-DNS last resort when DoH did not respond must not reset the
+		// plain-fallback streak (no duplicate recordDohResponse call).
+		prevStreak := dohPlainFallbackStreak.Swap(2)
+		defer dohPlainFallbackStreak.Store(prevStreak)
+		cache.bootstrapLookupIP = func(context.Context, string, string) ([]net.IP, error) {
+			return nil, errors.New("no system resolver")
+		}
+		addrs, _, _ = dohScriptQuery(cache, 15*time.Second, "A", "api4.bringyour.com")
+		if !slices.Equal(addrs, []netip.Addr{netip.MustParseAddr("10.0.0.1")}) {
+			t.Errorf("plain last resort: got %v, want 10.0.0.1", addrs)
+		}
+		if got := dohPlainFallbackStreak.Load(); got != 2 {
+			t.Errorf("plain last resort changed dohPlainFallbackStreak to %d, want 2", got)
 		}
 	})
 }

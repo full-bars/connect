@@ -2488,7 +2488,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 		resolvedIps, err := self.remoteResolver.LookupIP(resolverCtx, lookupNetwork, q.Domain)
 		self.settings.MemoryTarget.Release(dnsLookupReserveByteCount)
 		if err == nil {
-			publicAddrs, privateAddrs := checkPlainPlatformIps(viewSettings, q.Domain, resolvedIps)
+			publicAddrs, privateAddrs := checkPlainPlatformIps(viewSettings, q.Domain, resolvedIps, viewSettings.namedPlainDns)
 			for _, addr := range publicAddrs {
 				addrExpirations[addr] = now.Add(self.settings.LocalExpiration)
 			}
@@ -2519,7 +2519,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 		resolvedIps, err := self.localResolver.LookupIP(resolverCtx, lookupNetwork, q.Domain)
 		self.settings.MemoryTarget.Release(dnsLookupReserveByteCount)
 		if err == nil {
-			publicAddrs, privateAddrs := checkPlainPlatformIps(viewSettings, q.Domain, resolvedIps)
+			publicAddrs, privateAddrs := checkPlainPlatformIps(viewSettings, q.Domain, resolvedIps, viewSettings.namedPlainDns)
 			for _, addr := range publicAddrs {
 				addrExpirations[addr] = now.Add(self.settings.LocalExpiration)
 			}
@@ -2559,7 +2559,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 		resolvedIps, err := self.bootstrapLookupIP(plainCtx, lookupNetwork, normalizeInternalDohName(q.Domain))
 		self.settings.MemoryTarget.Release(dnsLookupReserveByteCount)
 		if err == nil {
-			publicAddrs, privateAddrs := checkPlainPlatformIps(viewSettings, q.Domain, resolvedIps)
+			publicAddrs, privateAddrs := checkPlainPlatformIps(viewSettings, q.Domain, resolvedIps, false)
 			bootstrapExpiration := self.settings.fallbackExpiration()
 			for _, addr := range publicAddrs {
 				addrExpirations[addr] = now.Add(bootstrapExpiration)
@@ -2588,7 +2588,6 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 				addrExpirations[addr] = now.Add(minCacheTtl)
 			}
 			capHardExpiration(now.Add(minCacheTtl))
-			recordDohResponse()
 		}
 	}
 

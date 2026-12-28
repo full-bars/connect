@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -67,12 +68,14 @@ func dohScriptClient(scripts map[string]dohScript) *http.Client {
 			message.Header.RCode = dnsmessage.RCodeServerFailure
 		case "empty":
 		default:
-			addr := netip.MustParseAddr(script.say)
-			header := dnsmessage.ResourceHeader{Name: question.Name, Type: question.Type, Class: dnsmessage.ClassINET, TTL: 60}
-			if question.Type == dnsmessage.TypeA && addr.Is4() {
-				message.Answers = []dnsmessage.Resource{{Header: header, Body: &dnsmessage.AResource{A: addr.As4()}}}
-			} else if question.Type == dnsmessage.TypeAAAA && addr.Is6() {
-				message.Answers = []dnsmessage.Resource{{Header: header, Body: &dnsmessage.AAAAResource{AAAA: addr.As16()}}}
+			for _, part := range strings.Split(script.say, ",") {
+				addr := netip.MustParseAddr(strings.TrimSpace(part))
+				header := dnsmessage.ResourceHeader{Name: question.Name, Type: question.Type, Class: dnsmessage.ClassINET, TTL: 60}
+				if question.Type == dnsmessage.TypeA && addr.Is4() {
+					message.Answers = append(message.Answers, dnsmessage.Resource{Header: header, Body: &dnsmessage.AResource{A: addr.As4()}})
+				} else if question.Type == dnsmessage.TypeAAAA && addr.Is6() {
+					message.Answers = append(message.Answers, dnsmessage.Resource{Header: header, Body: &dnsmessage.AAAAResource{AAAA: addr.As16()}})
+				}
 			}
 		}
 		out, err := message.Pack()
@@ -191,6 +194,49 @@ func TestDohDownServfailAfterHeldBackupMissWaitsForRest(t *testing.T) {
 	})
 }
 
+// A backup reply with no answer (SERVFAIL or NXDOMAIN) while defaults are
+// marked down still asks the remaining defaults, and a silent probe with a
+// backup SERVFAIL is bounded by the miss cap instead of waiting for the full
+// request timeout.
+func TestDohDownBackupNoAnswerAsksRemainingDefaults(t *testing.T) {
+	for _, probe := range []struct {
+		name   string
+		script dohScript
+	}{
+		{"probe fail", dohScript{say: "fail"}},
+		{"probe silent", dohScript{}},
+	} {
+		for _, backup := range []string{"servfail", "nxdomain"} {
+			scripts := dohScripts(dohScript{say: "192.0.2.1"}, dohScript{say: backup})
+			scripts["d1"] = probe.script
+			dohScriptTest(t, true, scripts, func(t *testing.T, cache *DohCache) {
+				addrs, _, took := dohScriptQuery(cache, 15*time.Second, "A", "name.example.com")
+				if !slices.Equal(addrs, []netip.Addr{netip.MustParseAddr("192.0.2.1")}) {
+					t.Errorf("%s + backup %s query: got %v after %s, want remaining defaults' answer", probe.name, backup, addrs, took)
+				}
+			})
+			dohScriptTest(t, true, scripts, func(t *testing.T, cache *DohCache) {
+				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+				defer cancel()
+				response, ok := cache.Forward(ctx, dnsmessage.TypeA, "name.example.com")
+				if !ok || len(parseDohWire(response, dnsmessage.TypeA).AddrTtls) != 1 {
+					t.Errorf("%s + backup %s forward: ok=%t, want remaining defaults' answer", probe.name, backup, ok)
+				}
+			})
+		}
+	}
+	// When the probe is silent, backups return SERVFAIL, and the remaining
+	// defaults fail, the lookup ends at the cap instead of waiting 15s.
+	scripts := dohScripts(dohScript{say: "fail"}, dohScript{say: "servfail"})
+	scripts["d1"] = dohScript{}
+	dohScriptTest(t, true, scripts, func(t *testing.T, cache *DohCache) {
+		addrs, authoritative, took := dohScriptQuery(cache, 15*time.Second, "A", "name.example.com")
+		if len(addrs) != 0 || authoritative || took > dohMissHoldCap+3*time.Second {
+			t.Errorf("silent probe + backup servfail: got %v authoritative=%t after %s, want bounded failure", addrs, authoritative, took)
+		}
+	})
+}
+
 func dohNegativeTtl(t *testing.T, response []byte) time.Duration {
 	var message dnsmessage.Message
 	if err := message.Unpack(response); err != nil {
@@ -274,6 +320,48 @@ func TestDohDownHeldMissAtReserveDeadlineIsBrief(t *testing.T) {
 	})
 }
 
+// A lookup shorter than the cap ends at its deadline, and nothing is cached.
+func TestDohDownHeldMissEndsAtTheDeadline(t *testing.T) {
+	scripts := dohScripts(dohScript{}, dohScript{say: "nxdomain"})
+	dohScriptTest(t, true, scripts, func(t *testing.T, cache *DohCache) {
+		addrs, authoritative, took := dohScriptQuery(cache, 2*time.Second, "A", "name.example.com")
+		if len(addrs) != 0 || !authoritative || took != 2*time.Second {
+			t.Errorf("got %v authoritative=%t after %s, want the miss at the deadline", addrs, authoritative, took)
+		}
+		if dohCached(cache, "A", "name.example.com") {
+			t.Error("cached")
+		}
+	})
+}
+
+// A public address that arrives before the cap ends still wins.
+func TestDohDownPublicAnswerWithinTheCapWins(t *testing.T) {
+	scripts := dohScripts(dohScript{}, dohScript{say: "nxdomain"})
+	scripts["d1"] = dohScript{after: dohMissHoldCap, say: "192.0.2.1"}
+	dohScriptTest(t, true, scripts, func(t *testing.T, cache *DohCache) {
+		addrs, _, took := dohScriptQuery(cache, 15*time.Second, "A", "name.example.com")
+		if !slices.Equal(addrs, []netip.Addr{netip.MustParseAddr("192.0.2.1")}) {
+			t.Errorf("got %v after %s", addrs, took)
+		}
+	})
+}
+
+// A miss with no earlier stage left ends at once.
+func TestDohDownMissEndsAtOnceAfterEarlierStages(t *testing.T) {
+	scripts := dohScripts(dohScript{say: "fail"}, dohScript{say: "nxdomain"})
+	dohScriptTest(t, true, scripts, func(t *testing.T, cache *DohCache) {
+		_, authoritative, took := dohScriptQuery(cache, 15*time.Second, "A", "name.example.com")
+		if !authoritative || took != 3*cache.settings.DohServerStagger {
+			t.Errorf("authoritative=%t after %s", authoritative, took)
+		}
+		// no cap ended this one, so it keeps the fallback lifetime (60s)
+		time.Sleep(cache.settings.MinCacheTtl + time.Second)
+		if _, authoritative, took = dohScriptQuery(cache, 15*time.Second, "A", "name.example.com"); !authoritative || took != 0 {
+			t.Errorf("not cached: authoritative=%t after %s", authoritative, took)
+		}
+	})
+}
+
 const dohPlatformTestName = "api.bringyour.com"
 
 var dohPrivateTestAddrs = map[string]string{"A": "10.0.0.1", "AAAA": "fd00::1"}
@@ -286,6 +374,8 @@ func TestDohPlatformNamePrivateAnswerIsTheLastResort(t *testing.T) {
 		nxdomain := dohScript{after: 10 * time.Millisecond, say: "nxdomain"}
 		oneDefault := dohScripts(nxdomain, nxdomain)
 		oneDefault["d3"] = answer
+		oneBackup := dohScripts(dohScript{}, dohScript{})
+		oneBackup["b2"] = answer
 		for _, test := range []struct {
 			name    string
 			scripts map[string]dohScript
@@ -295,8 +385,12 @@ func TestDohPlatformNamePrivateAnswerIsTheLastResort(t *testing.T) {
 			{"defaults only", dohScripts(answer, nxdomain), time.Second},
 			{"one default, others say no", oneDefault, 3 * time.Second},
 			{"defaults, silent backups", dohScripts(answer, dohScript{}), 2 * time.Second},
+			{"one backup, others silent", oneBackup, 6 * time.Second},
 		} {
 			for _, down := range []bool{false, true} {
+				if !down && test.name == "one backup, others silent" {
+					continue
+				}
 				dohScriptTest(t, down, test.scripts, func(t *testing.T, cache *DohCache) {
 					addrs, authoritative, took := dohScriptQuery(cache, 15*time.Second, recordType, dohPlatformTestName)
 					if !slices.Equal(addrs, []netip.Addr{netip.MustParseAddr(private)}) || !authoritative || test.limit < took {
@@ -342,6 +436,50 @@ func TestDohPlatformNameStalePublicBeatsPrivate(t *testing.T) {
 		addrs, _, _ := dohScriptQuery(cache, 15*time.Second, "A", dohPlatformTestName)
 		if !slices.Equal(addrs, []netip.Addr{netip.MustParseAddr("192.0.2.1")}) {
 			t.Errorf("got %v, want the stale public address", addrs)
+		}
+	})
+}
+
+// The system resolver step still runs for a platform name: its public address
+// wins, and a silent one is not waited for.
+func TestDohPlatformNamePrivateAnswerAndSystemResolver(t *testing.T) {
+	private := dohScript{say: "10.0.0.1"}
+	for _, test := range []struct {
+		name   string
+		system string
+		want   string
+	}{
+		{"public", "192.0.2.1", "192.0.2.1"},
+		{"silent", "", "10.0.0.1"},
+	} {
+		dohScriptTest(t, false, dohScripts(private, private), func(t *testing.T, cache *DohCache) {
+			cache.settings.BootstrapPlainDnsDomains = []string{"bringyour.com"}
+			cache.bootstrapLookupIP = func(ctx context.Context, _ string, _ string) ([]net.IP, error) {
+				if test.system == "" {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return []net.IP{net.ParseIP(test.system)}, nil
+			}
+			addrs, authoritative, took := dohScriptQuery(cache, 15*time.Second, "A", dohPlatformTestName)
+			if !slices.Equal(addrs, []netip.Addr{netip.MustParseAddr(test.want)}) || !authoritative || 2*time.Second < took {
+				t.Errorf("%s: got %v authoritative=%t after %s", test.name, addrs, authoritative, took)
+			}
+		})
+	}
+}
+
+// The last resort is asked again soon, so a sinkhole does not stick for its TTL.
+func TestDohPlatformNamePrivateAnswerIsKeptBriefly(t *testing.T) {
+	private := dohScript{say: "10.0.0.1"}
+	dohScriptTest(t, false, dohScripts(private, private), func(t *testing.T, cache *DohCache) {
+		dohScriptQuery(cache, 15*time.Second, "A", dohPlatformTestName)
+		time.Sleep(cache.settings.MinCacheTtl + time.Second)
+		public := dohScript{say: "192.0.2.1"}
+		cache.remoteClient.httpClient = dohScriptClient(dohScripts(public, public))
+		addrs, _, _ := dohScriptQuery(cache, 15*time.Second, "A", dohPlatformTestName)
+		if !slices.Equal(addrs, []netip.Addr{netip.MustParseAddr("192.0.2.1")}) {
+			t.Errorf("got %v, want the public address", addrs)
 		}
 	})
 }

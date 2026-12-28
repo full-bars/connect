@@ -381,3 +381,91 @@ func TestDohDownBothFamiliesDownReachBackupsWithoutDeadlock(t *testing.T) {
 		}
 	})
 }
+
+// A server the owner named is still asked first, and at once.
+func TestDohDownKeepsNamedServersFirst(t *testing.T) {
+	settings := func() *DohSettings {
+		settings := dohDownSettings()
+		settings.NamedRemoteDohUrls = []string{"https://d3/dns-query"}
+		return settings
+	}
+	dohDownTest(t, settings, func(t *testing.T, cache *DohCache, fake *dohFakeNet) {
+		fake.reset(map[string]int{"b1": dohFakeAnswer, "b2": dohFakeAnswer})
+		dohDownLookup(cache, "name.example.com")
+		hosts := dohFakeHosts(fake.log())
+		if len(hosts) != 3 || hosts[0] != "d3" || hosts[1] == "d3" || !strings.HasPrefix(hosts[1], "d") || !strings.HasPrefix(hosts[2], "b") {
+			t.Fatalf("asked %v, want the named server, one default, a backup", fake.log())
+		}
+	})
+}
+
+// Names carried for others keep their own two backups.
+func TestDohDownCarriedNamesKeepTheirBackups(t *testing.T) {
+	settings := func() *DohSettings {
+		settings := CarriedDohSettings()
+		settings.Log = NewNoopLogger()
+		settings.IpVersion = 4
+		settings.DohServerRaceMaxInFlight = 0
+		return settings
+	}
+	dohDownTest(t, settings, func(t *testing.T, cache *DohCache, fake *dohFakeNet) {
+		allowed := []string{"1.1.1.1", "9.9.9.10", "1.0.0.1", "185.222.222.222", "45.11.45.11", "86.54.11.100", "94.140.14.140"}
+		for i, modes := range []map[string]int{{}, {"86.54.11.100": dohFakeAnswer, "94.140.14.140": dohFakeAnswer}} {
+			cache.primaryState.observe(time.Now(), false, true)
+			fake.reset(modes)
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			start := time.Now()
+			_, ok := cache.Forward(ctx, dnsmessage.TypeA, "carried.example.com")
+			took := time.Since(start)
+			cancel()
+			synctest.Wait()
+			for _, host := range dohFakeHosts(fake.log()) {
+				if !slices.Contains(allowed, host) {
+					t.Fatalf("a carried name reached %s", host)
+				}
+			}
+			if i == 1 && (!ok || took != time.Second || len(fake.log()) != 2) {
+				t.Fatalf("ok=%t after %s, asked %v", ok, took, fake.log())
+			}
+		}
+	})
+}
+
+// With the backups off, every default is asked as before.
+func TestDohDownWithBackupsOffAsksEveryDefault(t *testing.T) {
+	defer SetDohBackupEnabled(SetDohBackupEnabled(false))
+	dohDownTest(t, dohDownSettings, func(t *testing.T, cache *DohCache, fake *dohFakeNet) {
+		fake.reset(map[string]int{})
+		dohDownLookup(cache, "name.example.com")
+		asked := fake.log()
+		hosts := dohFakeHosts(asked)
+		slices.Sort(hosts)
+		if !slices.Equal(hosts, []string{"d1", "d2", "d3", "d4"}) || !strings.HasSuffix(asked[3], "@2.25s") {
+			t.Fatalf("asked %v, want the four defaults one stagger apart", asked)
+		}
+	})
+}
+
+// A lookup reserves its memory once, so a budget with room for one query does
+// not hold the backups behind the silent default.
+func TestDohDownFitsAOneQueryMemoryBudget(t *testing.T) {
+	for _, forward := range []bool{false, true} {
+		settings := func() *DohSettings {
+			settings := dohDownSettings()
+			settings.MemoryTarget = NewMemoryTarget(dohQueryReserveByteCount)
+			return settings
+		}
+		dohDownTest(t, settings, func(t *testing.T, cache *DohCache, fake *dohFakeNet) {
+			fake.reset(map[string]int{"b1": dohFakeAnswer, "b2": dohFakeAnswer})
+			if forward {
+				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+				defer cancel()
+				if _, ok := cache.Forward(ctx, dnsmessage.TypeA, "name.example.com"); !ok {
+					t.Fatalf("forward: no answer, asked %v", fake.log())
+				}
+			} else if addrs, _ := dohDownLookup(cache, "name.example.com"); addrs != 1 {
+				t.Fatalf("lookup: %d addresses, asked %v", addrs, fake.log())
+			}
+		})
+	}
+}
