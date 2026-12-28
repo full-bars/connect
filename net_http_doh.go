@@ -2108,6 +2108,9 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 	var hit bool
 	var hitResult dohLookupResult
 	var staleAddrs []netip.Addr
+	// whether the retained stale answer has a public address, decided with the
+	// entry this lookup read so a later eviction cannot change the fallback
+	stalePublic := false
 	func() {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
@@ -2124,6 +2127,12 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 				// expired but inside the serve-stale bound: keep the entry (a later query may
 				// need it too) and remember its answer as the fallback for a failed resolve
 				staleAddrs = r.Addrs()
+				for _, addr := range staleAddrs {
+					if !addr.Unmap().IsPrivate() {
+						stalePublic = true
+						break
+					}
+				}
 			} else {
 				delete(self.queryResultExpiration, q)
 			}
@@ -2202,7 +2211,7 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 		}
 		return dohLookupResult{}, false
 	}
-	resolved := self.resolve(ctx, q, now)
+	resolved := self.resolve(ctx, q, now, stalePublic)
 	if !resolved.authoritative && len(resolved.addrs) == 0 && 0 < len(staleAddrs) {
 		// the exact SERVFAIL shape (resolve returns authoritative=false only with no
 		// addresses: every resolver path failed or answered non-authoritatively empty):
@@ -2302,32 +2311,13 @@ func (self *DohCache) forward(ctx context.Context, qType dnsmessage.Type, domain
 	return dohForwardResult{capped: capped}
 }
 
-// stalePublic reports a public address that QueryResult would serve stale.
-func (self *DohCache) stalePublic(q DohKey, now time.Time) bool {
-	if self.settings.disableStaleAnswers {
-		return false
-	}
-	self.stateLock.Lock()
-	defer self.stateLock.Unlock()
-	r := self.queryResultExpiration[q]
-	if r == nil || !r.staleUsable(now) {
-		return false
-	}
-	for addr := range r.AddrExpirations {
-		if !addr.Unmap().IsPrivate() {
-			return true
-		}
-	}
-	return false
-}
-
 // resolve runs the resolver chain (remote DoH -> local DoH -> remote DNS -> local DNS) for one
 // query, caches an authoritative result, and returns it: the addresses with their remaining ttl,
 // whether the answer was authoritative (and so fresh), whether an authoritative miss was a
 // filtering block (dohQueryResult.Blocked), and whether the remote DoH fan-out reached its cap
 // unanswered (dohQueryResult.Capped). it is not single-flighted itself; QueryResult coalesces
-// concurrent callers.
-func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohLookupResult {
+// concurrent callers. stalePublic is whether this lookup retained a stale public answer.
+func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time, stalePublic bool) dohLookupResult {
 	// the remote fan-out reached its cap (DohSettings.DohRequestCap) unanswered
 	capped := false
 	addrExpirations := map[netip.Addr]time.Time{}
@@ -2583,7 +2573,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 
 	if len(addrExpirations) == 0 && lastResortTtls != nil {
 		cacheMiss = false
-		if !self.stalePublic(q, now) {
+		if !stalePublic {
 			for addr := range lastResortTtls {
 				addrExpirations[addr] = now.Add(minCacheTtl)
 			}
