@@ -465,6 +465,39 @@ func TestDohPlatformNamePrivateAnswerIsTheLastResort(t *testing.T) {
 	}
 }
 
+// A private last-resort answer for one family is not returned before the other
+// family's default servers are asked: a public answer from them wins.
+func TestDohPlatformNamePrivateLastResortAsksOtherFamily(t *testing.T) {
+	settings := dohDownSettings()
+	settings.IpVersion = 0
+	urls := func(hosts ...string) []string {
+		out := []string{}
+		for _, host := range hosts {
+			out = append(out, "https://"+host+"/dns-query")
+		}
+		return out
+	}
+	settings.DnsResolverSettings.RemoteDohUrlsIpv4 = urls("d4a", "d4b")
+	settings.DnsResolverSettings.RemoteDohUrlsIpv6 = urls("d6a", "d6b")
+	settings.DnsResolverSettings.BackupDohServersIpv4 = urls("b4a", "b4b")
+	settings.DnsResolverSettings.BackupDohServersIpv6 = urls("b6a", "b6b")
+	scripts := map[string]dohScript{
+		"d4a": {say: "10.0.0.1"}, "d4b": {say: "10.0.0.1"},
+		"d6a": {say: "192.0.2.1"}, "d6b": {say: "192.0.2.1"},
+		"b4a": {say: "fail"}, "b4b": {say: "fail"},
+		"b6a": {say: "fail"}, "b6b": {say: "fail"},
+	}
+	client := dohScriptClient(scripts)
+	stages := newDohFamilyStages([]int{4, 6})
+	stages[1].end(true, false)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	addrs := dohQueryWithClient(ctx, client, nil, &dohPrimaryState{}, stages[0], 4, "A", settings, nil, dohPlatformTestName)
+	if _, ok := addrs[netip.MustParseAddr("192.0.2.1")]; !ok || len(addrs) != 1 {
+		t.Fatalf("got %v, want the other family's public answer", addrs)
+	}
+}
+
 // A public address from any server wins over private ones.
 func TestDohPlatformNamePublicAnswerBeatsPrivate(t *testing.T) {
 	private := dohScript{after: 10 * time.Millisecond, say: "10.0.0.1"}

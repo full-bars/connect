@@ -372,6 +372,18 @@ func (self *dohClient) queryTiered(
 		return result
 	}
 	if lastResort {
+		// a private answer is only a last resort: before returning it, ask the
+		// other family's defaults the way a lookup with no answer does, then
+		// the backups, then wait for that family's silent stage
+		askedOther := false
+		if family.otherResponded(ctx) {
+			if others := family.otherDohUrls(settings, primaries); 0 < len(others) && ctx.Err() == nil {
+				askedOther = true
+				if other := ask(ctx, self, settings, others); 0 < len(other.AddrTtls) {
+					return other
+				}
+			}
+		}
 		if ctx.Err() == nil && !dohBackupDisabled.Load() {
 			backupCtx, cancel := context.WithTimeout(ctx, dohLastResortWait)
 			defer cancel()
@@ -380,6 +392,13 @@ func (self *dohClient) queryTiered(
 			if backup := ask(backupCtx, self.backupClient(), &hurried, backups); 0 < len(backup.AddrTtls) {
 				backup.FromBackup = true
 				return backup
+			}
+		}
+		if !askedOther && family.waitOtherRespondedWithoutAddress(ctx) {
+			if others := family.otherDohUrls(settings, primaries); 0 < len(others) && ctx.Err() == nil {
+				if other := ask(ctx, self, settings, others); 0 < len(other.AddrTtls) {
+					return other
+				}
 			}
 		}
 		return result
