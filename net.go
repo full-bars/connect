@@ -452,6 +452,7 @@ func (self *ConnectSettings) proxyDialContext(forward proxy.Dialer) DialContextF
 }
 
 type ProxySettings struct {
+	Index   int
 	Network string
 	Address string
 	Auth    *proxy.Auth

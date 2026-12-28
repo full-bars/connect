@@ -3171,7 +3171,11 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 					attemptCancel()
 					// Always logged: which transport carried the dial is the
 					// one line an operator reads to see the dialer working.
-					self.log.Infof("🌐 [net][s]select: %s dur=%dms\n", result.dialer.String(), dialDur.Milliseconds())
+					// The quiet level hides it; the backend health summary
+					// carries the same facts.
+					if !QuietLog() {
+						self.log.Infof("🌐 [net][s]select: %s dur=%dms\n", result.dialer.String(), dialDur.Milliseconds())
+					}
 					return result
 				}
 				if ok, suppressed := shouldLogSelectErr(); ok {
@@ -3378,9 +3382,13 @@ func (self *ClientStrategy) HttpParallel(request *http.Request) (*httpResult, er
 	}
 	result := self.parallelEvalWithRouteHedge(request.Context(), false, eval, preferredHttpAttemptContext, preferredHedgeDelay)
 	if result == nil {
-		return nil, causes.exhausted(request.Context(), self.ctx)
+		err := causes.exhausted(request.Context(), self.ctx)
+		self.noteBackendRequest(request.Context().Err(), nil, err)
+		return nil, err
 	}
-	return materializeHttpResult(result)
+	res, err := materializeHttpResult(result)
+	self.noteBackendRequest(request.Context().Err(), res, err)
+	return res, err
 }
 
 // A contract POST and its readiness probe can give their first raw TCP dial
@@ -3667,12 +3675,16 @@ func (self *ClientStrategy) httpSerial(
 	result := self.serialEvalWithAttemptContext(request.Context(), eval, helloEval, preferredHttpAttemptContext, serialTimeout, tryVerifiedOrigin, hedge)
 	if result == nil {
 		observeAuthStrategyEnd(request.Context(), self.ctx)
-		return nil, causes.exhausted(request.Context(), self.ctx)
+		err := causes.exhausted(request.Context(), self.ctx)
+		self.noteBackendRequest(request.Context().Err(), nil, err)
+		return nil, err
 	}
 	if operation != nil {
 		operation.observe(result)
 	}
-	return materializeHttpResult(result)
+	res, err := materializeHttpResult(result)
+	self.noteBackendRequest(request.Context().Err(), res, err)
+	return res, err
 }
 
 // DialerInfo describes the dialer a completed dial was won by (K1). The

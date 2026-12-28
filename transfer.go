@@ -12157,7 +12157,9 @@ func (self *SendSequence) updateContractForMode(
 					forceUnwrapped,
 				)
 
-				self.log.Infof("[s]%s->%s...%s s(%s) contract set %s sequence=%s role=%s encryption_companion=%t force_stream=%t companion_contract=%t logical_lane=%d\n", self.client.ClientTag(), self.contractIntermediaryIds(), self.destination, self.contractMultiRouteWriterAlias.StreamId, nextSendContract.contractId, self.sequenceId, self.encryptionRole, self.encryptionCompanion, self.forceStream, self.companionContract, self.logicalLane)
+				if !QuietLog() {
+					self.log.Infof("[s]%s->%s...%s s(%s) contract set %s sequence=%s role=%s encryption_companion=%t force_stream=%t companion_contract=%t logical_lane=%d\n", self.client.ClientTag(), self.contractIntermediaryIds(), self.destination, self.contractMultiRouteWriterAlias.StreamId, nextSendContract.contractId, self.sequenceId, self.encryptionRole, self.encryptionCompanion, self.forceStream, self.companionContract, self.logicalLane)
+				}
 
 				// THROUGHPUTFIX §39.1 at set time, which is what the first
 				// contract needs: it is a megabyte, below any threshold this

@@ -1651,10 +1651,20 @@ func (self *ContractManager) handleControlFrameForQueue(
 				if self.settings != nil && self.settings.ProxyDescription != "" {
 					proxyTag = " " + self.settings.ProxyDescription
 				}
-				self.client.log.Infof("💚 [contract] acquired%s size=%s destination=%s\n",
-					proxyTag,
-					ByteCountHumanReadable(ByteCount(storedContract.GetTransferByteCount())),
-					contractKey.Destination.DestinationId)
+				size := ByteCountHumanReadable(ByteCount(storedContract.GetTransferByteCount()))
+				if QuietLog() {
+					noteQuietContractEvent(time.Now(), fmt.Sprintf("[contract] acquired%s size=%s destination=%s",
+						proxyTag,
+						size,
+						contractKey.Destination.DestinationId))
+				} else {
+					self.client.log.Infof("💚 [contract] acquired%s size=%s destination=%s\n",
+						proxyTag,
+						size,
+						contractKey.Destination.DestinationId)
+				}
+				contractsOpenedTotal.Add(1)
+				contractsOpenedByteTotal.Add(uint64(storedContract.GetTransferByteCount()))
 				return nil
 			}
 			if self.client.log.V(2).Enabled() {
@@ -1684,6 +1694,7 @@ func (self *ContractManager) handleControlFrameForQueue(
 
 				self.contractStatus(contractStatus)
 			}
+			contractsDeniedTotal.Add(1)
 			if self.client.log.V(2).Enabled() {
 				Trace(
 					fmt.Sprintf("[contract]error = %s", contractError),
@@ -2885,6 +2896,8 @@ func (self *ContractManager) closeContractWithPendingReport(
 			delete(self.localStats.ContractOpenByteCounts, contractId)
 			delete(self.localStats.ContractOpenKeys, contractId)
 			self.localStats.ContractCloseByteCount += ackedByteCount
+			contractsClosedTotal.Add(1)
+			contractsAckedByteTotal.Add(uint64(ackedByteCount))
 		} else {
 			self.localStats.ReceiveContractCloseByteCount += ackedByteCount
 		}
