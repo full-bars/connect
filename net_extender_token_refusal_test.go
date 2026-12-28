@@ -399,6 +399,26 @@ func TestExtenderCamouflageReporterStopsWhileItsTokenIsRefused(t *testing.T) {
 	}
 }
 
+// A 401 recorded through Observe tells the host, with the token it carried, once
+// for each such request. Nothing else does.
+func TestExtenderTokenRefusalTellsTheHostOfARefusal(t *testing.T) {
+	refused := &HttpStatusError{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized"}
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	tokenRefusal := NewExtenderTokenRefusal()
+	told := []string{}
+	tokenRefusal.SetOnRefused(func(byJwt string) {
+		told = append(told, byJwt)
+	})
+	tokenRefusal.Observe("", refused, now)
+	tokenRefusal.Observe("a", refused, now)
+	tokenRefusal.Observe("a", refused, now.Add(time.Second))
+	tokenRefusal.Observe("b", &HttpStatusError{StatusCode: http.StatusForbidden}, now)
+	tokenRefusal.Observe("c", errors.New("the operator is away"), now)
+	if len(told) != 2 || told[0] != "a" || told[1] != "a" {
+		t.Fatalf("told = %q, expected the two 401s for a", told)
+	}
+}
+
 func TestExtenderTokenRefusal(t *testing.T) {
 	refused := &HttpStatusError{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized"}
 	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
