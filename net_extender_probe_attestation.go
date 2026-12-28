@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/hex"
+	"errors"
 	"slices"
 	"sync"
 	"time"
@@ -417,17 +418,25 @@ func (self *ExtenderProbeAttestation) attestNext() (bool, time.Time, bool) {
 		},
 	)
 	outcome := ExtenderPingUnattested
-	if err != nil {
-		self.log.Infof("🌉 [extender]attestation probe err = %s\n", extenderErrorText(err))
+	// an extender that limited the probe names how long to wait
+	limitedRetry := time.Duration(0)
+	var limitedErr *ExtenderLimitedError
+	if errors.As(err, &limitedErr) {
+		limitedRetry = limitedErr.RetryAfter
+		self.log.Infof("🌉 [extender]attestation probe: an extender is busy (rate limit) and is tried again later (nothing to do)\n")
+	} else if err != nil {
+		self.log.Infof("🌉 [extender]attestation probe failed, tried again later (nothing to do) err = %s\n", extenderErrorText(err))
 	} else {
 		for _, probe := range candidateProbe.probes {
 			pickedReporter.Report(ExtenderPingReportFromProbe(probe))
 		}
 		outcome, _ = candidateProbe.outcome()
 	}
-	dueTime := now.Add(self.settings.RetryTimeout)
+	// counted from the answer: a slow probe must not bring a Retry-After forward
+	answerTime := self.settings.Now()
+	dueTime := answerTime.Add(max(self.settings.RetryTimeout, limitedRetry))
 	if outcome == ExtenderPingCosigned {
-		dueTime = now.Add(self.settings.RefreshTimeout)
+		dueTime = answerTime.Add(self.settings.RefreshTimeout)
 	}
 	func() {
 		self.stateLock.Lock()
