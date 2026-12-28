@@ -296,6 +296,32 @@ func dohPlainTestResolver(answer string) *net.Resolver {
 	}
 }
 
+// A private address from remote plain DNS starts the last-resort budget: the
+// local plain-DNS lookup after it is bounded by dohLastResortWait too.
+func TestDohPlatformNameRemotePrivatePlainAnswerBoundsLocalDns(t *testing.T) {
+	fail := dohScript{say: "fail"}
+	dohScriptTest(t, false, dohScripts(fail, fail), func(t *testing.T, cache *DohCache) {
+		cache.settings.DnsResolverSettings.EnableRemoteDoh = false
+		cache.settings.DnsResolverSettings.EnableRemoteDns = true
+		cache.settings.DnsResolverSettings.EnableLocalDns = true
+		cache.remoteResolver = dohPlainTestResolver("10.0.0.1")
+		cache.localResolver = &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}
+		addrs, authoritative, took := dohScriptQuery(cache, 15*time.Second, "A", dohPlatformTestName)
+		if !authoritative || !slices.Equal(addrs, []netip.Addr{netip.MustParseAddr("10.0.0.1")}) {
+			t.Fatalf("got %v authoritative=%t after %s", addrs, authoritative, took)
+		}
+		if 2*time.Second < took {
+			t.Errorf("took %s, the local plain-dns lookup outlasted the last-resort wait", took)
+		}
+	})
+}
+
 // A private address from a plain DNS server named with dns-servers is trusted
 // directly, with full LocalExpiration and without asking the system resolver.
 // Impossible addresses are still dropped, and unnamed plain servers still keep
