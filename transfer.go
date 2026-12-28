@@ -20197,6 +20197,9 @@ func (self *ReceiveSequence) receiveHead(item *receiveItem) {
 		}
 	}
 	self.deliverPeer = peer
+	if self.session != nil && 0 < len(appFrames) {
+		self.session.served.Store(true)
+	}
 	item.deliverFrameCount = len(appFrames)
 	item.deliverFrameCountSet = true
 	self.deliverItems = append(self.deliverItems, item)
