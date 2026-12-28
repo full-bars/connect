@@ -412,7 +412,7 @@ func TestDohServerCapReachesTheBackupsWhenEveryDefaultFails(t *testing.T) {
 		}
 
 		// a new network says nothing yet about the defaults
-		cache.CloseIdleConnections()
+		cache.NetworkChanged()
 		clear(asked)
 		if addrs := cache.Query(t.Context(), "A", "moved.example"); len(addrs) != 0 {
 			t.Error("the backups were asked on what the last network showed")
