@@ -131,6 +131,8 @@ type testActivateOperator struct {
 	inProgressCount int
 	// while set, an activation is answered only once this closes, or its caller goes
 	answerHold chan struct{}
+	// called before a 401 is answered, so a test can move the clock the post took
+	beforeTokenRefused func()
 	// the addresses this extender has activated, by family. One record names
 	// every one of them, as the operator's does from its address rows (C1, C2).
 	activatedIps map[int]string
@@ -212,6 +214,7 @@ func (self *testActivateOperator) familyHandler(ipVersion int) http.Handler {
 		refuseIf := self.refuseIf
 		byJwt := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		tokenRefused := byJwt != "" && byJwt == self.refusedJwt
+		beforeTokenRefused := self.beforeTokenRefused
 		self.postCounts[ipVersion] += 1
 		if self.predatesWebRtc && refusal == "" {
 			for _, carrier := range args.Carriers {
@@ -237,6 +240,9 @@ func (self *testActivateOperator) familyHandler(ipVersion int) http.Handler {
 		default:
 		}
 		if tokenRefused {
+			if beforeTokenRefused != nil {
+				beforeTokenRefused()
+			}
 			http.Error(w, "Not authorized.", http.StatusUnauthorized)
 			return
 		}
@@ -445,6 +451,13 @@ func (self *testActivateOperator) setAnswerHold(answerHold chan struct{}) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	self.answerHold = answerHold
+}
+
+// Runs fn before every 401 the operator answers.
+func (self *testActivateOperator) setBeforeTokenRefused(fn func()) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.beforeTokenRefused = fn
 }
 
 // How long the records signed from now on live.
