@@ -315,9 +315,9 @@ type DohSettings struct {
 	// carriedNames marks settings for names resolved for others, whose answers
 	// are passed on as given (checkDohAnswer).
 	carriedNames bool
-	// missSeen, when set, is told of each "no such name" or empty reply as it
-	// arrives, before the servers asked with it have finished (askWhileDown).
-	missSeen func()
+	// keepHeldMissOnCancel keeps a miss observed inside askWhileDown when the
+	// lookup deadline cancels a stage that is still waiting on silent servers.
+	keepHeldMissOnCancel bool
 	// namedPlainDns is set while the plain DNS servers of these settings are the
 	// owner's named ones (effectiveDohSettings).
 	namedPlainDns bool
@@ -2559,7 +2559,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 		resolvedIps, err := self.bootstrapLookupIP(plainCtx, lookupNetwork, normalizeInternalDohName(q.Domain))
 		self.settings.MemoryTarget.Release(dnsLookupReserveByteCount)
 		if err == nil {
-			publicAddrs, privateAddrs := checkPlainPlatformIps(viewSettings, q.Domain, resolvedIps, false)
+			publicAddrs, privateAddrs := checkPlainPlatformIps(viewSettings, q.Domain, resolvedIps, viewSettings.namedPlainDns)
 			bootstrapExpiration := self.settings.fallbackExpiration()
 			for _, addr := range publicAddrs {
 				addrExpirations[addr] = now.Add(bootstrapExpiration)
@@ -3890,7 +3890,7 @@ func (self *dohClient) queryResultPass(
 	}
 	var lastResortTimer <-chan time.Time
 	ended := func(deadline bool) *dohQueryResult {
-		miss := mergedResult.Miss && (ctx.Err() == nil || settings.missSeen != nil)
+		miss := mergedResult.Miss && (ctx.Err() == nil || settings.keepHeldMissOnCancel)
 		missServer := ""
 		if miss {
 			missServer = mergedResult.Server
@@ -3947,9 +3947,6 @@ func (self *dohClient) queryResultPass(
 			}
 			if result.Miss {
 				mergedResult.Miss = true
-				if settings.missSeen != nil {
-					settings.missSeen()
-				}
 				// the first source of the miss names it
 				if mergedResult.Server == "" {
 					mergedResult.Server = result.Server
