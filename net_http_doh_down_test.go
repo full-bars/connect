@@ -1,0 +1,383 @@
+package connect
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
+)
+
+const (
+	dohFakeSilent = iota
+	dohFakeAnswer
+	dohFakeNxdomain
+	dohFakeFail
+)
+
+// In-memory DoH servers that record when each host was asked. A host with no
+// mode is silent.
+type dohFakeNet struct {
+	mu    sync.Mutex
+	start time.Time
+	modes map[string]int
+	asked []string
+}
+
+func (self *dohFakeNet) reset(modes map[string]int) {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+	self.start = time.Now()
+	self.modes = modes
+	self.asked = nil
+}
+
+// "host@offset" of every request since reset, in order.
+func (self *dohFakeNet) log() []string {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+	return slices.Clone(self.asked)
+}
+
+func (self *dohFakeNet) client() *http.Client {
+	return &http.Client{Transport: dohSelfcheckRoundTripper(func(r *http.Request) (*http.Response, error) {
+		host := r.URL.Hostname()
+		self.mu.Lock()
+		self.asked = append(self.asked, fmt.Sprintf("%s@%s", host, time.Since(self.start)))
+		mode := self.modes[host]
+		self.mu.Unlock()
+		if mode == dohFakeSilent {
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		}
+		if mode == dohFakeFail {
+			return nil, errors.New("refused")
+		}
+		wire, err := base64.RawURLEncoding.DecodeString(r.URL.Query().Get("dns"))
+		if err != nil {
+			return nil, err
+		}
+		var message dnsmessage.Message
+		if err := message.Unpack(wire); err != nil {
+			return nil, err
+		}
+		message.Header.Response = true
+		if mode == dohFakeNxdomain {
+			message.Header.RCode = dnsmessage.RCodeNameError
+		} else {
+			message.Answers = []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{Name: message.Questions[0].Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+				Body:   &dnsmessage.AResource{A: [4]byte{192, 0, 2, 1}},
+			}}
+		}
+		out, err := message.Pack()
+		if err != nil {
+			return nil, err
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Request: r, Body: io.NopCloser(bytes.NewReader(out))}, nil
+	})}
+}
+
+func dohFakeHosts(asked []string) []string {
+	hosts := []string{}
+	for _, entry := range asked {
+		host, _, _ := strings.Cut(entry, "@")
+		hosts = append(hosts, host)
+	}
+	return hosts
+}
+
+func dohDownSettings() *DohSettings {
+	settings := DefaultDohSettings()
+	settings.Log = NewNoopLogger()
+	settings.IpVersion = 4
+	settings.DohServerRaceMaxInFlight = 0
+	urls := func(hosts ...string) []string {
+		out := []string{}
+		for _, host := range hosts {
+			out = append(out, "https://"+host+"/dns-query")
+		}
+		return out
+	}
+	settings.DnsResolverSettings = &DnsResolverSettings{
+		EnableRemoteDoh:      true,
+		RemoteDohUrlsIpv4:    urls("d1", "d2", "d3", "d4"),
+		BackupDohServersIpv4: urls("b1", "b2"),
+	}
+	return settings
+}
+
+// Runs body against a cache whose primaries are marked down.
+func dohDownTest(t *testing.T, settings func() *DohSettings, body func(*testing.T, *DohCache, *dohFakeNet)) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := NewDohCache(settings())
+		defer cache.Close()
+		fake := &dohFakeNet{}
+		cache.remoteClient.httpClient = fake.client()
+		cache.primaryState.observe(time.Now(), false, true)
+		body(t, cache, fake)
+		synctest.Wait()
+	})
+}
+
+func dohDownLookup(cache *DohCache, name string) (addrCount int, took time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	start := time.Now()
+	addrs := cache.Query(ctx, "A", name)
+	synctest.Wait()
+	return len(addrs), time.Since(start)
+}
+
+// One default in turn, then the backups a second later.
+func TestDohDownAsksOneRotatingDefaultThenBackups(t *testing.T) {
+	dohDownTest(t, dohDownSettings, func(t *testing.T, cache *DohCache, fake *dohFakeNet) {
+		probes := []string{}
+		for i := range 4 {
+			fake.reset(map[string]int{"b1": dohFakeAnswer, "b2": dohFakeAnswer})
+			addrs, took := dohDownLookup(cache, fmt.Sprintf("n%d.example.com", i))
+			asked := fake.log()
+			if addrs != 1 || took != time.Second || len(asked) != 2 {
+				t.Fatalf("lookup %d: %d addresses after %s, asked %v", i, addrs, took, asked)
+			}
+			hosts := dohFakeHosts(asked)
+			if !strings.HasPrefix(hosts[0], "d") || !strings.HasPrefix(hosts[1], "b") {
+				t.Fatalf("lookup %d: asked %v, want one default then a backup", i, asked)
+			}
+			probes = append(probes, hosts[0])
+		}
+		slices.Sort(probes)
+		if !slices.Equal(probes, []string{"d1", "d2", "d3", "d4"}) {
+			t.Fatalf("probed %v, want every default once", probes)
+		}
+	})
+}
+
+// Any response from a default clears the mark and keeps the backups out.
+func TestDohDownDefaultResponseClearsTheMark(t *testing.T) {
+	for _, mode := range []int{dohFakeAnswer, dohFakeNxdomain} {
+		dohDownTest(t, dohDownSettings, func(t *testing.T, cache *DohCache, fake *dohFakeNet) {
+			fake.reset(map[string]int{"d1": mode, "d2": mode, "d3": mode, "d4": mode, "b1": dohFakeAnswer, "b2": dohFakeAnswer})
+			dohDownLookup(cache, "first.example.com")
+			for _, host := range dohFakeHosts(fake.log()) {
+				if strings.HasPrefix(host, "b") {
+					t.Fatalf("mode %d: a backup was asked while a default responds: %v", mode, fake.log())
+				}
+			}
+			if cache.primaryState.down() {
+				t.Fatalf("mode %d: still marked down", mode)
+			}
+		})
+	}
+}
+
+// The other defaults follow when the backups do not answer.
+func TestDohDownOtherDefaultsFollowTheBackups(t *testing.T) {
+	dohDownTest(t, dohDownSettings, func(t *testing.T, cache *DohCache, fake *dohFakeNet) {
+		fake.reset(map[string]int{"d4": dohFakeAnswer})
+		addrs, took := dohDownLookup(cache, "name.example.com")
+		hosts := dohFakeHosts(fake.log())
+		if addrs != 1 || took > 6*time.Second {
+			t.Fatalf("%d addresses after %s, asked %v", addrs, took, fake.log())
+		}
+		if len(hosts) < 4 || !strings.HasPrefix(hosts[1], "b") || !strings.HasPrefix(hosts[2], "b") {
+			t.Fatalf("asked %v, want both backups before the other defaults", fake.log())
+		}
+		if cache.primaryState.down() {
+			t.Fatal("still marked down after a default answered")
+		}
+	})
+}
+
+// A backup's answer keeps the mark, past its first expiry.
+func TestDohDownMarkLastsWhileBackupsAnswer(t *testing.T) {
+	dohDownTest(t, dohDownSettings, func(t *testing.T, cache *DohCache, fake *dohFakeNet) {
+		for i := range 3 {
+			time.Sleep(dohPrimaryDownExpiration - time.Minute)
+			fake.reset(map[string]int{"b1": dohFakeAnswer, "b2": dohFakeAnswer})
+			if _, took := dohDownLookup(cache, fmt.Sprintf("n%d.example.com", i)); took != time.Second {
+				t.Fatalf("lookup %d took %s, the mark was lost", i, took)
+			}
+		}
+	})
+}
+
+// Slow but working defaults clear the down mark even when backups answer
+// faster during the head start.
+func TestDohDownSlowRecoveredDefaultsClearTheMark(t *testing.T) {
+	scripts := dohScripts(dohScript{after: 1500 * time.Millisecond, say: "192.0.2.1"}, dohScript{after: 100 * time.Millisecond, say: "192.0.2.2"})
+	dohScriptTest(t, true, scripts, func(t *testing.T, cache *DohCache) {
+		for i := range 5 {
+			time.Sleep(time.Minute)
+			dohScriptQuery(cache, 15*time.Second, "A", string(rune('a'+i))+".example.com")
+		}
+		if cache.primaryState.down() {
+			t.Error("working defaults stayed marked down")
+		}
+	})
+}
+
+// On a dual-stack cache, askWhileDown probes one IPv4 and one IPv6 default so
+// an IPv4-only host does not waste probes on unreachable IPv6 defaults.
+func TestDohDownDualStackProbesBothFamilies(t *testing.T) {
+	settings := func() *DohSettings {
+		settings := DefaultDohSettings()
+		settings.Log = NewNoopLogger()
+		settings.IpVersion = 0
+		settings.DohServerRaceMaxInFlight = 0
+		urls := func(hosts ...string) []string {
+			out := []string{}
+			for _, host := range hosts {
+				out = append(out, "https://"+host+"/dns-query")
+			}
+			return out
+		}
+		settings.DnsResolverSettings = &DnsResolverSettings{
+			EnableRemoteDoh:      true,
+			RemoteDohUrlsIpv4:    urls("1.1.1.1", "8.8.8.8", "9.9.9.9", "208.67.222.222"),
+			RemoteDohUrlsIpv6:    urls("[2606:4700:4700::1111]", "[2001:4860:4860::8888]", "[2620:fe::fe]", "[2620:119:35::35]"),
+			BackupDohServersIpv4: urls("198.51.100.1", "198.51.100.2"),
+			BackupDohServersIpv6: urls("[2001:db8:1::1]", "[2001:db8:1::2]"),
+		}
+		return settings
+	}
+	dohDownTest(t, settings, func(t *testing.T, cache *DohCache, fake *dohFakeNet) {
+		modes := map[string]int{
+			"1.1.1.1":              dohFakeAnswer,
+			"8.8.8.8":              dohFakeAnswer,
+			"9.9.9.9":              dohFakeAnswer,
+			"208.67.222.222":       dohFakeAnswer,
+			"2606:4700:4700::1111": dohFakeFail,
+			"2001:4860:4860::8888": dohFakeFail,
+			"2620:fe::fe":          dohFakeFail,
+			"2620:119:35::35":      dohFakeFail,
+			"198.51.100.1":         dohFakeAnswer,
+			"198.51.100.2":         dohFakeAnswer,
+			"2001:db8:1::1":        dohFakeAnswer,
+			"2001:db8:1::2":        dohFakeAnswer,
+		}
+		for i := range 4 {
+			cache.primaryState.observe(time.Now(), false, true)
+			fake.reset(modes)
+			addrs, _ := dohDownLookup(cache, fmt.Sprintf("dual%d.example.com", i))
+			if addrs != 1 {
+				t.Fatalf("lookup %d: got %d addresses", i, addrs)
+			}
+			for _, host := range dohFakeHosts(fake.log()) {
+				if host == "198.51.100.1" || host == "198.51.100.2" || host == "2001:db8:1::1" || host == "2001:db8:1::2" {
+					t.Fatalf("lookup %d: reached backup %s while IPv4 defaults worked: %v", i, host, fake.log())
+				}
+			}
+		}
+	})
+}
+
+// Turning backups off while askWhileDown is waiting for the probe still asks
+// the remaining defaults and does not contact a backup.
+func TestDohDownBackupSwitchOffDuringLookupStillAsksRest(t *testing.T) {
+	defer SetDohBackupEnabled(true)
+	dohDownTest(t, dohDownSettings, func(t *testing.T, cache *DohCache, fake *dohFakeNet) {
+		fake.reset(map[string]int{"d4": dohFakeAnswer, "b1": dohFakeAnswer, "b2": dohFakeAnswer})
+		go func() {
+			time.Sleep(500 * time.Millisecond)
+			SetDohBackupEnabled(false)
+		}()
+		addrs, _ := dohDownLookup(cache, "switch.example.com")
+		if addrs != 1 {
+			t.Fatalf("got %d addresses, want 1 from remaining defaults", addrs)
+		}
+		for _, host := range dohFakeHosts(fake.log()) {
+			if strings.HasPrefix(host, "b") {
+				t.Fatalf("contacted backup %s after switch was turned off: %v", host, fake.log())
+			}
+		}
+	})
+}
+
+// A backup answer taken while defaults are marked down keeps the 60s fallback
+// hard expiration.
+func TestDohDownBackupAnswerKeepsFallbackCap(t *testing.T) {
+	scripts := dohScripts(dohScript{}, dohScript{say: "192.0.2.2"})
+	dohScriptTest(t, true, scripts, func(t *testing.T, cache *DohCache) {
+		addrs, _, _ := dohScriptQuery(cache, 15*time.Second, "A", "cap.example.com")
+		if !slices.Equal(addrs, []netip.Addr{netip.MustParseAddr("192.0.2.2")}) {
+			t.Fatalf("got %v, want backup address", addrs)
+		}
+		time.Sleep(cache.settings.fallbackExpiration() + time.Second)
+		cache.remoteClient.httpClient = dohScriptClient(dohScripts(dohScript{say: "fail"}, dohScript{say: "fail"}))
+		addrs, _, _ = dohScriptQuery(cache, 15*time.Second, "A", "cap.example.com")
+		if len(addrs) != 0 {
+			t.Errorf("got %v, backup answer outlived fallbackExpiration", addrs)
+		}
+	})
+}
+
+// Both families down while marked down reach the backups promptly without
+// waiting on each other.
+func TestDohDownBothFamiliesDownReachBackupsWithoutDeadlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		urls := func(hosts ...string) []string {
+			out := []string{}
+			for _, host := range hosts {
+				out = append(out, "https://"+host+"/dns-query")
+			}
+			return out
+		}
+		settings := DefaultDohSettings()
+		settings.Log = NewNoopLogger()
+		settings.DohServerRaceMaxInFlight = 0
+		settings.DnsResolverSettings = &DnsResolverSettings{
+			EnableRemoteDoh:      true,
+			RemoteDohUrlsIpv4:    urls("1.1.1.1", "8.8.8.8"),
+			RemoteDohUrlsIpv6:    urls("[2606:4700:4700::1111]", "[2001:4860:4860::8888]"),
+			BackupDohServersIpv4: urls("198.51.100.1", "198.51.100.2"),
+			BackupDohServersIpv6: urls("[2001:db8:1::1]", "[2001:db8:1::2]"),
+		}
+		var states dohFamilyStates
+		states.ipv4.observe(time.Now(), false, true)
+		states.ipv6.observe(time.Now(), false, true)
+		scripts := map[string]dohScript{
+			"1.1.1.1":              {},
+			"8.8.8.8":              {},
+			"2606:4700:4700::1111": {},
+			"2001:4860:4860::8888": {},
+			"198.51.100.1":         {say: "192.0.2.1"},
+			"198.51.100.2":         {say: "192.0.2.1"},
+			"2001:db8:1::1":        {say: "2001:db8::1"},
+			"2001:db8:1::2":        {say: "2001:db8::1"},
+		}
+		client := dohScriptClient(scripts)
+		stages := newDohFamilyStages([]int{4, 6})
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		start := time.Now()
+		var wg sync.WaitGroup
+		var a4, a6 map[netip.Addr]int
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			a4 = dohQueryWithClient(ctx, client, nil, states.family(4), stages[0], 4, "A", settings, nil, "bothdown.example.com")
+		}()
+		go func() {
+			defer wg.Done()
+			a6 = dohQueryWithClient(ctx, client, nil, states.family(6), stages[1], 6, "AAAA", settings, nil, "bothdown.example.com")
+		}()
+		wg.Wait()
+		took := time.Since(start)
+		synctest.Wait()
+		if len(a4) != 1 || len(a6) != 1 || took > 2*time.Second {
+			t.Fatalf("a4=%v a6=%v after %s, want both answered promptly", a4, a6, took)
+		}
+	})
+}

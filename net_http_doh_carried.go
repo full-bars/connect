@@ -8,6 +8,7 @@ package connect
 func CarriedDohSettings() *DohSettings {
 	settings := DefaultDohSettings()
 	settings.fixedServers = true
+	settings.carriedNames = true
 	settings.DnsResolverSettings.BackupDohServersIpv4 = carriedBackupDohUrlsIpv4()
 	settings.DnsResolverSettings.BackupDohServersIpv6 = carriedBackupDohUrlsIpv6()
 	return settings
