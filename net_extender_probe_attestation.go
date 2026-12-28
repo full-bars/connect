@@ -366,9 +366,11 @@ func (self *ExtenderProbeAttestation) attestNext() (bool, time.Time, bool) {
 		for offset := 0; offset < len(entries); offset += 1 {
 			entryIndex := (startIndex + offset) % len(entries)
 			entry := entries[entryIndex]
-			// only the window's due times are kept, which bounds them
-			for key := range entry.dueTimes {
-				if !slices.Contains(windowKeys, key) {
+			// a future due time is kept even when its candidate left the
+			// window, so a limited candidate returning before its Retry-After
+			// is not probed early; only a deadline that has passed is dropped
+			for key, dueTime := range entry.dueTimes {
+				if !extenderBefore(now, dueTime) {
 					delete(entry.dueTimes, key)
 				}
 			}
