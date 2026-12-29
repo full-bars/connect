@@ -2349,6 +2349,7 @@ func (self *peerEncryptionSession) maybeVerifyPendingPeerIdentityProof(e *tlsHan
 		self.stateLock.Unlock()
 		if reportOpen && self.manager != nil {
 			self.manager.notePqeSession(self.pqeWasOpen)
+			self.manager.noteSessionVerified(self.peerId)
 		}
 		if sealed && self.role == sequenceTlsRoleClient {
 			// capability evidence for a session this client initiated, as the
@@ -3414,6 +3415,18 @@ func (self *peerEncryptionSession) trustedPeerCertSnapshot() [][]byte {
 	return out
 }
 
+// noteServed records that application frames were delivered from this
+// session's peer, so the manager can count the peer as providing traffic
+// without a verified end to end session. Runs once per session.
+func (self *peerEncryptionSession) noteServed() {
+	if self.served.Swap(true) {
+		return
+	}
+	if self.manager != nil {
+		self.manager.noteSessionServed(self.peerId)
+	}
+}
+
 // Release drops one reference. When the count reaches zero the session is
 // closed and unregistered immediately: a per-peer session exists only while
 // some send or receive sequence is using it, and those sequences idle out on
@@ -3699,6 +3712,9 @@ func (self *peerEncryptionSession) pqeTag() string {
 type peerVisit struct {
 	sessions         int
 	served, verified bool
+	// liveCounted says this peer is currently in the tracker's live TLS-only
+	// count: it has been served and has no verified end to end session.
+	liveCounted bool
 }
 
 // startVisitWithLock adds a session to the peer's visit.
@@ -3727,12 +3743,65 @@ func (self *EncryptionSessionManager) endVisitWithLock(session *peerEncryptionSe
 	visit.served = visit.served || session.served.Load()
 	visit.sessions--
 	if 0 < visit.sessions {
+		self.syncVisitTLSOnlyLiveWithLock(visit)
 		return
 	}
 	delete(self.visits, session.peerId)
+	if visit.liveCounted {
+		visit.liveCounted = false
+		if self.pqeTracker != nil {
+			self.pqeTracker.NoteTLSOnlyLive(-1)
+		}
+	}
 	if visit.served && !visit.verified && self.pqeTracker != nil {
 		self.pqeTracker.NoteTLSOnly()
 	}
+}
+
+// syncVisitTLSOnlyLiveWithLock keeps the tracker's live TLS-only peer count in
+// step with one visit: a peer counts while it has been served and no session
+// of its visit has verified. Caller holds stateLock.
+func (self *EncryptionSessionManager) syncVisitTLSOnlyLiveWithLock(visit *peerVisit) {
+	if self.pqeTracker == nil {
+		return
+	}
+	want := visit.served && !visit.verified
+	if want == visit.liveCounted {
+		return
+	}
+	visit.liveCounted = want
+	if want {
+		self.pqeTracker.NoteTLSOnlyLive(1)
+	} else {
+		self.pqeTracker.NoteTLSOnlyLive(-1)
+	}
+}
+
+// noteSessionServed records that a session delivered application frames from
+// its peer, so the peer enters the live TLS-only count unless one of its
+// sessions has verified an end to end session.
+func (self *EncryptionSessionManager) noteSessionServed(peerId Id) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	visit := self.visits[peerId]
+	if visit == nil {
+		return
+	}
+	visit.served = true
+	self.syncVisitTLSOnlyLiveWithLock(visit)
+}
+
+// noteSessionVerified records that a session verified its peer's identity, so
+// the peer leaves the live TLS-only count.
+func (self *EncryptionSessionManager) noteSessionVerified(peerId Id) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	visit := self.visits[peerId]
+	if visit == nil {
+		return
+	}
+	visit.verified = true
+	self.syncVisitTLSOnlyLiveWithLock(visit)
 }
 
 // EncryptionSessionManager owns per-peer TLS sessions for the local Client.

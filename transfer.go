@@ -20200,7 +20200,7 @@ func (self *ReceiveSequence) receiveHead(item *receiveItem) {
 	}
 	self.deliverPeer = peer
 	if self.session != nil && 0 < len(appFrames) {
-		self.session.served.Store(true)
+		self.session.noteServed()
 	}
 	item.deliverFrameCount = len(appFrames)
 	item.deliverFrameCountSet = true
