@@ -428,11 +428,11 @@ func TestExtenderRebuildsALostUdpCarrier(t *testing.T) {
 			if carrier == connect.ExtenderCarrierDns {
 				packetConn = fixture.currentDnsConn()
 			}
-			packetConn.failNextRead(errors.New("the test's socket failed"))
+			packetConn.failNextRead(&net.OpError{Op: "read", Net: "udp", Addr: &net.UDPAddr{IP: net.ParseIP("203.0.113.9"), Port: 4242}, Err: syscall.EIO})
 
 			fixture.waitCarrier(carrier, false)
-			if err := fixture.server.ListenErrors()[carrier]; err == nil || !strings.Contains(err.Error(), "the test's socket failed") {
-				t.Fatalf("listen error = %v, expected the socket's", err)
+			if err := fixture.server.ListenErrors()[carrier]; err == nil || err.Error() != syscall.EIO.Error() {
+				t.Fatalf("listen error = %v, expected the socket's errno and no address", err)
 			}
 			if carrier == connect.ExtenderCarrierDns && len(fixture.server.DnsPorts()) != 0 {
 				t.Fatalf("dns ports = %v with the carrier gone", fixture.server.DnsPorts())
@@ -502,11 +502,22 @@ func TestExtenderLostDnsPortLeavesTheOther(t *testing.T) {
 	if listenErrs := fixture.server.ListenErrors(); 0 < len(listenErrs) {
 		t.Fatalf("listen errors = %v, expected none for a serving carrier", listenErrs)
 	}
+	// the lost port carries its reason for the status; the serving port does not
+	udpErrs := fixture.server.UdpPortListenErrors()
+	if udpErrs[connect.DefaultDnsPort] == nil {
+		t.Fatalf("lost dns port has no listen error: %v", udpErrs)
+	}
+	if udpErrs[fixture.dnsPort] != nil {
+		t.Fatalf("serving dns port has a listen error: %v", udpErrs)
+	}
 
 	close(releaseBind)
 	testEventually(t, "the port to return", func() bool {
 		return slices.Equal(fixture.server.DnsPorts(), allPorts)
 	})
+	if len(fixture.server.UdpPortListenErrors()) != 0 {
+		t.Fatalf("rebuilt dns port kept its error: %v", fixture.server.UdpPortListenErrors())
+	}
 }
 
 // A rebuilt dns carrier leaves no forwarder workers behind. Each one starts a
@@ -630,14 +641,17 @@ func TestExtenderCarrierEndIsLoggedAtErrorLevel(t *testing.T) {
 	testEventually(t, "the accept error's line", func() bool {
 		return 0 < log.errorLineCount(fmt.Sprintf("tcp port %d", fixture.tcpPort), "too many open files")
 	})
-	listener.setStandingErr(errors.New("the listener died"))
+	listener.setStandingErr(&net.OpError{Op: "accept", Net: "tcp", Addr: &net.TCPAddr{IP: net.ParseIP("203.0.113.9"), Port: 4242}, Err: net.ErrClosed})
 	testEventually(t, "the carrier's end", func() bool {
-		return 0 < log.errorLineCount(fmt.Sprintf("tcp carrier on port %d", fixture.tcpPort), "the listener died")
+		return 0 < log.errorLineCount(fmt.Sprintf("tcp carrier on port %d", fixture.tcpPort), net.ErrClosed.Error())
 	})
-	fixture.currentQuicConn().failNextRead(errors.New("the socket died"))
+	fixture.currentQuicConn().failNextRead(errors.New("write to 203.0.113.9:5555 failed"))
 	testEventually(t, "the udp carrier's end", func() bool {
-		return 0 < log.errorLineCount(fmt.Sprintf("quic carrier on port %d", fixture.quicPort), "the socket died")
+		return 0 < log.errorLineCount(fmt.Sprintf("quic carrier on port %d", fixture.quicPort), "unclassified")
 	})
+	if count := log.errorLineCount("203.0.113.9"); count != 0 {
+		t.Fatalf("%d carrier log lines name the client address", count)
+	}
 	// retries are not a line each, here at the 1 s cap of the retry
 	if count := log.errorLineCount("too many open files"); count != 1 {
 		t.Fatalf("%d lines of the accept error, expected one an interval", count)

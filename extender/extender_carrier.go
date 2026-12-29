@@ -191,8 +191,10 @@ func (self *ExtenderServer) superviseCarrier(
 			return
 		}
 		if err == nil {
-			err = errors.New("the carrier stopped serving")
+			err = extenderFixedError("the carrier stopped serving")
 		}
+		// the error can name a client address, so only its class leaves here
+		err = extenderErrorClass(err)
 		connect.DefaultLogger().Errorf(
 			"🌉 [extender] the %s carrier on port %d ended and will be rebuilt: %s\n",
 			carrierPort.carrier,
@@ -456,6 +458,9 @@ func (self *ExtenderServer) carrierPortLost(carrierPort *extenderCarrierPort, er
 	if !changed {
 		return
 	}
+	if carrierPort.carrier == connect.ExtenderCarrierDns {
+		self.setUdpPortListenError(carrierPort.port, err)
+	}
 	self.notifyListenError(carrierPort, err)
 	self.notifyCarriersChange()
 }
@@ -470,6 +475,9 @@ func (self *ExtenderServer) carrierPortBindFailed(carrierPort *extenderCarrierPo
 			self.carrierListenErrs[carrierPort.carrier] = err
 		}
 	}()
+	if carrierPort.carrier == connect.ExtenderCarrierDns {
+		self.setUdpPortListenError(carrierPort.port, err)
+	}
 	self.notifyListenError(carrierPort, err)
 }
 
@@ -489,6 +497,9 @@ func (self *ExtenderServer) carrierPortServing(carrierPort *extenderCarrierPort)
 		return true
 	}()
 	if changed {
+		if carrierPort.carrier == connect.ExtenderCarrierDns {
+			self.setUdpPortListenError(carrierPort.port, nil)
+		}
 		self.notifyCarriersChange()
 	}
 }

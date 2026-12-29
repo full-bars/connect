@@ -630,6 +630,9 @@ type ExtenderServer struct {
 	// is what a provider role renders beside the carrier list (G2, F3). A
 	// carrier that serves clears its entry.
 	carrierListenErrs map[string]error
+	// the last failure of each udp port, kept per port because a carrier with
+	// another port serving has no carrier-level failure.
+	udpPortListenErrs map[int]error
 	forwardDialer     *net.Dialer
 
 	// closed once every carrier bind has been attempted, and at the latest
@@ -740,6 +743,7 @@ func NewExtenderServer(
 		carrierPortCounts:        map[string]int{},
 		dnsPorts:                 []int{},
 		carrierListenErrs:        map[string]error{},
+		udpPortListenErrs:        map[int]error{},
 		forwardDialer:            forwardDialer,
 		listening:                make(chan struct{}),
 		probeLimiter:             newExtenderProbeLimiter(),
@@ -1248,9 +1252,11 @@ func (self *ExtenderServer) ListenAndServe() error {
 		}
 		if err != nil {
 			self.reportListenError(carrier, err)
+			self.setUdpPortListenError(port, err)
 			bindErrs = append(bindErrs, err)
 			continue
 		}
+		self.setUdpPortListenError(port, nil)
 		boundPacketConns = append(boundPacketConns, &boundPacketConn{
 			port:        port,
 			connectMode: connectMode,
@@ -1749,6 +1755,25 @@ func (self *ExtenderServer) ListenErrors() map[string]error {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	return maps.Clone(self.carrierListenErrs)
+}
+
+// The last bind failure of each udp port that has one. A port that bound has
+// no entry. The errors keep their type, so a caller can tell an address already
+// in use from a permission failure.
+func (self *ExtenderServer) UdpPortListenErrors() map[int]error {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return maps.Clone(self.udpPortListenErrs)
+}
+
+func (self *ExtenderServer) setUdpPortListenError(port int, err error) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if err == nil {
+		delete(self.udpPortListenErrs, port)
+		return
+	}
+	self.udpPortListenErrs[port] = err
 }
 
 // Connections open over every carrier right now, which is what the per-source
