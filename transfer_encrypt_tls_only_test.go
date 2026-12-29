@@ -2,6 +2,7 @@ package connect
 
 import (
 	"context"
+	"crypto/ed25519"
 	"fmt"
 	"sync/atomic"
 	"testing"
@@ -164,6 +165,24 @@ func TestTLSOnlyLiveCountTracksVisits(t *testing.T) {
 		c := m.PQECounts()
 		if c.ActiveTLSOnly != 0 || c.TLSOnlyLifetime != 0 {
 			t.Fatal("verified at close", c.ActiveTLSOnly, c.TLSOnlyLifetime)
+		}
+	})
+
+	t.Run("identity proof path removes the live peer", func(t *testing.T) {
+		sess, _, peerId, peerPriv, cleanup := newTestSessionForIdentityProof(t)
+		defer cleanup()
+		manager := sess.manager
+		manager.stateLock.Lock()
+		manager.startVisitWithLock(peerId)
+		manager.stateLock.Unlock()
+		sess.noteServed()
+		if got := live(manager); got != 1 {
+			t.Fatal("served before proof", got)
+		}
+		sess.SetPeerClientPublicKey(peerPriv.Public().(ed25519.PublicKey))
+		sess.receivePeerIdentityProof(ed25519.Sign(peerPriv, sess.epoch.tlsExporter))
+		if got := live(manager); got != 0 {
+			t.Fatal("still live after the identity proof", got)
 		}
 	})
 
