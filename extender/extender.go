@@ -717,6 +717,27 @@ func NewExtenderServerWithDefaults(
 	)
 }
 
+var providedAllowedSecrets struct {
+	lock    sync.Mutex
+	secrets []string
+}
+
+// SetProvidedExtenderSecrets installs shared secrets for extenders whose owner
+// passes none to NewExtenderServer. The provider role reads its operator's
+// secrets from the environment, a file or its control state and registers them
+// here; an explicit non-nil list to NewExtenderServer still wins.
+func SetProvidedExtenderSecrets(secrets []string) {
+	providedAllowedSecrets.lock.Lock()
+	defer providedAllowedSecrets.lock.Unlock()
+	providedAllowedSecrets.secrets = slices.Clone(secrets)
+}
+
+func providedExtenderSecrets() []string {
+	providedAllowedSecrets.lock.Lock()
+	defer providedAllowedSecrets.lock.Unlock()
+	return slices.Clone(providedAllowedSecrets.secrets)
+}
+
 func NewExtenderServer(
 	ctx context.Context,
 	allowedSecrets []string,
@@ -725,6 +746,9 @@ func NewExtenderServer(
 	forwardDialer *net.Dialer,
 	settings *ExtenderSettings,
 ) *ExtenderServer {
+	if allowedSecrets == nil {
+		allowedSecrets = providedExtenderSecrets()
+	}
 	cancelCtx, cancel := context.WithCancel(ctx)
 
 	self := &ExtenderServer{
