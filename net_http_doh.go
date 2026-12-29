@@ -64,6 +64,12 @@ const (
 	// dnsLookupReserveByteCount is the dns memory target reservation for one plain-dns LookupIP
 	// (small udp/tcp exchanges via net.Resolver, no doh response body)
 	dnsLookupReserveByteCount = 4 * 1024
+	// dohLatencyAlpha is the EWMA weight of the newest successful response time.
+	dohLatencyAlpha = 0.25
+	// dohSpeedWeightFloor bounds how much a slower server's latency discounts its
+	// success weight: a server at this floor (10x or more slower than the fastest)
+	// keeps this fraction of its success score, plus dohServerWeightFloor.
+	dohSpeedWeightFloor = 0.1
 	// dohSeedMaxScore clamps a persisted per-server score on seed (see serverStats.seed): high
 	// enough to make the last session's fastest server the clear first pick, low enough that a
 	// few live successes on another server can overturn a stale ordering.
@@ -483,6 +489,10 @@ type DohSettings struct {
 	// server that was fastest then — instead of uniform-random. Live results take over as
 	// they accrue (seeds decay on the same trailing windows). See DohCache.ServerScores.
 	ServerStatsSeed map[string]float64
+	// ServerSpeedSeed, when set, pre-loads each server's smoothed successful response time in
+	// milliseconds (url -> ms) at construction, so the fan-out also starts from the last
+	// session's measured speeds. The cache's speeds() exports the live view for persistence.
+	ServerSpeedSeed map[string]float64
 	// NamedRemoteDohUrls are the remote DoH servers a user named ahead of the
 	// default servers, of both families (`ControlDohSettings`). They and the
 	// regional presets of `RegionalRemoteDoh` are the lead servers: a query
@@ -1389,6 +1399,7 @@ func NewDohCache(settings *DohSettings) *DohCache {
 	// persisted any), so the first queries pick the known-fastest server instead of
 	// spending the first minutes re-learning the ordering
 	stats.seed(settings.ServerStatsSeed)
+	stats.seedSpeeds(settings.ServerSpeedSeed)
 
 	// the hostname-form remote doh server names (see the field doc)
 	dohServerNames := collectDohServerNames(settings)
@@ -1482,8 +1493,12 @@ func newDohFollowerSem(httpConcurrency int, leadReserve int, leadDohUrls map[str
 // operation before a later query or warm re-dials; what the cache learned
 // about the last network stays.
 func (self *DohCache) CloseIdleConnections() {
-	// a server that failed on the last network may work on this one
+	// a server that failed on the last network may work on this one, and
+	// response times measured on it do not apply here
 	self.remoteClient.evidence.clear()
+	if self.remoteClient != nil && self.remoteClient.stats != nil {
+		self.remoteClient.stats.resetTimings()
+	}
 	self.remoteClient.closeIdleConnections()
 	self.localClient.closeIdleConnections()
 }
@@ -1508,6 +1523,13 @@ func (self *DohCache) Close() {
 // clients share one stats table, so this is the cache's full view).
 func (self *DohCache) ServerScores() map[string]float64 {
 	return self.remoteClient.stats.scores()
+}
+
+// ServerSpeeds returns the per-server smoothed successful response times in
+// milliseconds, for the owner to persist and pass back as ServerSpeedSeed on
+// the next construction.
+func (self *DohCache) ServerSpeeds() map[string]float64 {
+	return self.remoteClient.stats.speeds()
 }
 
 // Warm opens the cache's DoH server connections ahead of the first real query: it issues one
@@ -1580,6 +1602,11 @@ func (self *DohCache) Warm(ctx context.Context, serverCount int) bool {
 		go HandleError(func() {
 			defer warmWg.Done()
 			defer client.releaseRequest(false, follower)
+			var generation uint64
+			if client.stats != nil {
+				generation = client.stats.timingGeneration()
+			}
+			start := time.Now()
 			result, queryErr := client.queryWireDetailed(queryCtx, dohUrl, "A", dohWarmDomain)
 			// a built-in endpoint's filtered answer earns no success credit here
 			// either (see dohBuiltInEndpoints)
@@ -1588,7 +1615,7 @@ func (self *DohCache) Warm(ctx context.Context, serverCount int) bool {
 			}
 			ok := 0 < len(result.AddrTtls) || result.Miss
 			if ok {
-				client.stats.record(dohUrl, true)
+				client.stats.recordTimed(dohUrl, true, time.Since(start), generation)
 				successCount.Add(1)
 				// Warm needs one usable connection, not every configured
 				// provider. Cancel a dead/slow sibling immediately; waiting for
@@ -3847,6 +3874,11 @@ func (self *dohClient) queryResultPass(
 					fanOut.launched.Add(1)
 					go HandleError(func() {
 						defer self.releaseRequest(primary, follower)
+						var generation uint64
+						if self.stats != nil {
+							generation = self.stats.timingGeneration()
+						}
+						start := time.Now()
 						result, err := self.queryWireDetailed(queryCtx, dohUrl, recordType, name)
 						result.Server = dohUrl
 						// the policy-filter guard covers built-in endpoints only: a server the
@@ -3861,7 +3893,7 @@ func (self *dohClient) queryResultPass(
 						// usual winner, so a later wave is only launched — and only judged — when an
 						// earlier server was slow or failed.
 						answered := 0 < len(result.AddrTtls) || 0 < len(result.Txts) || result.Miss
-						self.stats.record(dohUrl, answered)
+						self.stats.recordTimed(dohUrl, answered, time.Since(start), generation)
 						// a request the fan-out ended says nothing about its server
 						if result.Responded || result.AnyResponded || queryCtx.Err() == nil {
 							self.evidence.record(dohUrl, result.Responded || result.AnyResponded)
@@ -4302,6 +4334,11 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 
 				go HandleError(func() {
 					defer self.releaseRequest(primary, follower)
+					var generation uint64
+					if self.stats != nil {
+						generation = self.stats.timingGeneration()
+					}
+					start := time.Now()
 					data, err := self.queryWireRawDetailed(queryCtx, dohUrl, qType, name)
 					// a built-in endpoint's policy-filtered response is no answer: the next
 					// server is tried (see dohBuiltInEndpoints); a server the user chose is
@@ -4309,7 +4346,7 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 					usable := err == nil && dnsResponseUsable(data) &&
 						!(self.servers.guarded(dohUrl) && dnsResponseFiltered(data))
 					responded := err == nil && dnsResponseResponded(data)
-					self.stats.record(dohUrl, usable)
+					self.stats.recordTimed(dohUrl, usable, time.Since(start), generation)
 					// see queryResult
 					if responded || queryCtx.Err() == nil {
 						self.evidence.record(dohUrl, responded)
@@ -4913,6 +4950,9 @@ type serverStats struct {
 	// weighted order (orderAt), by url, so a test can force an order. nil
 	// draws from math/rand. Guarded by lock.
 	draw func(dohUrl string) float64
+	// timingGen increments when timings reset (a network change), so a sample
+	// from a query that began on the old network is ignored. Guarded by lock.
+	timingGen uint64
 }
 
 func newServerStats() *serverStats {
@@ -4927,6 +4967,11 @@ func newServerStats() *serverStats {
 // server's successful resolutions.
 type serverStat struct {
 	windows []tokenBucket
+	// latencyMs is the EWMA of the server's successful response times, in
+	// milliseconds; 0 means no timed success yet.
+	latencyMs float64
+	// latencyAt is when latencyMs was last updated, for aging it out.
+	latencyAt time.Time
 }
 
 // tokenBucket is a sliding-window-counter approximation over a fixed span: current counts events in
@@ -4974,6 +5019,18 @@ func (self *serverStats) record(url string, ok bool) {
 }
 
 func (self *serverStats) recordAt(url string, ok bool, now time.Time) {
+	self.recordTimedAt(url, ok, 0, self.timingGeneration(), now)
+}
+
+// recordTimed credits a successful resolution and, when latency is positive,
+// its response time in the server's smoothed timing. generation is the
+// timingGeneration the query began under; a sample from before a network
+// change reset is ignored. Failures and cancelled queries record nothing.
+func (self *serverStats) recordTimed(url string, ok bool, latency time.Duration, generation uint64) {
+	self.recordTimedAt(url, ok, latency, generation, time.Now())
+}
+
+func (self *serverStats) recordTimedAt(url string, ok bool, latency time.Duration, generation uint64, now time.Time) {
 	if self == nil || !ok {
 		return
 	}
@@ -4989,6 +5046,42 @@ func (self *serverStats) recordAt(url string, ok bool, now time.Time) {
 	}
 	for k, span := range dohServerWindows {
 		st.windows[k].add(span, now, 1)
+	}
+	if generation == self.timingGen && 0 < latency {
+		sampleMs := float64(latency) / float64(time.Millisecond)
+		if st.latencyMs <= 0 || dohServerWindows[len(dohServerWindows)-1] < now.Sub(st.latencyAt) {
+			st.latencyMs = sampleMs
+		} else {
+			st.latencyMs += dohLatencyAlpha * (sampleMs - st.latencyMs)
+		}
+		st.latencyAt = now
+	}
+}
+
+// timingGeneration returns the current timing generation, captured before a
+// query so a sample from before resetTimings is ignored.
+func (self *serverStats) timingGeneration() uint64 {
+	if self == nil {
+		return 0
+	}
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	return self.timingGen
+}
+
+// resetTimings forgets every server's smoothed response time and ignores
+// samples from queries that began before it (called on a network change). The
+// success scores are kept.
+func (self *serverStats) resetTimings() {
+	if self == nil {
+		return
+	}
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	self.timingGen++
+	for _, st := range self.byUrl {
+		st.latencyMs = 0
+		st.latencyAt = time.Time{}
 	}
 }
 
@@ -5107,6 +5200,87 @@ func (self *serverStats) seed(scores map[string]float64) {
 	}
 }
 
+// seedSpeeds pre-loads each server's smoothed successful response time in
+// milliseconds from a persisted session; a fresh file is loaded at
+// construction. Non-positive or non-finite values are ignored. The timing ages
+// out on the normal window schedule unless a new success updates it.
+func (self *serverStats) seedSpeeds(speeds map[string]float64) {
+	self.seedSpeedsAt(speeds, time.Now())
+}
+
+func (self *serverStats) seedSpeedsAt(speeds map[string]float64, now time.Time) {
+	if self == nil || len(speeds) == 0 {
+		return
+	}
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	for url, speed := range speeds {
+		if speed <= 0 || math.IsNaN(speed) || math.IsInf(speed, 0) {
+			continue
+		}
+		st := self.byUrl[url]
+		if st == nil {
+			st = &serverStat{windows: make([]tokenBucket, len(dohServerWindows))}
+			self.byUrl[url] = st
+		}
+		st.latencyMs = speed
+		st.latencyAt = now
+	}
+}
+
+// latencyLocked returns a server's smoothed response time in milliseconds when
+// it is fresh and the server has a positive success score; stale timing (older
+// than the longest success window) or an untried server reads 0.
+func (self *serverStats) latencyLocked(url string, score float64, now time.Time) float64 {
+	if score <= 0 {
+		return 0
+	}
+	st := self.byUrl[url]
+	if st == nil || st.latencyMs <= 0 {
+		return 0
+	}
+	if dohServerWindows[len(dohServerWindows)-1] < now.Sub(st.latencyAt) {
+		return 0
+	}
+	return st.latencyMs
+}
+
+// dohServerWeight returns the weight of one server in the fan-out order: its
+// success score discounted by up to dohSpeedWeightFloor when it is slower than
+// fastestMs, plus the exploration floor. Untimed and untried servers keep
+// their old weight (floor + score).
+func dohServerWeight(score, latencyMs, fastestMs float64) float64 {
+	weight := score
+	if 0 < latencyMs && 0 < fastestMs {
+		factor := fastestMs / latencyMs
+		factor = max(dohSpeedWeightFloor, min(1, factor))
+		weight *= factor
+	}
+	return dohServerWeightFloor + weight
+}
+
+// speeds returns each known server's current smoothed successful response time
+// in milliseconds, fresh within the longest success window, for the owner to
+// persist and pass back as ServerSpeedSeed on the next construction.
+func (self *serverStats) speeds() map[string]float64 {
+	return self.speedsAt(time.Now())
+}
+
+func (self *serverStats) speedsAt(now time.Time) map[string]float64 {
+	if self == nil {
+		return nil
+	}
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	speeds := map[string]float64{}
+	for url := range self.byUrl {
+		if latencyMs := self.latencyLocked(url, self.scoreLocked(url, now), now); 0 < latencyMs {
+			speeds[url] = latencyMs
+		}
+	}
+	return speeds
+}
+
 // scores returns each known server's current summed trailing-window success estimate (the
 // fan-out order weights), for the owner to persist and pass back as ServerStatsSeed on the
 // next construction. Zero-score servers are omitted.
@@ -5160,24 +5334,36 @@ func (self *serverStats) orderAt(urls []string, now time.Time) []string {
 	}
 
 	type weighted struct {
-		url     string
-		key     float64
-		stalled bool
+		url       string
+		key       float64
+		stalled   bool
+		score     float64
+		latencyMs float64
 	}
 	ws := make([]weighted, len(ordered))
+	fastestMs := 0.0
 	self.lock.Lock()
 	for i, url := range ordered {
-		weight := dohServerWeightFloor + self.scoreLocked(url, now)
+		score := self.scoreLocked(url, now)
+		latencyMs := self.latencyLocked(url, score, now)
+		ws[i] = weighted{url: url, score: score, latencyMs: latencyMs, stalled: self.stalledLocked(url, now)}
+		if 0 < latencyMs && (fastestMs <= 0 || latencyMs < fastestMs) {
+			fastestMs = latencyMs
+		}
+	}
+	for i := range ws {
+		w := &ws[i]
+		weight := dohServerWeight(w.score, w.latencyMs, fastestMs)
 		var u float64
 		if self.draw != nil {
-			u = self.draw(url)
+			u = self.draw(w.url)
 		} else {
 			u = mathrand.Float64()
 		}
 		if u <= 0 {
 			u = math.SmallestNonzeroFloat64
 		}
-		ws[i] = weighted{url: url, key: math.Pow(u, 1/weight), stalled: self.stalledLocked(url, now)}
+		w.key = math.Pow(u, 1/weight)
 	}
 	self.lock.Unlock()
 

@@ -224,5 +224,6 @@ func builtInDohServerSettings(settings *DohSettings) *DohSettings {
 	copied.fixedServers = true
 	copied.NamedRemoteDohUrls = nil
 	copied.ServerStatsSeed = nil
+	copied.ServerSpeedSeed = nil
 	return &copied
 }
