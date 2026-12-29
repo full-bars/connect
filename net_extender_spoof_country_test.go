@@ -201,7 +201,7 @@ func TestSpoofDomainsForCountryRoundTripsACountryResource(t *testing.T) {
 
 	for _, countryCode := range []string{"ru", "RU", " Ru "} {
 		spoofDomains, listCountryCode := spoofDomainsForCountry(countryCode)
-		if !slices.Equal(spoofDomains, ruSpoofDomains) || listCountryCode != "ru" {
+		if !slices.Equal(spoofDomains.domains(), ruSpoofDomains) || listCountryCode != "ru" {
 			t.Fatalf("%q list = %v (%q), expected the ru list", countryCode, spoofDomains, listCountryCode)
 		}
 	}
@@ -261,7 +261,7 @@ func TestExtenderDirectorySpoofCountryCode(t *testing.T) {
 	if countryCode := directory.SpoofCountryCode(); countryCode != "ru" {
 		t.Fatalf("with no hint the country = %q, expected the network country", countryCode)
 	}
-	if spoofDomains, countryCode := directorySpoofDomains(directory); !slices.Equal(spoofDomains, []string{"one.ru.example"}) ||
+	if spoofDomains, countryCode := directorySpoofDomains(directory); !slices.Equal(spoofDomains.domains(), []string{"one.ru.example"}) ||
 		countryCode != "ru" {
 		t.Fatalf("with no hint the list = %v (%q), expected the ru list", spoofDomains, countryCode)
 	}
@@ -273,7 +273,7 @@ func TestExtenderDirectorySpoofCountryCode(t *testing.T) {
 	if countryCode := directory.SpoofCountryCode(); countryCode != "de" {
 		t.Fatalf("with a current hint the country = %q, expected the operator's", countryCode)
 	}
-	if spoofDomains, _ := directorySpoofDomains(directory); !slices.Equal(spoofDomains, []string{"one.de.example"}) {
+	if spoofDomains, _ := directorySpoofDomains(directory); !slices.Equal(spoofDomains.domains(), []string{"one.de.example"}) {
 		t.Fatalf("with a current hint the list = %v, expected the de list", spoofDomains)
 	}
 
@@ -299,7 +299,7 @@ func TestExtenderDirectorySpoofCountryCode(t *testing.T) {
 	}
 
 	// a nil directory places nothing
-	if spoofDomains, countryCode := directorySpoofDomains(nil); !slices.Equal(spoofDomains, []string{"global.example"}) ||
+	if spoofDomains, countryCode := directorySpoofDomains(nil); !slices.Equal(spoofDomains.domains(), []string{"global.example"}) ||
 		countryCode != "" {
 		t.Fatalf("a nil directory list = %v (%q), expected the global list", spoofDomains, countryCode)
 	}

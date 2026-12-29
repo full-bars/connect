@@ -203,7 +203,7 @@ func TestExtenderWebRtcDialerComesAfterDnsWithNoOuterName(t *testing.T) {
 	// the tcp shaping is drawn at random, so enough draws that a webrtc config
 	// taking it would show it
 	for range 64 {
-		extenderConfigs := extenderConfigsForCandidate(candidate, "", spoofDomains, "")
+		extenderConfigs := extenderConfigsForCandidate(candidate, "", newSpoofDomainList(spoofDomains), "")
 		var webRtcConfig *ExtenderConfig
 		for _, extenderConfig := range extenderConfigs {
 			if extenderConfig.Profile.ConnectMode == ExtenderConnectModeWebRtc {
