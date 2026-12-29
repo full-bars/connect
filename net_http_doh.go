@@ -3612,6 +3612,17 @@ func waitDohLaunchStagger(
 	stop <-chan struct{},
 	stagger time.Duration,
 ) bool {
+	return waitDohLaunchStaggerAdvance(ctx, stop, nil, stagger)
+}
+
+// waitDohLaunchStaggerAdvance waits for the next hedge wave, advancing as soon
+// as every launched server has completed and failed.
+func waitDohLaunchStaggerAdvance(
+	ctx context.Context,
+	stop <-chan struct{},
+	nextWave <-chan struct{},
+	stagger time.Duration,
+) bool {
 	if stagger <= 0 {
 		return true
 	}
@@ -3619,6 +3630,8 @@ func waitDohLaunchStagger(
 	defer timer.Stop()
 	select {
 	case <-timer.C:
+		return true
+	case <-nextWave:
 		return true
 	case <-stop:
 		return false
@@ -3841,6 +3854,9 @@ func (self *dohClient) queryResultPass(
 
 	// closed once a last resort is held: the other servers are asked at once
 	hurry := make(chan struct{})
+	// signaled when all launched servers have failed, so the next server launches
+	// immediately instead of waiting out the full stagger after a refusal
+	nextWave := make(chan struct{}, 1)
 
 	// launcher: start one server-wave per stagger interval (in launch order) until an early
 	// server wins (stop), the deadline passes, or every server has been launched.
@@ -3850,6 +3866,8 @@ func (self *dohClient) queryResultPass(
 				timer := time.NewTimer(stagger)
 				select {
 				case <-timer.C:
+				case <-nextWave:
+					timer.Stop()
 				case <-hurry:
 					timer.Stop()
 				case <-stop:
@@ -3954,6 +3972,7 @@ func (self *dohClient) queryResultPass(
 			Server: missServer,
 		}
 	}
+	completed := 0
 	for range queryCount {
 		select {
 		case <-queryCtx.Done():
@@ -3965,6 +3984,13 @@ func (self *dohClient) queryResultPass(
 		case <-lastResortTimer:
 			return ended(false)
 		case result := <-receiveResults:
+			completed += 1
+			if completed >= int(fanOut.launched.Load()) {
+				select {
+				case nextWave <- struct{}{}:
+				default:
+				}
+			}
 			stalls.completed(result.Server)
 			maps.Copy(mergedResult.AddrTtls, result.AddrTtls)
 			for _, txt := range result.Txts {
@@ -4317,9 +4343,13 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 	// the servers a deadline finds unanswered are stalled (see queryResult)
 	stalls := newDohFanOutStalls()
 
+	// signaled when all launched servers have failed, so the next server launches
+	// immediately instead of waiting out the full stagger after a refusal
+	nextWave := make(chan struct{}, 1)
+
 	go HandleError(func() {
 		for waveIndex, wave := range waves {
-			if 0 < waveIndex && !waitDohLaunchStagger(queryCtx, stop, stagger) {
+			if 0 < waveIndex && !waitDohLaunchStaggerAdvance(queryCtx, stop, nextWave, stagger) {
 				return
 			}
 			primary := pathWarm && waveIndex == 0
@@ -4365,6 +4395,7 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 	})
 
 	responded := false
+	completed := 0
 	for range ordered {
 		select {
 		case <-queryCtx.Done():
@@ -4379,6 +4410,13 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 				exhausted: self.exhausted(ctx, fanOut, responded, true),
 			}
 		case result := <-results:
+			completed += 1
+			if completed >= int(fanOut.launched.Load()) {
+				select {
+				case nextWave <- struct{}{}:
+				default:
+				}
+			}
 			stalls.completed(result.server)
 			responded = responded || result.responded
 			if result.usable {
