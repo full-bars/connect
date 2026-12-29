@@ -1085,17 +1085,26 @@ type peerEncryptionSession struct {
 	manager *EncryptionSessionManager
 
 	// pqeOpenReported is set once this session's first established epoch is
-	// reported to the manager's PQE tracker; pqeWasOpen persists that epoch's
-	// key-exchange family so close() reports the matching family exactly once.
+	// reported to the manager's PQE tracker; pqeWasOpen is the family the
+	// session is active under, so close() takes it out of the same count. A
+	// rekey can change it.
 	pqeOpenReported bool
 	pqeWasOpen      bool
+	// closed is set by closeWithCause. Guarded by stateLock.
+	closed bool
 	// everVerified stays set after close, and served is set once application
 	// frames are delivered from the peer. Both feed the manager's peerVisit.
 	everVerified bool
-	served       atomic.Bool
-	client       *Client
-	peerId       Id // the other client's ClientId; the session is shared across every transport/route/stream to this peer
-	role         sequenceTlsRole
+	// visitEnded is set when this session left its peer's visit, so a late
+	// report from it does not touch a newer visit. Guarded by manager.stateLock.
+	visitEnded bool
+	// verifiedCounted says this session is in its visit's verifiedLive count.
+	// Guarded by manager.stateLock.
+	verifiedCounted bool
+	served          atomic.Bool
+	client          *Client
+	peerId          Id // the other client's ClientId; the session is shared across every transport/route/stream to this peer
+	role            sequenceTlsRole
 	// companion is this session's identity companion (see the file header),
 	// stamped onto every EncryptedControl it emits. Client role: the creating
 	// SendSequence's flag. Server role: the initiator's bit from the inbound
@@ -1249,6 +1258,9 @@ type peerEncryptionSession struct {
 	// matched but before that match is recorded.
 	afterSealingEpochForTest      func()
 	beforeCertVerifiedMarkForTest func()
+	// afterIdentityPromotedForTest runs after a verified epoch is promoted and
+	// before the post-promotion check, so a test can supersede it in between.
+	afterIdentityPromotedForTest func()
 	// peerClientPublicKey is the peer's long-lived Ed25519 public identity key,
 	// set via `SetPeerClientPublicKey` (from the SendSequence after a contract
 	// for the peer arrives). nil until a contract has been seen; until then any
@@ -2279,6 +2291,7 @@ func (self *peerEncryptionSession) maybeVerifyPendingPeerIdentityProof(e *tlsHan
 	// set under the lock when e is promoted, for the capability evidence below
 	sealed := false
 	sealedCurveId := tls.CurveID(0)
+	becameVerified := false
 	applied, identityFailed := func() (bool, bool) {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
@@ -2299,6 +2312,13 @@ func (self *peerEncryptionSession) maybeVerifyPendingPeerIdentityProof(e *tlsHan
 			// win; establishing a stale epoch would serve an outdated cipher.
 			if self.epoch == e {
 				self.markEstablishedWithLock(e)
+				// Sticky while still holding the lock that promoted the epoch:
+				// a restart may supersede e before the post-promotion check
+				// below, and the visit must still count as verified.
+				if !self.everVerified {
+					self.everVerified = true
+					becameVerified = true
+				}
 				sealed = true
 				sealedCurveId = e.negotiatedCurveId
 			}
@@ -2328,8 +2348,30 @@ func (self *peerEncryptionSession) maybeVerifyPendingPeerIdentityProof(e *tlsHan
 	if !applied {
 		return
 	}
+	if becameVerified && self.manager != nil {
+		// the visit leaves the live TLS-only count as soon as a session of the
+		// peer verifies, even when a restart supersedes this epoch below
+		self.manager.noteSessionVerified(self)
+	}
 	self.notifyIdleStateChanged()
 	if ok {
+		if self.afterIdentityPromotedForTest != nil {
+			self.afterIdentityPromotedForTest()
+		}
+		// Report the open only when this epoch actually won promotion (self.epoch
+		// == e). A stale/losing epoch that verifies identity first must not consume
+		// the per-session once-guard or log "e2e session up" for a handshake that
+		// will be superseded.
+		promoted := false
+		self.stateLock.Lock()
+		if self.epoch == e {
+			promoted = true
+		}
+		self.stateLock.Unlock()
+		if !promoted {
+			self.client.log.V(1).Infof("[tls]%s peer identity proof verified for superseded epoch — not promoted\n", self.logTag)
+			return
+		}
 		if self.manager != nil {
 			self.manager.recordIdentityMode(identityMode)
 		}
@@ -2338,18 +2380,34 @@ func (self *peerEncryptionSession) maybeVerifyPendingPeerIdentityProof(e *tlsHan
 		self.client.log.Infof("[tls]%s peer identity proof verified (identity %s) — cipher is now usable\n", self.logTag, identityMode)
 		// Report the session open once, keyed by the first verified epoch's
 		// negotiated family, so a repeat verification cannot double-count.
-		var reportOpen bool
-		self.stateLock.Lock()
-		if !self.pqeOpenReported {
-			self.pqeOpenReported = true
-			self.everVerified = true
-			self.pqeWasOpen = self.pqeOfEpoch(e)
-			reportOpen = true
-		}
-		self.stateLock.Unlock()
-		if reportOpen && self.manager != nil {
-			self.manager.notePqeSession(self.pqeWasOpen)
-			self.manager.noteSessionVerified(self.peerId)
+		if manager := self.manager; manager != nil {
+			var reportOpen bool
+			self.stateLock.Lock()
+			if !self.pqeOpenReported {
+				self.pqeOpenReported = true
+				self.everVerified = true
+				self.pqeWasOpen = self.pqeOfEpoch(e)
+				reportOpen = true
+			}
+			// a rekey can negotiate the other family, so the active count
+			// follows the epoch in use; the opened totals keep the first one
+			if pqe := self.pqeOfEpoch(e); !reportOpen && pqe != self.pqeWasOpen && !self.closed {
+				self.pqeWasOpen = pqe
+				if manager.pqeTracker != nil {
+					manager.pqeTracker.NoteFamilyChange(pqe)
+				}
+			}
+			// The tracker lock is a leaf. Recording under stateLock keeps the
+			// open ahead of the close, and a session that closed first is
+			// opened and closed at once, so it does not stay active.
+			if reportOpen {
+				manager.notePqeSession(self.pqeWasOpen)
+				if self.closed {
+					self.pqeOpenReported = false
+					manager.notePqeSessionClose(self.pqeWasOpen)
+				}
+			}
+			self.stateLock.Unlock()
 		}
 		if sealed && self.role == sequenceTlsRoleClient {
 			// capability evidence for a session this client initiated, as the
@@ -3423,7 +3481,7 @@ func (self *peerEncryptionSession) noteServed() {
 		return
 	}
 	if self.manager != nil {
-		self.manager.noteSessionServed(self.peerId)
+		self.manager.noteSessionServed(self)
 	}
 }
 
@@ -3592,6 +3650,7 @@ func (self *peerEncryptionSession) closeWithCause(owner *tlsCancellationOwner) {
 	var wasPQE bool
 	var report bool
 	self.stateLock.Lock()
+	self.closed = true
 	if self.pqeOpenReported {
 		self.pqeOpenReported = false
 		wasPQE = self.pqeWasOpen
@@ -3712,8 +3771,11 @@ func (self *peerEncryptionSession) pqeTag() string {
 type peerVisit struct {
 	sessions         int
 	served, verified bool
-	// liveCounted says this peer is currently in the tracker's live TLS-only
-	// count: it has been served and has no verified end to end session.
+	// verifiedLive counts the visit's current sessions that verified. verified
+	// is sticky for the visit and decides the count made when the peer leaves.
+	verifiedLive int
+	// liveCounted says whether this peer is in the tracker's live TLS-only
+	// count: it has been served and none of its current sessions is verified.
 	liveCounted bool
 }
 
@@ -3733,6 +3795,7 @@ func (self *EncryptionSessionManager) startVisitWithLock(peerId Id) {
 // endVisitWithLock removes a session from the peer's visit. When the last one
 // goes, a peer that was served and never verified is counted as TLS only.
 func (self *EncryptionSessionManager) endVisitWithLock(session *peerEncryptionSession) {
+	session.visitEnded = true
 	visit := self.visits[session.peerId]
 	if visit == nil {
 		return
@@ -3741,6 +3804,10 @@ func (self *EncryptionSessionManager) endVisitWithLock(session *peerEncryptionSe
 	visit.verified = visit.verified || session.everVerified
 	session.stateLock.Unlock()
 	visit.served = visit.served || session.served.Load()
+	if session.verifiedCounted {
+		session.verifiedCounted = false
+		visit.verifiedLive--
+	}
 	visit.sessions--
 	if 0 < visit.sessions {
 		self.syncVisitTLSOnlyLiveWithLock(visit)
@@ -3759,13 +3826,14 @@ func (self *EncryptionSessionManager) endVisitWithLock(session *peerEncryptionSe
 }
 
 // syncVisitTLSOnlyLiveWithLock keeps the tracker's live TLS-only peer count in
-// step with one visit: a peer counts while it has been served and no session
-// of its visit has verified. Caller holds stateLock.
+// step with one visit: a peer counts while it has been served and none of its
+// current sessions is verified, so it counts again when its verified session
+// closes and another one stays. Caller holds stateLock.
 func (self *EncryptionSessionManager) syncVisitTLSOnlyLiveWithLock(visit *peerVisit) {
 	if self.pqeTracker == nil {
 		return
 	}
-	want := visit.served && !visit.verified
+	want := visit.served && visit.verifiedLive == 0
 	if want == visit.liveCounted {
 		return
 	}
@@ -3780,11 +3848,11 @@ func (self *EncryptionSessionManager) syncVisitTLSOnlyLiveWithLock(visit *peerVi
 // noteSessionServed records that a session delivered application frames from
 // its peer, so the peer enters the live TLS-only count unless one of its
 // sessions has verified an end to end session.
-func (self *EncryptionSessionManager) noteSessionServed(peerId Id) {
+func (self *EncryptionSessionManager) noteSessionServed(session *peerEncryptionSession) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	visit := self.visits[peerId]
-	if visit == nil {
+	visit := self.visits[session.peerId]
+	if visit == nil || session.visitEnded {
 		return
 	}
 	visit.served = true
@@ -3793,14 +3861,18 @@ func (self *EncryptionSessionManager) noteSessionServed(peerId Id) {
 
 // noteSessionVerified records that a session verified its peer's identity, so
 // the peer leaves the live TLS-only count.
-func (self *EncryptionSessionManager) noteSessionVerified(peerId Id) {
+func (self *EncryptionSessionManager) noteSessionVerified(session *peerEncryptionSession) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	visit := self.visits[peerId]
-	if visit == nil {
+	visit := self.visits[session.peerId]
+	if visit == nil || session.visitEnded {
 		return
 	}
 	visit.verified = true
+	if !session.verifiedCounted {
+		session.verifiedCounted = true
+		visit.verifiedLive++
+	}
 	self.syncVisitTLSOnlyLiveWithLock(visit)
 }
 

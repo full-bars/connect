@@ -98,7 +98,7 @@ func TestTLSOnlyLiveCountTracksVisits(t *testing.T) {
 		if got := live(m); got != 1 {
 			t.Fatal("after served", got)
 		}
-		m.noteSessionVerified(peerId)
+		m.noteSessionVerified(s)
 		if got := live(m); got != 0 {
 			t.Fatal("after verify", got)
 		}
@@ -114,7 +114,7 @@ func TestTLSOnlyLiveCountTracksVisits(t *testing.T) {
 		m := newManager()
 		peerId := NewId()
 		s := m.Acquire(peerId, sequenceTlsRoleServer, false)
-		m.noteSessionVerified(peerId)
+		m.noteSessionVerified(s)
 		s.noteServed()
 		if got := live(m); got != 0 {
 			t.Fatal("verified peer entered", got)
@@ -196,7 +196,7 @@ func TestTLSOnlyLiveCountTracksVisits(t *testing.T) {
 		if got := live(m); got != 2 {
 			t.Fatal("two peers", got)
 		}
-		m.noteSessionVerified(a)
+		m.noteSessionVerified(sa)
 		if got := live(m); got != 1 {
 			t.Fatal("one verified", got)
 		}
@@ -208,6 +208,161 @@ func TestTLSOnlyLiveCountTracksVisits(t *testing.T) {
 			t.Fatal("after both leave", c.ActiveTLSOnly, c.TLSOnlyLifetime)
 		}
 	})
+}
+
+// A visit whose epoch was verified and promoted stays verified even when a
+// restart supersedes the epoch before the post-promotion check: it must not
+// be counted as TLS-only.
+func TestTLSOnlyVerifiedWhenEpochSupersededAfterPromotion(t *testing.T) {
+	sess, _, _, peerPriv, cleanup := newTestSessionForIdentityProof(t)
+	defer cleanup()
+
+	original := sess.epoch
+	replacement := &tlsHandshakeEpoch{handshakeDone: make(chan struct{})}
+	sess.afterIdentityPromotedForTest = func() {
+		sess.stateLock.Lock()
+		sess.epoch = replacement
+		sess.stateLock.Unlock()
+	}
+	peerPub := peerPriv.Public().(ed25519.PublicKey)
+	proof := ed25519.Sign(peerPriv, original.tlsExporter)
+	sess.receivePeerIdentityProof(proof)
+	sess.SetPeerClientPublicKey(peerPub)
+
+	sess.stateLock.Lock()
+	defer sess.stateLock.Unlock()
+	if sess.establishedEpoch != original {
+		t.Fatalf("established epoch = %v, want the verified epoch promoted", sess.establishedEpoch)
+	}
+	if sess.epoch != replacement {
+		t.Fatal("test did not supersede the epoch after promotion")
+	}
+	if !sess.everVerified {
+		t.Fatal("verified promoted epoch did not mark the visit verified")
+	}
+}
+
+// An epoch superseded before promotion still must not mark the visit verified.
+func TestTLSOnlyEpochSupersededBeforePromotionNotVerified(t *testing.T) {
+	sess, _, _, peerPriv, cleanup := newTestSessionForIdentityProof(t)
+	defer cleanup()
+
+	peerPub := peerPriv.Public().(ed25519.PublicKey)
+	sess.SetPeerClientPublicKey(peerPub)
+	stale := sess.epoch
+	replacement := &tlsHandshakeEpoch{handshakeDone: make(chan struct{})}
+	sess.stateLock.Lock()
+	stale.pendingPeerIdentityProof = ed25519.Sign(peerPriv, stale.tlsExporter)
+	sess.epoch = replacement
+	sess.stateLock.Unlock()
+
+	sess.maybeVerifyPendingPeerIdentityProof(stale)
+
+	sess.stateLock.Lock()
+	defer sess.stateLock.Unlock()
+	if !stale.peerIdentityVerified {
+		t.Fatal("stale epoch proof did not verify")
+	}
+	if sess.establishedEpoch != nil {
+		t.Fatal("stale epoch was promoted")
+	}
+	if sess.everVerified {
+		t.Fatal("superseded epoch marked the visit verified")
+	}
+}
+
+// A late report from a session that already left must not change the count of
+// the same peer's next visit.
+func TestTLSOnlyLateReportIgnoredByNextVisit(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := NewClientWithDefaults(ctx, NewId(), NewNoContractClientOob())
+	defer client.Cancel()
+	settings := DefaultEncryptionSettings()
+	settings.Mode = EncryptionModeOpportunistic
+	manager := NewEncryptionSessionManager(ctx, client, nil, settings)
+	peerId := NewId()
+	old := manager.Acquire(peerId, sequenceTlsRoleServer, false)
+	old.Release()
+	waitForSessionCount(t, manager, 0)
+	next := manager.Acquire(peerId, sequenceTlsRoleServer, false)
+	defer next.Release()
+	old.noteServed()
+	if n := manager.PQECounts().ActiveTLSOnly; n != 0 {
+		t.Fatal("late served report counted for the next visit", n)
+	}
+	next.noteServed()
+	manager.noteSessionVerified(old)
+	if n := manager.PQECounts().ActiveTLSOnly; n != 1 {
+		t.Fatal("late verified report hid the next visit", n)
+	}
+}
+
+// A peer counts live again when its verified session closes and an unverified
+// one stays. The count made when it leaves still skips a visit that verified.
+func TestTLSOnlyLiveReturnsWhenVerifiedSessionCloses(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := NewClientWithDefaults(ctx, NewId(), NewNoContractClientOob())
+	defer client.Cancel()
+	settings := DefaultEncryptionSettings()
+	settings.Mode = EncryptionModeOpportunistic
+	manager := NewEncryptionSessionManager(ctx, client, nil, settings)
+	peerId := NewId()
+	verified := manager.Acquire(peerId, sequenceTlsRoleServer, false)
+	plain := manager.Acquire(peerId, sequenceTlsRoleServer, true)
+	manager.noteSessionVerified(verified)
+	manager.noteSessionVerified(verified)
+	plain.noteServed()
+	if n := manager.PQECounts().ActiveTLSOnly; n != 0 {
+		t.Fatal("counted beside a verified session", n)
+	}
+	verified.Release()
+	waitForSessionCount(t, manager, 1)
+	if n := manager.PQECounts().ActiveTLSOnly; n != 1 {
+		t.Fatal("hidden after the verified session closed", n)
+	}
+	plain.Release()
+	waitForSessionCount(t, manager, 0)
+	if c := manager.PQECounts(); c.ActiveTLSOnly != 0 || c.TLSOnlyLifetime != 0 {
+		t.Fatal("after the visit", c.ActiveTLSOnly, c.TLSOnlyLifetime)
+	}
+}
+
+// A session that closes between promotion and the open report counts as opened
+// and does not stay in the active count.
+func TestCloseDuringPromotionLeavesNoActiveSession(t *testing.T) {
+	sess, _, _, peerPriv, cleanup := newTestSessionForIdentityProof(t)
+	defer cleanup()
+	sess.afterIdentityPromotedForTest = func() { sess.close() }
+	sess.SetPeerClientPublicKey(peerPriv.Public().(ed25519.PublicKey))
+	sess.receivePeerIdentityProof(ed25519.Sign(peerPriv, sess.epoch.tlsExporter))
+	c := sess.manager.PQECounts()
+	if c.ActivePQE+c.ActiveClas != 0 || c.PQELifetime+c.ClasLifetime != 1 {
+		t.Fatalf("active %d/%d opened %d/%d, want none active and one opened", c.ActivePQE, c.ActiveClas, c.PQELifetime, c.ClasLifetime)
+	}
+}
+
+// The active count follows the family a rekey negotiated, and the close takes
+// the session out of that family. The test epoch has no curve, so it reads as
+// classical.
+func TestActiveFamilyFollowsRekey(t *testing.T) {
+	sess, _, _, peerPriv, cleanup := newTestSessionForIdentityProof(t)
+	defer cleanup()
+	sess.stateLock.Lock()
+	sess.pqeOpenReported, sess.pqeWasOpen = true, true
+	sess.stateLock.Unlock()
+	sess.manager.notePqeSession(true)
+	sess.SetPeerClientPublicKey(peerPriv.Public().(ed25519.PublicKey))
+	sess.receivePeerIdentityProof(ed25519.Sign(peerPriv, sess.epoch.tlsExporter))
+	c := sess.manager.PQECounts()
+	if c.ActivePQE != 0 || c.ActiveClas != 1 || c.PQELifetime != 1 || c.ClasLifetime != 0 {
+		t.Fatalf("after rekey active %d/%d opened %d/%d, want 0/1 and 1/0", c.ActivePQE, c.ActiveClas, c.PQELifetime, c.ClasLifetime)
+	}
+	sess.close()
+	if c := sess.manager.PQECounts(); c.ActivePQE+c.ActiveClas != 0 {
+		t.Fatalf("after close active %d/%d", c.ActivePQE, c.ActiveClas)
+	}
 }
 
 // waitForSessionCount waits for session goroutines to finish their exit.
