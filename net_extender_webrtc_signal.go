@@ -433,6 +433,20 @@ func (self *WebRtcManager) ExtenderCarrierSignalingStats() WebRtcExtenderSignali
 	return self.extenderCarrier.stats()
 }
 
+// ExtenderCarrierSignaling reports whether the signaling of the webrtc carrier can
+// reach this device's client now, with a channel that closes when that changes.
+func (self *WebRtcManager) ExtenderCarrierSignaling() (connected bool, change <-chan struct{}) {
+	if sender, ok := self.signalSender.(signalConnectionSender); ok {
+		return sender.signalConnection()
+	}
+	return true, nil
+}
+
+// A signal sender that can report whether its client is connected to the exchange.
+type signalConnectionSender interface {
+	signalConnection() (connected bool, change <-chan struct{})
+}
+
 // HasExtenderCarrierAnswerer reports whether an extender answerer is
 // installed, which is whether this client serves the webrtc carrier.
 func (self *WebRtcManager) HasExtenderCarrierAnswerer() bool {

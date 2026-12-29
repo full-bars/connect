@@ -119,6 +119,12 @@ func NewClientSignalSender(client *Client) *ClientSignalSender {
 	}
 }
 
+// signalConnection reports whether this client has a live connection to the
+// exchange and a channel that closes when that changes.
+func (self *ClientSignalSender) signalConnection() (bool, <-chan struct{}) {
+	return self.client.RouteManager().ActiveTransportNotify()
+}
+
 // signalSendNonBlocking marks a signal send that originates on a receive
 // path (a peer's inbound signal producing a response). Per the receive
 // contract (CODESTYLE: receive callbacks must not block), such sends use
