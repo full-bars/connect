@@ -41,6 +41,19 @@ const defaultWebRtcExtenderCarrierOpenTimeout = 30 * time.Second
 // Offers answered at once by one extender when the settings leave it zero.
 const defaultWebRtcExtenderCarrierAnswerConcurrency = 8
 
+// Answered sessions (negotiating or serving) one extender allows at once when
+// the settings leave it zero. Each holds a peer connection, its sockets and
+// its gather traffic until the handler returns or the open bound passes.
+const defaultWebRtcExtenderCarrierMaxAnsweredSessions = 64
+
+// Answered sessions one dialer source allows at once when the settings leave
+// it zero. A legitimate client holds a few streams to one extender.
+const defaultWebRtcExtenderCarrierMaxAnsweredSessionsPerSource = 8
+
+// signal byte cap for an encoded offer, checked before decoding it in the
+// signaling (an SDP with escaped newlines is larger than the SDP itself).
+const maxWebRtcExtenderOfferSignalByteCount = 64 * 1024
+
 // ErrWebRtcExtenderCarrierUnavailable is the dial of a webrtc profile through
 // connect settings that carry no carrier (ConnectSettings.WebRtcExtenderCarrier),
 // or through one that is closed or not built for this platform.
@@ -78,9 +91,11 @@ type WebRtcExtenderStreamHandler interface {
 // WebRtcExtenderOfferAnswerer answers one dialer offer on an extender, which
 // the extender role installs on its client's manager
 // (WebRtcManager.SetExtenderCarrierAnswerer). The carrier implements it
-// (WebRtcExtenderCarrier.Answerer).
+// (WebRtcExtenderCarrier.Answerer). The returned channel closes once the
+// session's peer connection is released, which is how the signaling holds
+// its session bound from admission until the handler returns.
 type WebRtcExtenderOfferAnswerer interface {
-	AnswerWebRtcExtenderOffer(ctx context.Context, offer webrtc.SessionDescription) (webrtc.SessionDescription, error)
+	AnswerWebRtcExtenderOffer(ctx context.Context, offer webrtc.SessionDescription) (webrtc.SessionDescription, <-chan struct{}, error)
 }
 
 // WebRtcExtenderSignalingStats counts what the signaling refused, which a
@@ -88,7 +103,7 @@ type WebRtcExtenderOfferAnswerer interface {
 type WebRtcExtenderSignalingStats struct {
 	// offers that arrived with no answerer installed
 	UnansweredOfferCount uint64
-	// offers dropped at the answer concurrency bound
+	// offers dropped at the answer concurrency or answered-session bound
 	DroppedOfferCount uint64
 	// answers for a stream no dial was waiting on
 	UnknownAnswerCount uint64
@@ -103,11 +118,13 @@ type webRtcExtenderSignaling struct {
 	signalSender SignalSender
 	settings     *WebRtcSettings
 
-	stateLock         sync.Mutex
-	closed            bool
-	answerer          WebRtcExtenderOfferAnswerer
-	answerWorkerCount int
-	waiters           map[peerConnKey]chan *protocol.ExchangeSignal
+	stateLock               sync.Mutex
+	closed                  bool
+	answerer                WebRtcExtenderOfferAnswerer
+	answerWorkerCount       int
+	answeredSessionCount    int
+	answeredSessionBySource map[Id]int
+	waiters                 map[peerConnKey]chan *protocol.ExchangeSignal
 
 	unansweredOfferCount atomic.Uint64
 	droppedOfferCount    atomic.Uint64
@@ -128,11 +145,12 @@ func newWebRtcExtenderSignaling(
 	settings *WebRtcSettings,
 ) *webRtcExtenderSignaling {
 	return &webRtcExtenderSignaling{
-		ctx:          ctx,
-		log:          log,
-		signalSender: signalSender,
-		settings:     settings,
-		waiters:      map[peerConnKey]chan *protocol.ExchangeSignal{},
+		ctx:                     ctx,
+		log:                     log,
+		signalSender:            signalSender,
+		settings:                settings,
+		waiters:                 map[peerConnKey]chan *protocol.ExchangeSignal{},
+		answeredSessionBySource: map[Id]int{},
 	}
 }
 
@@ -141,6 +159,20 @@ func (self *webRtcExtenderSignaling) answerConcurrency() int {
 		return self.settings.ExtenderCarrierAnswerConcurrency
 	}
 	return defaultWebRtcExtenderCarrierAnswerConcurrency
+}
+
+func (self *webRtcExtenderSignaling) answeredSessionLimit() int {
+	if self.settings != nil && 0 < self.settings.ExtenderCarrierMaxAnsweredSessions {
+		return self.settings.ExtenderCarrierMaxAnsweredSessions
+	}
+	return defaultWebRtcExtenderCarrierMaxAnsweredSessions
+}
+
+func (self *webRtcExtenderSignaling) answeredSessionLimitPerSource() int {
+	if self.settings != nil && 0 < self.settings.ExtenderCarrierMaxAnsweredSessionsPerSource {
+		return self.settings.ExtenderCarrierMaxAnsweredSessionsPerSource
+	}
+	return defaultWebRtcExtenderCarrierMaxAnsweredSessionsPerSource
 }
 
 // close refuses every later offer and wakes every waiting dial; the manager
@@ -222,10 +254,14 @@ func (self *webRtcExtenderSignaling) receiveOffer(
 			return
 		}
 		answerer = self.answerer
-		if self.answerConcurrency() <= self.answerWorkerCount {
+		if self.answerConcurrency() <= self.answerWorkerCount ||
+			self.answeredSessionLimit() <= self.answeredSessionCount ||
+			self.answeredSessionLimitPerSource() <= self.answeredSessionBySource[source.SourceId] {
 			return
 		}
 		self.answerWorkerCount += 1
+		self.answeredSessionCount += 1
+		self.answeredSessionBySource[source.SourceId] += 1
 		admitted = true
 	}()
 	if answerer == nil {
@@ -251,6 +287,27 @@ func (self *webRtcExtenderSignaling) receiveOffer(
 	}()
 }
 
+// webRtcExtenderAnswerErrorClass names a failed answer by one of a closed set
+// of classes. The raw error can quote a candidate address from the client's
+// offer, so it is never logged (the extender scrubs connection errors the
+// same way in extender/extender_error.go).
+func webRtcExtenderAnswerErrorClass(err error) string {
+	switch {
+	case err == nil:
+		return "none"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, errWebRtcExtenderOfferTooLarge):
+		return "offer too large"
+	case errors.Is(err, ErrWebRtcExtenderCarrierUnavailable):
+		return "carrier unavailable"
+	default:
+		return "answer failed"
+	}
+}
+
 // answer runs one offer through the answerer and sends the answer back to
 // the dialer under the same stream id.
 func (self *webRtcExtenderSignaling) answer(
@@ -260,23 +317,56 @@ func (self *webRtcExtenderSignaling) answer(
 	streamId Id,
 	signal *protocol.ExchangeSignal,
 ) {
+	// the session slot admitted this offer is held until the answerer's peer
+	// connection is released, not merely until the SDP answer returns
+	releaseSession := func() {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		if 0 < self.answeredSessionCount {
+			self.answeredSessionCount -= 1
+		}
+		if n := self.answeredSessionBySource[source.SourceId] - 1; 0 < n {
+			self.answeredSessionBySource[source.SourceId] = n
+		} else {
+			delete(self.answeredSessionBySource, source.SourceId)
+		}
+	}
 	var offer webrtc.SessionDescription
-	if err := json.Unmarshal(signal.Sdp, &offer); err != nil {
+	if maxWebRtcExtenderOfferSignalByteCount < len(signal.Sdp) || json.Unmarshal(signal.Sdp, &offer) != nil {
 		self.failedAnswerCount.Add(1)
+		releaseSession()
 		return
 	}
-	answer, err := answerer.AnswerWebRtcExtenderOffer(self.ctx, offer)
+	answer, done, err := answerer.AnswerWebRtcExtenderOffer(self.ctx, offer)
 	if err != nil {
 		self.failedAnswerCount.Add(1)
+		releaseSession()
 		if self.log.V(1).Enabled() {
-			self.log.Infof("[extender-webrtc]answer err = %s\n", err)
+			self.log.Infof("[extender-webrtc]answer err = %s\n", webRtcExtenderAnswerErrorClass(err))
 		}
 		return
 	}
 	answerBytes, err := json.Marshal(&answer)
 	if err != nil {
 		self.failedAnswerCount.Add(1)
+		releaseSession()
 		return
+	}
+	if done == nil {
+		releaseSession()
+	} else {
+		select {
+		case <-done:
+			releaseSession()
+		default:
+			go func() {
+				select {
+				case <-done:
+				case <-self.ctx.Done():
+				}
+				releaseSession()
+			}()
+		}
 	}
 	// the reply rides the companion of the dialer's contract, as a passive
 	// p2p peer's answer does, so it is deliverable whatever the dialer holds

@@ -959,8 +959,10 @@ func defaultWebRtcSettingsWithMemoryTarget(memoryTargetByteCount ByteCount) *Web
 		IceServerPoolUrls:    defaultStunServerUrls,
 		IceServerSampleCount: defaultIceServerSampleCount,
 
-		ExtenderCarrierAnswerConcurrency: defaultWebRtcExtenderCarrierAnswerConcurrency,
-		ExtenderCarrierOpenTimeout:       defaultWebRtcExtenderCarrierOpenTimeout,
+		ExtenderCarrierAnswerConcurrency:            defaultWebRtcExtenderCarrierAnswerConcurrency,
+		ExtenderCarrierMaxAnsweredSessions:          defaultWebRtcExtenderCarrierMaxAnsweredSessions,
+		ExtenderCarrierMaxAnsweredSessionsPerSource: defaultWebRtcExtenderCarrierMaxAnsweredSessionsPerSource,
+		ExtenderCarrierOpenTimeout:                  defaultWebRtcExtenderCarrierOpenTimeout,
 	}
 }
 
@@ -1152,6 +1154,12 @@ type WebRtcSettings struct {
 	// is seconds of work, so offers past the bound are dropped and counted
 	// rather than queued. <= 0 takes the default of 8.
 	ExtenderCarrierAnswerConcurrency int
+	// ExtenderCarrierMaxAnsweredSessions bounds the answered carrier sessions
+	// (negotiating or serving) on one extender; zero takes the default.
+	ExtenderCarrierMaxAnsweredSessions int
+	// ExtenderCarrierMaxAnsweredSessionsPerSource bounds the answered carrier
+	// sessions one dialer source holds at once; zero takes the default.
+	ExtenderCarrierMaxAnsweredSessionsPerSource int
 	// ExtenderCarrierOpenTimeout bounds the wait for the carrier's data
 	// channel to open once the SDP exchange is done, on both sides
 	// (net_extender_webrtc.go). <= 0 takes the default of 30 s.
@@ -1175,64 +1183,91 @@ func webRtcDataChannelInit(settings *WebRtcSettings) *webrtc.DataChannelInit {
 // (stdout), bypassing per-client logging entirely.
 // pion levels map: Error->Errorf, Warn->Warningf, Info->V(1), Debug/Trace->V(2).
 type pionLoggerFactory struct {
-	log Logger
+	log       Logger
+	errorOnly bool
 }
 
 func (self *pionLoggerFactory) NewLogger(scope string) logging.LeveledLogger {
 	return &pionLeveledLogger{
-		log:   self.log,
-		scope: scope,
+		log:       self.log,
+		scope:     scope,
+		errorOnly: self.errorOnly,
 	}
 }
 
 type pionLeveledLogger struct {
-	log   Logger
-	scope string
+	log       Logger
+	scope     string
+	errorOnly bool
 }
 
 func (self *pionLeveledLogger) Trace(msg string) {
-	if self.log.V(2).Enabled() {
-		self.log.Infof("[pion:%s]%s", self.scope, msg)
+	if self.errorOnly {
+		return
+	}
+	if v := self.log.V(2); v.Enabled() {
+		v.Infof("[pion:%s]%s", self.scope, msg)
 	}
 }
 
 func (self *pionLeveledLogger) Tracef(format string, args ...any) {
+	if self.errorOnly {
+		return
+	}
 	if v := self.log.V(2); v.Enabled() {
 		v.Infof("[pion:"+self.scope+"]"+format, args...)
 	}
 }
 
 func (self *pionLeveledLogger) Debug(msg string) {
-	if self.log.V(2).Enabled() {
-		self.log.Infof("[pion:%s]%s", self.scope, msg)
+	if self.errorOnly {
+		return
+	}
+	if v := self.log.V(2); v.Enabled() {
+		v.Infof("[pion:%s]%s", self.scope, msg)
 	}
 }
 
 func (self *pionLeveledLogger) Debugf(format string, args ...any) {
+	if self.errorOnly {
+		return
+	}
 	if v := self.log.V(2); v.Enabled() {
 		v.Infof("[pion:"+self.scope+"]"+format, args...)
 	}
 }
 
 func (self *pionLeveledLogger) Info(msg string) {
-	if self.log.V(1).Enabled() {
-		self.log.Infof("[pion:%s]%s", self.scope, msg)
+	if self.errorOnly {
+		return
+	}
+	if v := self.log.V(1); v.Enabled() {
+		v.Infof("[pion:%s]%s", self.scope, msg)
 	}
 }
 
 func (self *pionLeveledLogger) Infof(format string, args ...any) {
+	if self.errorOnly {
+		return
+	}
 	if v := self.log.V(1); v.Enabled() {
 		v.Infof("[pion:"+self.scope+"]"+format, args...)
 	}
 }
 
 func (self *pionLeveledLogger) Warn(msg string) {
+	if self.errorOnly {
+		return
+	}
 	if v := self.log.V(1); v.Enabled() {
 		self.log.Warningf("[pion:%s]%s", self.scope, msg)
 	}
 }
 
 func (self *pionLeveledLogger) Warnf(format string, args ...any) {
+	if self.errorOnly {
+		return
+	}
 	if v := self.log.V(1); v.Enabled() {
 		self.log.Warningf("[pion:"+self.scope+"]"+format, args...)
 	}
@@ -1555,7 +1590,9 @@ func NewWebRtcManager(ctx context.Context, signalSender SignalSender, settings *
 		networkPeers:               map[Id]time.Time{},
 		capacityMonitor:            NewMonitor(),
 		admissionStateMonitor:      NewMonitor(),
-		newPeerConnectionFactory:   newWebRtcPeerConnectionFactory,
+		newPeerConnectionFactory: func(settings *WebRtcSettings, certificate *webrtc.Certificate) (*webRtcPeerConnectionFactory, *webrtc.Certificate, error) {
+			return newWebRtcPeerConnectionFactory(settings, certificate)
+		},
 	}
 	manager.extenderCarrier = newWebRtcExtenderSignaling(managerCtx, manager.log, signalSender, settings)
 	if 0 < settings.MaxPeerConnectionCount {

@@ -61,6 +61,23 @@ func webRtcIceNetworkTypes(ipVersion int) []webrtc.NetworkType {
 	}
 }
 
+// webRtcPeerConnectionOptions carries per-peer-connection behavior that is
+// not part of the shared WebRtcSettings.
+type webRtcPeerConnectionOptions struct {
+	quietPionLogs bool
+}
+
+type webRtcPeerConnectionOption func(*webRtcPeerConnectionOptions)
+
+// withQuietPionLogs suppresses pion logs below Error on this peer connection.
+// The extender carrier serves arbitrary clients and pion's ice scope logs
+// candidate addresses at debug/trace; those stay out of operator logs.
+func withQuietPionLogs() webRtcPeerConnectionOption {
+	return func(options *webRtcPeerConnectionOptions) {
+		options.quietPionLogs = true
+	}
+}
+
 // newWebRtcPeerConnectionFactory builds immutable manager-scoped Pion state
 // once. This transport is data-channel-only, so it needs neither the default
 // media codecs nor RTP interceptors. A caller-provided certificate is also
@@ -69,11 +86,18 @@ func webRtcIceNetworkTypes(ipVersion int) []webrtc.NetworkType {
 func newWebRtcPeerConnectionFactory(
 	settings *WebRtcSettings,
 	certificate *webrtc.Certificate,
+	options ...webRtcPeerConnectionOption,
 ) (*webRtcPeerConnectionFactory, *webrtc.Certificate, error) {
+	peerOptions := webRtcPeerConnectionOptions{}
+	for _, option := range options {
+		option(&peerOptions)
+	}
 	s := webrtc.SettingEngine{}
 	log := loggerOrDefault(settings.Log)
-	s.LoggerFactory = &pionLoggerFactory{log: log}
-	logIceInterfaces(log)
+	s.LoggerFactory = &pionLoggerFactory{log: log, errorOnly: peerOptions.quietPionLogs}
+	if !peerOptions.quietPionLogs {
+		logIceInterfaces(log)
+	}
 	selectedNet := settings.Network
 	callerOwnedNet := selectedNet != nil
 	if selectedNet != nil {
@@ -333,4 +357,23 @@ func webRtcPeerConnectionTransportStop(
 
 func detachWithDeadline(dc *webrtc.DataChannel) (datachannel.ReadWriteCloserDeadliner, error) {
 	return dc.DetachWithDeadline()
+}
+
+// createWebRtcPeerConnection builds one peer connection and returns a cancel
+// func that closes its factory and cancels its per-generation resolver.
+func createWebRtcPeerConnection(ctx context.Context, active bool, settings *WebRtcSettings, options ...webRtcPeerConnectionOption) (*webrtc.PeerConnection, context.CancelFunc, error) {
+	_ = ctx
+	factory, _, err := newWebRtcPeerConnectionFactory(settings, nil, options...)
+	if err != nil {
+		return nil, nil, err
+	}
+	peerConnection, cancelResolve, err := factory.newPeerConnection(active)
+	if err != nil {
+		_ = factory.Close()
+		return nil, nil, err
+	}
+	return peerConnection, func() {
+		cancelResolve()
+		_ = factory.Close()
+	}, nil
 }

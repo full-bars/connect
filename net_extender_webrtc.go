@@ -39,9 +39,12 @@ package connect
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/datachannel"
@@ -53,6 +56,25 @@ import (
 // The data channel label of the carrier. A peer connection opened for the
 // carrier uses exactly this label; any other data channel on it is refused.
 const webRtcExtenderDataChannelLabel = "ur-extender"
+
+// Bounds on a dialer offer before the carrier hands its SDP to pion: a
+// legitimate offer is a few kilobytes with a handful of ICE candidates. The
+// offer also bounds how much the extender's gatherer and parser can be made
+// to hold per offer.
+const (
+	maxWebRtcExtenderOfferSdpByteCount       = 32 * 1024
+	maxWebRtcExtenderOfferCandidateLineCount = 64
+)
+
+var errWebRtcExtenderOfferTooLarge = errors.New("the webrtc offer is too large")
+
+func validateWebRtcExtenderOffer(sdp string) error {
+	if maxWebRtcExtenderOfferSdpByteCount < len(sdp) ||
+		maxWebRtcExtenderOfferCandidateLineCount < strings.Count(sdp, "a=candidate:") {
+		return errWebRtcExtenderOfferTooLarge
+	}
+	return nil
+}
 
 // WebRtcExtenderCarrier is one owner's carrier: the dial side on a device or
 // the operator, the answer side on an extender, or both. It holds the peer
@@ -200,7 +222,7 @@ func (self *WebRtcExtenderCarrier) peerConnectionFactory() (*webRtcPeerConnectio
 	if self.factory != nil {
 		return self.factory, nil
 	}
-	factory, _, err := newWebRtcPeerConnectionFactory(self.settings, nil)
+	factory, _, err := newWebRtcPeerConnectionFactory(self.settings, nil, withQuietPionLogs())
 	if err != nil {
 		self.factoryErr = err
 		return nil, err
@@ -208,6 +230,16 @@ func (self *WebRtcExtenderCarrier) peerConnectionFactory() (*webRtcPeerConnectio
 	self.factory = factory
 	self.factoryErr = nil
 	return factory, nil
+}
+
+// newPeerConnection builds one peer connection for the carrier through its
+// shared factory.
+func (self *WebRtcExtenderCarrier) newPeerConnection() (*webrtc.PeerConnection, context.CancelFunc, error) {
+	factory, err := self.peerConnectionFactory()
+	if err != nil {
+		return nil, nil, err
+	}
+	return factory.newPeerConnection(false)
 }
 
 func (self *WebRtcExtenderCarrier) openTimeout() time.Duration {
@@ -304,8 +336,8 @@ func (self *WebRtcExtenderCarrier) DialWithExchanger(
 	owned := false
 	defer func() {
 		if !owned {
-			_ = peerConnection.Close()
 			cancelResolve()
+			_ = peerConnection.Close()
 		}
 	}()
 
@@ -426,7 +458,7 @@ type webRtcExtenderCarrierAnswerer struct {
 func (self *webRtcExtenderCarrierAnswerer) AnswerWebRtcExtenderOffer(
 	ctx context.Context,
 	offer webrtc.SessionDescription,
-) (webrtc.SessionDescription, error) {
+) (webrtc.SessionDescription, <-chan struct{}, error) {
 	return self.carrier.Answer(ctx, offer, self.handler)
 }
 
@@ -435,34 +467,45 @@ func (self *webRtcExtenderCarrierAnswerer) AnswerWebRtcExtenderOffer(
 // extender's gathered candidates, and serves the stream on its own goroutine
 // once the data channel opens, handing it to handler. The peer connection
 // lives until the handler returns, the channel fails to open within the open
-// timeout, or ctx ends.
+// timeout, or ctx ends. The returned done channel closes when that peer
+// connection is released, which is what holds the carrier's session bound.
 func (self *WebRtcExtenderCarrier) Answer(
 	ctx context.Context,
 	offer webrtc.SessionDescription,
 	handler WebRtcExtenderStreamHandler,
-) (webrtc.SessionDescription, error) {
+) (webrtc.SessionDescription, <-chan struct{}, error) {
 	if handler == nil {
-		return webrtc.SessionDescription{}, fmt.Errorf("the webrtc extender carrier has no stream handler")
+		return webrtc.SessionDescription{}, nil, fmt.Errorf("the webrtc extender carrier has no stream handler")
 	}
+	if err := validateWebRtcExtenderOffer(offer.SDP); err != nil {
+		return webrtc.SessionDescription{}, nil, err
+	}
+	// One offer's negotiation, including its ice gather, is bounded so a
+	// parked gather cannot pin an answer worker forever.
+	negotiateCtx, cancelNegotiate := context.WithTimeout(ctx, self.openTimeout())
+	defer cancelNegotiate()
 	factory, err := self.peerConnectionFactory()
 	if err != nil {
-		return webrtc.SessionDescription{}, err
+		return webrtc.SessionDescription{}, nil, err
 	}
 	peerConnection, cancelResolve, err := factory.newPeerConnection(false)
 	if err != nil {
-		return webrtc.SessionDescription{}, err
+		return webrtc.SessionDescription{}, nil, err
 	}
 	started := false
 	defer func() {
 		if !started {
-			_ = peerConnection.Close()
 			cancelResolve()
+			_ = peerConnection.Close()
 		}
 	}()
 
 	openCh, failCh := watchWebRtcExtenderPeerConnection(peerConnection)
+	// one stream carries exactly one carrier channel: any channel after the
+	// first with the carrier label is closed when it opens
+	var carrierChannelClaimed atomic.Bool
 	peerConnection.OnDataChannel(func(dataChannel *webrtc.DataChannel) {
-		if dataChannel.Label() != webRtcExtenderDataChannelLabel {
+		if dataChannel.Label() != webRtcExtenderDataChannelLabel || !carrierChannelClaimed.CompareAndSwap(false, true) {
 			// installing a handler replaces pion's default one: close what the
 			// carrier does not consume. The channel has no stream yet when
 			// this runs, and a close before it opens reaches nothing, so the
@@ -482,33 +525,35 @@ func (self *WebRtcExtenderCarrier) Answer(
 	// (transport_p2p_webrtc_candidate.go)
 	offer.SDP = filterRemoteSdpCandidates(offer.SDP, self.settings.callerOwnsIceTopology(), processProviderLocalNetworks)
 	if err := peerConnection.SetRemoteDescription(offer); err != nil {
-		return webrtc.SessionDescription{}, fmt.Errorf("set extender offer: %w", err)
+		return webrtc.SessionDescription{}, nil, fmt.Errorf("set extender offer: %w", err)
 	}
 	answer, err := peerConnection.CreateAnswer(nil)
 	if err != nil {
-		return webrtc.SessionDescription{}, fmt.Errorf("create extender answer: %w", err)
+		return webrtc.SessionDescription{}, nil, fmt.Errorf("create extender answer: %w", err)
 	}
 	gatherComplete := webrtc.GatheringCompletePromise(peerConnection)
 	if err := peerConnection.SetLocalDescription(answer); err != nil {
-		return webrtc.SessionDescription{}, fmt.Errorf("set extender answer: %w", err)
+		return webrtc.SessionDescription{}, nil, fmt.Errorf("set extender answer: %w", err)
 	}
 	select {
 	case <-gatherComplete:
-	case <-ctx.Done():
-		return webrtc.SessionDescription{}, ctx.Err()
+	case <-negotiateCtx.Done():
+		return webrtc.SessionDescription{}, nil, negotiateCtx.Err()
 	case <-self.ctx.Done():
-		return webrtc.SessionDescription{}, ErrWebRtcExtenderCarrierUnavailable
+		return webrtc.SessionDescription{}, nil, ErrWebRtcExtenderCarrierUnavailable
 	}
 
 	started = true
+	done := make(chan struct{})
 	go func() {
 		// the stream owns the peer connection once it exists; until then,
 		// and when the channel never opens, this goroutine releases it
+		defer close(done)
 		released := false
 		defer func() {
 			if !released {
-				_ = peerConnection.Close()
 				cancelResolve()
+				_ = peerConnection.Close()
 				if self.answerReleasedForTest != nil {
 					self.answerReleasedForTest()
 				}
@@ -526,7 +571,7 @@ func (self *WebRtcExtenderCarrier) Answer(
 		case <-self.ctx.Done():
 		}
 	}()
-	return *peerConnection.LocalDescription(), nil
+	return *peerConnection.LocalDescription(), done, nil
 }
 
 // watchWebRtcExtenderPeerConnection reports a peer connection that failed or

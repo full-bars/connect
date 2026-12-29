@@ -238,13 +238,13 @@ func (self *webRtcDataChannelConn) Close() error {
 		defer self.writeLock.Unlock()
 		readDone := self.drain()
 		self.closeErr = self.channel.Close()
+		if self.cancel != nil {
+			self.cancel()
+		}
 		if self.peerConnection != nil {
 			if err := self.peerConnection.Close(); self.closeErr == nil {
 				self.closeErr = err
 			}
-		}
-		if self.cancel != nil {
-			self.cancel()
 		}
 		if readDone != nil {
 			<-readDone

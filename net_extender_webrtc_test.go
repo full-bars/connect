@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -267,7 +268,8 @@ func (self *testWebRtcExchanger) ExchangeOffer(
 	if self.exchange != nil {
 		return self.exchange(ctx, offer)
 	}
-	return self.answerer.AnswerWebRtcExtenderOffer(self.ctx, offer)
+	answer, _, err := self.answerer.AnswerWebRtcExtenderOffer(self.ctx, offer)
+	return answer, err
 }
 
 // The operator behind the extender: a plain http site answering /hello.
@@ -678,6 +680,265 @@ func TestWebRtcExtenderCarrierAnswerRefusesAnotherDataChannelLabel(t *testing.T)
 	}
 }
 
+// Root cause: Answer parsed an offer of any size and counted any number of
+// candidate lines before handing it to pion. Observable: an offer over the
+// SDP byte cap or the candidate cap is refused with the too-large error and
+// no session is returned, while an offer at each cap is accepted.
+func TestWebRtcExtenderCarrierAnswerRejectsAnOversizedOffer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	carrier := NewWebRtcExtenderCarrier(ctx, testWebRtcCarrierSettings(nil), nil)
+	defer carrier.Close()
+	handler := newTestWebRtcExtender(t, "")
+
+	for name, sdp := range map[string]string{
+		"bytes":      strings.Repeat("a", maxWebRtcExtenderOfferSdpByteCount+1),
+		"candidates": "v=0\r\n" + strings.Repeat("a=candidate:host 1 1 udp 1 192.0.2.1 1 typ host\r\n", maxWebRtcExtenderOfferCandidateLineCount+1),
+	} {
+		answer, done, err := carrier.Answer(ctx, webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: sdp}, handler)
+		if !errors.Is(err, errWebRtcExtenderOfferTooLarge) {
+			t.Fatalf("%s: err = %v, want errWebRtcExtenderOfferTooLarge", name, err)
+		}
+		if answer.SDP != "" || done != nil {
+			t.Fatalf("%s: answered %+v with a session", name, answer)
+		}
+	}
+
+	atCapCandidates := "v=0\r\n" + strings.Repeat("a=candidate:host 1 1 udp 1 192.0.2.1 1 typ host\r\n", maxWebRtcExtenderOfferCandidateLineCount)
+	if err := validateWebRtcExtenderOffer(atCapCandidates); err != nil {
+		t.Fatalf("candidates at the cap: %v", err)
+	}
+	atCapBytes := strings.Repeat("x", maxWebRtcExtenderOfferSdpByteCount)
+	if err := validateWebRtcExtenderOffer(atCapBytes); err != nil {
+		t.Fatalf("SDP at the byte cap: %v", err)
+	}
+}
+
+// Root cause: Answer's ice gather wait had no deadline of its own, so one
+// parked gather pinned an answer worker forever. Observable: a gather stuck
+// on an unreachable STUN hostname ends at the offer timeout with a deadline
+// error, and its resolver is canceled so the peer connection can close.
+func TestWebRtcExtenderCarrierAnswerTimesOutAParkedGather(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	blockedResolver := newBlockingIceResolver()
+	settings := DefaultWebRtcExtenderSettings()
+	settings.Log = NewNoopLogger()
+	settings.UseLoopbackOnlyIceInterfaces = true
+	settings.IceServerUrls = []string{"stun:stun.blocked.invalid:3478"}
+	settings.IceServerPoolUrls = nil
+	settings.StunGatherTimeout = time.Hour
+	settings.iceResolverForTest = blockedResolver.resolver
+	settings.ExtenderCarrierOpenTimeout = 100 * time.Millisecond
+	carrier := NewWebRtcExtenderCarrier(ctx, settings, nil)
+	defer carrier.Close()
+
+	dialSettings := DefaultWebRtcExtenderSettings()
+	dialSettings.Log = NewNoopLogger()
+	dialSettings.UseLoopbackOnlyIceInterfaces = true
+	dialSettings.IceServerPoolUrls = nil
+	peerConnection, cancelResolve, err := createWebRtcPeerConnection(ctx, false, dialSettings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cancelResolve()
+		_ = peerConnection.Close()
+	}()
+	if _, err := peerConnection.CreateDataChannel(webRtcExtenderDataChannelLabel, nil); err != nil {
+		t.Fatal(err)
+	}
+	offer, err := peerConnection.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gatherComplete := webrtc.GatheringCompletePromise(peerConnection)
+	if err := peerConnection.SetLocalDescription(offer); err != nil {
+		t.Fatal(err)
+	}
+	<-gatherComplete
+
+	type answerResult struct {
+		done <-chan struct{}
+		err  error
+	}
+	results := make(chan answerResult, 1)
+	go func() {
+		_, done, err := carrier.Answer(ctx, *peerConnection.LocalDescription(), newTestWebRtcExtender(t, ""))
+		results <- answerResult{done: done, err: err}
+	}()
+	waitForIceResolveTestSignal(t, blockedResolver.entered, "extender STUN resolver entry")
+	select {
+	case result := <-results:
+		if !errors.Is(result.err, context.DeadlineExceeded) {
+			t.Fatalf("answer err = %v, want the per-offer timeout", result.err)
+		}
+		if result.done != nil {
+			t.Fatal("a timed-out answer returned a session")
+		}
+	case <-ctx.Done():
+		t.Fatal("the answer gather was not bounded by the offer timeout")
+	}
+	waitForIceResolveTestSignal(t, blockedResolver.exited, "extender STUN resolver exit")
+}
+
+// testWebRtcHoldHandler holds one answered stream open until the test ends it.
+type testWebRtcHoldHandler struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+// Root cause: a second data channel with the carrier label on the answer
+// side was accepted into the stream channel once the first was consumed and
+// left open and unread. Observable: after a first carrier channel is being
+// served, a second same-label channel from the same dialer is closed.
+func TestWebRtcExtenderCarrierAnswerClosesADuplicateCarrierChannel(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	pair := newTestWebRtcCarrierPair(t, ctx)
+	handler := &testWebRtcHoldHandler{
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	defer close(handler.release)
+	pair.exchanger.answerer = pair.extenderCarrier.Answerer(handler)
+
+	peerConnection, cancelResolve, err := pair.dialerCarrier.newPeerConnection()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cancelResolve()
+		_ = peerConnection.Close()
+	}()
+	ordered := true
+	first, err := peerConnection.CreateDataChannel(webRtcExtenderDataChannelLabel, &webrtc.DataChannelInit{Ordered: &ordered})
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstOpened := make(chan struct{})
+	var firstOpenOnce sync.Once
+	first.OnOpen(func() { firstOpenOnce.Do(func() { close(firstOpened) }) })
+
+	offer, err := peerConnection.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gatherComplete := webrtc.GatheringCompletePromise(peerConnection)
+	if err := peerConnection.SetLocalDescription(offer); err != nil {
+		t.Fatal(err)
+	}
+	<-gatherComplete
+	answer, err := pair.exchanger.ExchangeOffer(ctx, *peerConnection.LocalDescription())
+	if err != nil {
+		t.Fatalf("exchange: %v", err)
+	}
+	if err := peerConnection.SetRemoteDescription(answer); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-firstOpened:
+	case <-ctx.Done():
+		t.Fatal("the first carrier channel never opened")
+	}
+	select {
+	case <-handler.entered:
+	case <-ctx.Done():
+		t.Fatal("the carrier stream handler never started")
+	}
+	_ = first
+
+	second, err := peerConnection.CreateDataChannel(webRtcExtenderDataChannelLabel, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondRead := make(chan error, 1)
+	second.OnOpen(func() {
+		detached, err := detachWithDeadline(second)
+		if err != nil {
+			secondRead <- err
+			return
+		}
+		_, err = detached.Read(make([]byte, 1024))
+		secondRead <- err
+	})
+	select {
+	case err := <-secondRead:
+		if err == nil {
+			t.Fatal("the extender served bytes on a duplicate carrier channel")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a duplicate carrier data channel stayed open and unread")
+	}
+}
+
+func (self *testWebRtcHoldHandler) HandleWebRtcExtenderStream(ctx context.Context, conn net.Conn) {
+	select {
+	case self.entered <- struct{}{}:
+	default:
+	}
+	<-self.release
+}
+
+// Root cause: the signaling freed an answer's slot as soon as the SDP answer
+// returned, so live answered peer connections were unbounded. Observable: the
+// answer's done channel stays open while the stream handler runs and closes
+// once the handler returns, which is the slot the signaling holds.
+func TestWebRtcExtenderCarrierAnswerHoldsSessionUntilHandlerReturns(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	pair := newTestWebRtcCarrierPair(t, ctx)
+
+	peerConnection, cancelResolve, err := pair.dialerCarrier.newPeerConnection()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = peerConnection.Close()
+		cancelResolve()
+	}()
+	if _, err := peerConnection.CreateDataChannel(webRtcExtenderDataChannelLabel, nil); err != nil {
+		t.Fatal(err)
+	}
+	offer, err := peerConnection.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gatherComplete := webrtc.GatheringCompletePromise(peerConnection)
+	if err := peerConnection.SetLocalDescription(offer); err != nil {
+		t.Fatal(err)
+	}
+	<-gatherComplete
+
+	handler := &testWebRtcHoldHandler{
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	answer, done, err := pair.extenderCarrier.Answer(ctx, *peerConnection.LocalDescription(), handler)
+	if err != nil {
+		t.Fatalf("answer: %v", err)
+	}
+	if err := peerConnection.SetRemoteDescription(answer); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-handler.entered:
+	case <-ctx.Done():
+		t.Fatal("the carrier stream handler never started")
+	}
+	select {
+	case <-done:
+		t.Fatal("the answer session was released while the handler still owns the stream")
+	default:
+	}
+	close(handler.release)
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("the answer session was not released when the handler returned")
+	}
+}
+
 // Root cause: an answered offer whose dialer never connects would hold a
 // peer connection forever. Observable: the answer side releases it once the
 // open bound passes with no channel.
@@ -744,10 +1005,10 @@ func TestWebRtcExtenderCarrierCloseRefusesSessions(t *testing.T) {
 	}, nil); !errors.Is(err, ErrWebRtcExtenderCarrierUnavailable) {
 		t.Fatalf("dial err = %v, want ErrWebRtcExtenderCarrierUnavailable", err)
 	}
-	if _, err := carrier.Answer(ctx, webrtc.SessionDescription{}, newTestWebRtcExtender(t, "")); !errors.Is(err, ErrWebRtcExtenderCarrierUnavailable) {
+	if _, _, err := carrier.Answer(ctx, webrtc.SessionDescription{}, newTestWebRtcExtender(t, "")); !errors.Is(err, ErrWebRtcExtenderCarrierUnavailable) {
 		t.Fatalf("answer err = %v, want ErrWebRtcExtenderCarrierUnavailable", err)
 	}
-	if _, err := carrier.Answer(ctx, webrtc.SessionDescription{}, nil); err == nil {
+	if _, _, err := carrier.Answer(ctx, webrtc.SessionDescription{}, nil); err == nil {
 		t.Fatalf("an answer with no handler must fail")
 	}
 }
