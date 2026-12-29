@@ -56,7 +56,10 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		ExtenderInitialSampleTimeout: 2 * time.Second,
 
 		DohSettings: DefaultDohSettings(),
-		DnsTlds:     [][]byte{[]byte(DefaultDnsTld)},
+		DnsTlds:     DefaultDnsTlds(),
+
+		DnsTldSilenceTimeout:    1500 * time.Millisecond,
+		DnsTldUnansweredTimeout: 10 * time.Minute,
 
 		AltH3RaceStagger:          250 * time.Millisecond,
 		AltWhodisRaceStagger:      1 * time.Second,
@@ -237,6 +240,14 @@ type ClientStrategySettings struct {
 	// dial. Empty takes `DefaultDnsTld`. Alt's whodis decodes both
 	// well-known tlds (DefaultDnsListenerTlds).
 	DnsTlds [][]byte
+	// How long a dns carrier connection that sent packets and heard nothing
+	// counts as unanswered when it closes (transport_dns_tld.go). Shorter than
+	// ExtenderDnsRaceStallTimeout so a race-evicted silent attempt records the
+	// tld as unanswered.
+	DnsTldSilenceTimeout time.Duration
+	// How long an unanswered dns carrier tld waits behind the fallback tld
+	// before being tried again (transport_dns_tld.go).
+	DnsTldUnansweredTimeout time.Duration
 	// AltH3RaceStagger is the Happy Eyeballs delay between the candidate
 	// addresses of the alt h3 dialer (raceAltQuicDial): the next candidate
 	// launches when the attempts out have neither connected nor failed within
@@ -842,6 +853,14 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 	baseSettings := *settings
 	settings, internalDohResolver := clientStrategySettingsWithInternalDoh(settings)
 
+	// the dns carriers of the strategy, its extenders' too, share what they
+	// learn of their tlds (transport_dns_tld.go).
+	{
+		copied := *settings
+		copied.ConnectSettings.dnsTldOrder = newDnsTldOrder(settings)
+		settings = &copied
+	}
+
 	// propagate so a strategy-level logger covers dial logging. Copy instead
 	// of writing through the caller's settings: the caller may share them
 	// with concurrent constructions or other readers (see the platform
@@ -1141,6 +1160,9 @@ func (self *ClientStrategy) networkChanged() {
 	}()
 	// a strategy registers for network changes before any transport dialing
 	// with it, so the transports' kicks find every path open
+	if self.settings != nil {
+		self.settings.ConnectSettings.dnsTldOrder.networkChanged()
+	}
 	self.quicUnansweredHold.networkChanged()
 	// the new network holds no mode yet: a transport waiting out a hold dials
 	// at once, as the kicks of the others do
