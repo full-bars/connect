@@ -9,6 +9,7 @@ package connect
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -34,6 +35,15 @@ func encryptionSessionCapacityCounts(manager *EncryptionSessionManager) (session
 	manager.stateLock.Lock()
 	defer manager.stateLock.Unlock()
 	return len(manager.sessions), manager.liveSessionCount
+}
+
+func encryptionSessionVisitCount(manager *EncryptionSessionManager, peerId Id) int {
+	manager.stateLock.Lock()
+	defer manager.stateLock.Unlock()
+	if visit := manager.visits[peerId]; visit != nil {
+		return visit.sessions
+	}
+	return 0
 }
 
 // Two idle sessions and a referenced one fill a limit of three: the next two
@@ -160,14 +170,12 @@ func TestEncryptionSessionLimitPreservesEstablishedSessionBeforeIdleTimeout(t *t
 		if s1 == nil || s2 == nil {
 			t.Fatal("expected initial 2 sessions to be admitted")
 		}
-		// Let each session's supervisor take its first idle check while both
-		// are freshly active; with the test clock stopped they then stay
-		// parked on the IdleTimeout timer, so the backdated timestamps below
-		// are only seen by the capacity path under test.
-		synctest.Wait()
-
 		// Mark s1 as established and unreferenced, but still within IdleTimeout.
 		s1.Release()
+		// Release wakes s1's supervisor. Let it take that idle check while s1
+		// is still fresh. It then parks on the IdleTimeout timer with the test
+		// clock stopped, so only the capacity path sees the backdating below.
+		synctest.Wait()
 		s1.stateLock.Lock()
 		s1.establishedEpoch = &tlsHandshakeEpoch{}
 		s1.lastActivityTime = time.Now().Add(-1 * time.Minute)
@@ -194,6 +202,12 @@ func TestEncryptionSessionLimitPreservesEstablishedSessionBeforeIdleTimeout(t *t
 		if manager.Lookup(p1, sequenceTlsRoleServer, false) != nil {
 			t.Fatal("expected expired established session s1 to be retired")
 		}
+		s1.stateLock.Lock()
+		capacityRetired := s1.capacityRetired
+		s1.stateLock.Unlock()
+		if !capacityRetired {
+			t.Fatal("expected s1 to be retired for capacity, not by its idle reaper")
+		}
 		if sessionCount, liveSessionCount := encryptionSessionCapacityCounts(manager); sessionCount != 2 || liveSessionCount != 2 {
 			t.Fatalf("%d sessions and %d live after retiring the expired session, want 2 and 2", sessionCount, liveSessionCount)
 		}
@@ -202,33 +216,90 @@ func TestEncryptionSessionLimitPreservesEstablishedSessionBeforeIdleTimeout(t *t
 	})
 }
 
-// A session reaped by CancelIfIdle frees its capacity slot in the same step it
-// leaves the sessions map: the next peer is admitted at the limit without
-// waiting for the supervisor goroutine's deferred cleanup.
-func TestEncryptionSessionIdleReapFreesCapacitySlot(t *testing.T) {
+// Every way a session leaves the sessions map frees its capacity slot and ends
+// its visit in the same step. The removed session's supervisor is held before
+// its cleanup, so nothing it does later can make room for the next session,
+// and once released it must not count that session out.
+func TestEncryptionSessionRemovalFreesCapacitySlot(t *testing.T) {
 	assertMessagePoolOwnership(t)
-	synctest.Test(t, func(t *testing.T) {
-		_, manager := newEncryptionSessionCapacityClient(t, 1)
-		session := manager.Acquire(NewId(), sequenceTlsRoleServer, false)
-		if session == nil {
-			t.Fatal("expected first session to be admitted")
-		}
-		synctest.Wait()
-		session.Release()
-		session.stateLock.Lock()
-		session.lastActivityTime = time.Now().Add(-6 * time.Minute)
-		session.stateLock.Unlock()
+	for _, test := range []struct {
+		name        string
+		idleTimeout time.Duration
+		remove      func(t *testing.T, manager *EncryptionSessionManager, session *peerEncryptionSession)
+	}{
+		{
+			name:        "idle reap",
+			idleTimeout: 300 * time.Second,
+			remove: func(t *testing.T, manager *EncryptionSessionManager, session *peerEncryptionSession) {
+				session.Release()
+				// the supervisor takes its idle check while the session is
+				// fresh, which leaves the reap below to this goroutine
+				synctest.Wait()
+				session.stateLock.Lock()
+				session.lastActivityTime = time.Now().Add(-6 * time.Minute)
+				session.stateLock.Unlock()
+				if !session.CancelIfIdle() {
+					t.Fatal("expected the idle session to be reaped past IdleTimeout")
+				}
+			},
+		},
+		{
+			name: "immediate release",
+			remove: func(t *testing.T, manager *EncryptionSessionManager, session *peerEncryptionSession) {
+				session.Release()
+			},
+		},
+		{
+			name:        "drop",
+			idleTimeout: 300 * time.Second,
+			remove: func(t *testing.T, manager *EncryptionSessionManager, session *peerEncryptionSession) {
+				manager.Testing_DropSessions(session.peerId)
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				_, manager := newEncryptionSessionCapacityClient(t, 1)
+				synctest.Wait()
+				manager.settings.IdleTimeout = test.idleTimeout
+				held := make(chan struct{})
+				releaseHeld := sync.OnceFunc(func() { close(held) })
+				defer releaseHeld()
+				manager.beforeWorkerDoneForTest = func(name string) {
+					if name == "encryption session" {
+						<-held
+					}
+				}
 
-		if !session.CancelIfIdle() {
-			t.Fatal("expected the idle session to be reaped past IdleTimeout")
-		}
-		if sessionCount, liveSessionCount := encryptionSessionCapacityCounts(manager); sessionCount != 0 || liveSessionCount != 0 {
-			t.Fatalf("%d sessions and %d live after the idle reap, want 0 and 0", sessionCount, liveSessionCount)
-		}
-		next := manager.Acquire(NewId(), sequenceTlsRoleServer, false)
-		if next == nil {
-			t.Fatal("a new peer was refused at the limit after an idle session was reaped")
-		}
-		next.Release()
-	})
+				peer := NewId()
+				session := manager.Acquire(peer, sequenceTlsRoleServer, false)
+				if session == nil {
+					t.Fatal("expected first session to be admitted")
+				}
+				synctest.Wait()
+				test.remove(t, manager, session)
+
+				if sessionCount, liveSessionCount := encryptionSessionCapacityCounts(manager); sessionCount != 0 || liveSessionCount != 0 {
+					t.Fatalf("%d sessions and %d live after the removal, want 0 and 0", sessionCount, liveSessionCount)
+				}
+				if visitSessions := encryptionSessionVisitCount(manager, peer); visitSessions != 0 {
+					t.Fatalf("the peer's visit holds %d sessions after the removal, want 0", visitSessions)
+				}
+				next := manager.Acquire(peer, sequenceTlsRoleServer, false)
+				if next == nil || next == session {
+					t.Fatal("a new session was refused at the limit after the removal")
+				}
+
+				releaseHeld()
+				synctest.Wait()
+				if sessionCount, liveSessionCount := encryptionSessionCapacityCounts(manager); sessionCount != 1 || liveSessionCount != 1 {
+					t.Fatalf("%d sessions and %d live after the late cleanup, want 1 and 1", sessionCount, liveSessionCount)
+				}
+				if visitSessions := encryptionSessionVisitCount(manager, peer); visitSessions != 1 {
+					t.Fatalf("the peer's visit holds %d sessions after the late cleanup, want 1", visitSessions)
+				}
+				next.Release()
+			})
+		})
+	}
 }
