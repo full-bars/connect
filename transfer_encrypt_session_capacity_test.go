@@ -146,55 +146,89 @@ func TestEncryptionSessionLimitKeepsEstablishingSession(t *testing.T) {
 	})
 }
 
+// An established, unreferenced session is never retired for capacity while it
+// is within IdleTimeout; once IdleTimeout has passed it may be, and the live
+// session count keeps step with the sessions map.
 func TestEncryptionSessionLimitPreservesEstablishedSessionBeforeIdleTimeout(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		_, manager := newEncryptionSessionCapacityClient(t, 2)
+		p1, p2, p3 := NewId(), NewId(), NewId()
 
-	clientSettings := DefaultClientSettings()
-	clientSettings.Log = NewNoopLogger()
-	clientSettings.EncryptionSettings.Mode = EncryptionModeOpportunistic
-	clientSettings.EncryptionSettings.MaxSessionCount = 2
-	clientSettings.EncryptionSettings.IdleTimeout = 5 * time.Minute
+		s1 := manager.Acquire(p1, sequenceTlsRoleServer, false)
+		s2 := manager.Acquire(p2, sequenceTlsRoleServer, false)
+		if s1 == nil || s2 == nil {
+			t.Fatal("expected initial 2 sessions to be admitted")
+		}
+		// Let each session's supervisor take its first idle check while both
+		// are freshly active; with the test clock stopped they then stay
+		// parked on the IdleTimeout timer, so the backdated timestamps below
+		// are only seen by the capacity path under test.
+		synctest.Wait()
 
-	client := NewClient(ctx, NewId(), NewNoContractClientOob(), clientSettings)
-	defer client.Close()
+		// Mark s1 as established and unreferenced, but still within IdleTimeout.
+		s1.Release()
+		s1.stateLock.Lock()
+		s1.establishedEpoch = &tlsHandshakeEpoch{}
+		s1.lastActivityTime = time.Now().Add(-1 * time.Minute)
+		s1.stateLock.Unlock()
 
-	mgr := client.EncryptionSessionManager()
-	p1, p2, p3 := NewId(), NewId(), NewId()
+		// Capacity retirement must not drop an established session before IdleTimeout.
+		if s3 := manager.Acquire(p3, sequenceTlsRoleServer, false); s3 != nil {
+			t.Fatal("expected refusal while established session s1 is within IdleTimeout")
+		}
+		if manager.Lookup(p1, sequenceTlsRoleServer, false) != s1 {
+			t.Fatal("expected established session s1 to remain registered before IdleTimeout")
+		}
 
-	s1 := mgr.Acquire(p1, sequenceTlsRoleServer, false)
-	s2 := mgr.Acquire(p2, sequenceTlsRoleServer, false)
-	if s1 == nil || s2 == nil {
-		t.Fatalf("expected initial 2 sessions to be admitted")
-	}
+		// Once IdleTimeout elapses, s1 may be retired for capacity.
+		s1.stateLock.Lock()
+		s1.lastActivityTime = time.Now().Add(-6 * time.Minute)
+		s1.stateLock.Unlock()
 
-	// Mark s1 as established and unreferenced, but still within IdleTimeout.
-	s1.Release()
-	s1.stateLock.Lock()
-	s1.establishedEpoch = &tlsHandshakeEpoch{}
-	s1.lastActivityTime = time.Now().Add(-1 * time.Minute)
-	s1.stateLock.Unlock()
+		s3 := manager.Acquire(p3, sequenceTlsRoleServer, false)
+		if s3 == nil {
+			t.Fatal("expected admission once established session s1 exceeded IdleTimeout")
+		}
+		synctest.Wait()
+		if manager.Lookup(p1, sequenceTlsRoleServer, false) != nil {
+			t.Fatal("expected expired established session s1 to be retired")
+		}
+		if sessionCount, liveSessionCount := encryptionSessionCapacityCounts(manager); sessionCount != 2 || liveSessionCount != 2 {
+			t.Fatalf("%d sessions and %d live after retiring the expired session, want 2 and 2", sessionCount, liveSessionCount)
+		}
+		s2.Release()
+		s3.Release()
+	})
+}
 
-	// Capacity retirement must not drop an established session before IdleTimeout.
-	if s3 := mgr.Acquire(p3, sequenceTlsRoleServer, false); s3 != nil {
-		t.Fatalf("expected refusal while established session s1 is within IdleTimeout")
-	}
-	if mgr.Lookup(p1, sequenceTlsRoleServer, false) != s1 {
-		t.Fatalf("expected established session s1 to remain registered before IdleTimeout")
-	}
+// A session reaped by CancelIfIdle frees its capacity slot in the same step it
+// leaves the sessions map: the next peer is admitted at the limit without
+// waiting for the supervisor goroutine's deferred cleanup.
+func TestEncryptionSessionIdleReapFreesCapacitySlot(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		_, manager := newEncryptionSessionCapacityClient(t, 1)
+		session := manager.Acquire(NewId(), sequenceTlsRoleServer, false)
+		if session == nil {
+			t.Fatal("expected first session to be admitted")
+		}
+		synctest.Wait()
+		session.Release()
+		session.stateLock.Lock()
+		session.lastActivityTime = time.Now().Add(-6 * time.Minute)
+		session.stateLock.Unlock()
 
-	// Once IdleTimeout elapses, s1 may be retired for capacity.
-	s1.stateLock.Lock()
-	s1.lastActivityTime = time.Now().Add(-6 * time.Minute)
-	s1.stateLock.Unlock()
-
-	s3 := mgr.Acquire(p3, sequenceTlsRoleServer, false)
-	if s3 == nil {
-		t.Fatalf("expected admission once established session s1 exceeded IdleTimeout")
-	}
-	if mgr.Lookup(p1, sequenceTlsRoleServer, false) != nil {
-		t.Fatalf("expected expired established session s1 to be retired")
-	}
-	s2.Release()
-	s3.Release()
+		if !session.CancelIfIdle() {
+			t.Fatal("expected the idle session to be reaped past IdleTimeout")
+		}
+		if sessionCount, liveSessionCount := encryptionSessionCapacityCounts(manager); sessionCount != 0 || liveSessionCount != 0 {
+			t.Fatalf("%d sessions and %d live after the idle reap, want 0 and 0", sessionCount, liveSessionCount)
+		}
+		next := manager.Acquire(NewId(), sequenceTlsRoleServer, false)
+		if next == nil {
+			t.Fatal("a new peer was refused at the limit after an idle session was reaped")
+		}
+		next.Release()
+	})
 }
