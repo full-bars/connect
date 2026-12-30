@@ -2428,7 +2428,7 @@ func probeExtenderCandidate(
 		}
 	}
 	if resultErr == nil {
-		resultErr = fmt.Errorf("no carrier to probe")
+		resultErr = errExtenderNoCarrier
 	}
 	return nil, resultErr
 }
