@@ -63,7 +63,7 @@ func (self *ExtenderServer) relayDatagram(
 	}
 	defer forwardConn.Close()
 
-	family := clientAddressFamily(clientAddress)
+	family := relayFamily(ctx, clientAddress)
 	self.noteRelayedConnOpen(ctx, family)
 	defer self.noteRelayedConnClose(ctx, family)
 

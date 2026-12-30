@@ -170,23 +170,31 @@ func (self *ExtenderServer) noteCarrierBytes(ctx context.Context, n int, ingress
 		self.ingressByteCountByCarrier[cIdx].Add(uint64(n))
 		self.ingressReadCountByCarrier[cIdx].Add(1)
 		processCarrierTraffic.ingress[cIdx].Add(uint64(n))
-		if family == "v4" {
+		switch family {
+		case "v4":
 			self.ingressByteCountByCarrierV4[cIdx].Add(uint64(n))
 			processCarrierTraffic.ingressV4[cIdx].Add(uint64(n))
-		} else {
+		case "v6":
 			self.ingressByteCountByCarrierV6[cIdx].Add(uint64(n))
 			processCarrierTraffic.ingressV6[cIdx].Add(uint64(n))
+		default:
+			self.ingressByteCountByCarrierUnknown[cIdx].Add(uint64(n))
+			processCarrierTraffic.ingressUnknown[cIdx].Add(uint64(n))
 		}
 		return
 	}
 	self.egressByteCountByCarrier[cIdx].Add(uint64(n))
 	self.egressReadCountByCarrier[cIdx].Add(1)
 	processCarrierTraffic.egress[cIdx].Add(uint64(n))
-	if family == "v4" {
+	switch family {
+	case "v4":
 		self.egressByteCountByCarrierV4[cIdx].Add(uint64(n))
 		processCarrierTraffic.egressV4[cIdx].Add(uint64(n))
-	} else {
+	case "v6":
 		self.egressByteCountByCarrierV6[cIdx].Add(uint64(n))
 		processCarrierTraffic.egressV6[cIdx].Add(uint64(n))
+	default:
+		self.egressByteCountByCarrierUnknown[cIdx].Add(uint64(n))
+		processCarrierTraffic.egressUnknown[cIdx].Add(uint64(n))
 	}
 }

@@ -576,6 +576,11 @@ type ExtenderServer struct {
 	liveConnsByCarrierV6  [extenderCarrierPortCount]atomic.Int64
 	connsTotalByCarrierV4 [extenderCarrierPortCount]atomic.Uint64
 	connsTotalByCarrierV6 [extenderCarrierPortCount]atomic.Uint64
+	// The part of each count whose family is not known (relayFamily).
+	ingressByteCountByCarrierUnknown [extenderCarrierPortCount]atomic.Uint64
+	egressByteCountByCarrierUnknown  [extenderCarrierPortCount]atomic.Uint64
+	liveConnsByCarrierUnknown        [extenderCarrierPortCount]atomic.Int64
+	connsTotalByCarrierUnknown       [extenderCarrierPortCount]atomic.Uint64
 
 	// the per-carrier rate and minute history, derived from the counters above on
 	// the periodic sample rather than per byte.
@@ -882,6 +887,7 @@ const (
 	extenderCarrierUdp443Index
 	extenderCarrierUdp4053Index
 	extenderCarrierUdp53Index
+	extenderCarrierWebRtcIndex
 	extenderCarrierPortCount
 )
 
@@ -890,15 +896,19 @@ var extenderCarrierPortNames = [extenderCarrierPortCount]string{
 	extenderCarrierUdp443Index:  ExtenderCarrierUdp443,
 	extenderCarrierUdp4053Index: ExtenderCarrierUdp4053,
 	extenderCarrierUdp53Index:   ExtenderCarrierUdp53,
+	// webrtc has no port. It is counted under its wire name.
+	extenderCarrierWebRtcIndex: connect.ExtenderCarrierWebRtc,
 }
 
-// ExtenderCarrierPorts returns the carrier port labels in canonical order.
+// ExtenderCarrierPorts returns the labels of the counted carriers in canonical
+// order: the four ports, then webrtc.
 func ExtenderCarrierPorts() []string {
 	return []string{
 		ExtenderCarrierTcp443,
 		ExtenderCarrierUdp443,
 		ExtenderCarrierUdp4053,
 		ExtenderCarrierUdp53,
+		connect.ExtenderCarrierWebRtc,
 	}
 }
 
@@ -912,6 +922,8 @@ func extenderCarrierPortIndex(carrier string) (int, bool) {
 		return extenderCarrierUdp4053Index, true
 	case ExtenderCarrierUdp53, "dns 53", "udp 53", "dns53", "udp53":
 		return extenderCarrierUdp53Index, true
+	case connect.ExtenderCarrierWebRtc:
+		return extenderCarrierWebRtcIndex, true
 	default:
 		return 0, false
 	}
@@ -2240,10 +2252,10 @@ func (self *ExtenderServer) CarrierByteStats(now time.Time) map[string]ExtenderC
 		connsTotalV6 := self.connsTotalByCarrierV6[idx].Load()
 		carrierStats := ExtenderCarrierByteStats{
 			Carrier:        carrier,
-			IngressBytes:   ingressBytesV4 + ingressBytesV6,
-			EgressBytes:    egressBytesV4 + egressBytesV6,
-			LiveConns:      uint64(liveConnsV4 + liveConnsV6),
-			ConnsTotal:     connsTotalV4 + connsTotalV6,
+			IngressBytes:   ingressBytesV4 + ingressBytesV6 + self.ingressByteCountByCarrierUnknown[idx].Load(),
+			EgressBytes:    egressBytesV4 + egressBytesV6 + self.egressByteCountByCarrierUnknown[idx].Load(),
+			LiveConns:      uint64(liveConnsV4 + liveConnsV6 + max(0, self.liveConnsByCarrierUnknown[idx].Load())),
+			ConnsTotal:     connsTotalV4 + connsTotalV6 + self.connsTotalByCarrierUnknown[idx].Load(),
 			Minutes:        self.carrierRate.minutes(idx, extenderRateMinuteCount, now),
 			IngressBytesV4: ingressBytesV4,
 			IngressBytesV6: ingressBytesV6,
@@ -2922,7 +2934,7 @@ func (self *ExtenderServer) relay(
 	clientConn net.Conn,
 	forwardConn net.Conn,
 ) {
-	family := clientAddressFamily(remoteAddressString(clientConn.RemoteAddr()))
+	family := relayFamily(ctx, remoteAddressString(clientConn.RemoteAddr()))
 	self.noteRelayedConnOpen(ctx, family)
 	defer self.noteRelayedConnClose(ctx, family)
 
@@ -3050,50 +3062,6 @@ func guessOrganizationName(host string) string {
 
 	// FIXME
 	return host
-}
-
-// noteRelayedConnOpen marks one relayed connection as open on its carrier and family.
-func (self *ExtenderServer) noteRelayedConnOpen(ctx context.Context, family string) {
-	carrier := extenderContextCarrier(ctx)
-	if carrier == "" {
-		carrier = ExtenderCarrierTcp443
-	}
-	if cIdx, ok := extenderCarrierPortIndex(carrier); ok {
-		self.liveConnsByCarrier[cIdx].Add(1)
-		self.connsTotalByCarrier[cIdx].Add(1)
-		processCarrierTraffic.liveConns[cIdx].Add(1)
-		processCarrierTraffic.connTotal[cIdx].Add(1)
-		if family == "v4" {
-			self.liveConnsByCarrierV4[cIdx].Add(1)
-			self.connsTotalByCarrierV4[cIdx].Add(1)
-			processCarrierTraffic.liveConnsV4[cIdx].Add(1)
-			processCarrierTraffic.connTotalV4[cIdx].Add(1)
-		} else {
-			self.liveConnsByCarrierV6[cIdx].Add(1)
-			self.connsTotalByCarrierV6[cIdx].Add(1)
-			processCarrierTraffic.liveConnsV6[cIdx].Add(1)
-			processCarrierTraffic.connTotalV6[cIdx].Add(1)
-		}
-	}
-}
-
-// noteRelayedConnClose marks one relayed connection as closed on its carrier and family.
-func (self *ExtenderServer) noteRelayedConnClose(ctx context.Context, family string) {
-	carrier := extenderContextCarrier(ctx)
-	if carrier == "" {
-		carrier = ExtenderCarrierTcp443
-	}
-	if cIdx, ok := extenderCarrierPortIndex(carrier); ok {
-		self.liveConnsByCarrier[cIdx].Add(-1)
-		processCarrierTraffic.liveConns[cIdx].Add(-1)
-		if family == "v4" {
-			self.liveConnsByCarrierV4[cIdx].Add(-1)
-			processCarrierTraffic.liveConnsV4[cIdx].Add(-1)
-		} else {
-			self.liveConnsByCarrierV6[cIdx].Add(-1)
-			processCarrierTraffic.liveConnsV6[cIdx].Add(-1)
-		}
-	}
 }
 
 // https://github.com/AGWA/tlshacks/blob/main/client_hello.go

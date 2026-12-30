@@ -12,8 +12,8 @@ import (
 // refused counts they are cumulative for the process. The rate and the minute
 // history are derived on the periodic tick (SampleProcessCarrierRates), behind a
 // lock, because the status and metrics paths read them from other goroutines.
-// The V4 and V6 arrays split the same traffic by the family of the client
-// connection, and every byte and connection lands in exactly one of them.
+// The V4, V6 and Unknown arrays split the same traffic by the family of the
+// client connection, and every byte and connection lands in exactly one of them.
 var processCarrierTraffic struct {
 	ingress   [extenderCarrierPortCount]atomic.Uint64
 	egress    [extenderCarrierPortCount]atomic.Uint64
@@ -29,6 +29,11 @@ var processCarrierTraffic struct {
 	liveConnsV6 [extenderCarrierPortCount]atomic.Int64
 	connTotalV4 [extenderCarrierPortCount]atomic.Uint64
 	connTotalV6 [extenderCarrierPortCount]atomic.Uint64
+
+	ingressUnknown   [extenderCarrierPortCount]atomic.Uint64
+	egressUnknown    [extenderCarrierPortCount]atomic.Uint64
+	liveConnsUnknown [extenderCarrierPortCount]atomic.Int64
+	connTotalUnknown [extenderCarrierPortCount]atomic.Uint64
 
 	rateLock sync.Mutex
 	rate     extenderCarrierRate
@@ -57,10 +62,10 @@ func ProcessCarrierByteStats(now time.Time) map[string]ExtenderCarrierByteStats 
 		connsTotalV6 := processCarrierTraffic.connTotalV6[idx].Load()
 		s := ExtenderCarrierByteStats{
 			Carrier:        carrier,
-			IngressBytes:   ingressBytesV4 + ingressBytesV6,
-			EgressBytes:    egressBytesV4 + egressBytesV6,
-			LiveConns:      uint64(liveConnsV4 + liveConnsV6),
-			ConnsTotal:     connsTotalV4 + connsTotalV6,
+			IngressBytes:   ingressBytesV4 + ingressBytesV6 + processCarrierTraffic.ingressUnknown[idx].Load(),
+			EgressBytes:    egressBytesV4 + egressBytesV6 + processCarrierTraffic.egressUnknown[idx].Load(),
+			LiveConns:      uint64(liveConnsV4 + liveConnsV6 + max(0, processCarrierTraffic.liveConnsUnknown[idx].Load())),
+			ConnsTotal:     connsTotalV4 + connsTotalV6 + processCarrierTraffic.connTotalUnknown[idx].Load(),
 			Minutes:        processCarrierTraffic.rate.minutes(idx, extenderRateMinuteCount, now),
 			IngressBytesV4: ingressBytesV4,
 			IngressBytesV6: ingressBytesV6,
@@ -113,6 +118,10 @@ func ResetProcessCarrierByteStats() {
 		processCarrierTraffic.liveConnsV6[i].Store(0)
 		processCarrierTraffic.connTotalV4[i].Store(0)
 		processCarrierTraffic.connTotalV6[i].Store(0)
+		processCarrierTraffic.ingressUnknown[i].Store(0)
+		processCarrierTraffic.egressUnknown[i].Store(0)
+		processCarrierTraffic.liveConnsUnknown[i].Store(0)
+		processCarrierTraffic.connTotalUnknown[i].Store(0)
 	}
 	processCarrierTraffic.rate = extenderCarrierRate{}
 }
