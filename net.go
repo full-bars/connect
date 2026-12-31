@@ -282,6 +282,10 @@ type ConnectSettings struct {
 	// resolved from a "tcp4" the caller asked for, and cannot observe that
 	// this seam was skipped entirely.
 	DialNetworkHook func(network string, addr string)
+
+	// ConnWrapper, when set, wraps every connection DialContext returns, so the
+	// owner of the settings can count what it carries. Nil is a no-op.
+	ConnWrapper func(conn net.Conn) net.Conn
 }
 
 // DialContextSettings carries the paired stream and packet egress seams used
@@ -336,7 +340,11 @@ func (self *ConnectSettings) DialContext(ctx context.Context, network string, ad
 		// send from this host, outside the proxy: a space whose egress is a
 		// proxy dials udp only through the owner's packet endpoint, or not at
 		// all (net_proxy_packet_path.go). This covers the exit nat's udp too.
-		return self.dialProxiedPacket(ctx, network, addr)
+		conn, err := self.dialProxiedPacket(ctx, network, addr)
+		if err == nil && conn != nil && self.ConnWrapper != nil {
+			conn = self.ConnWrapper(conn)
+		}
+		return conn, err
 	}
 
 	var dialContext DialContextFunction
@@ -369,6 +377,9 @@ func (self *ConnectSettings) DialContext(ctx context.Context, network string, ad
 		} else {
 			log.Infof("[net]dial %s %s err=%s\n", network, addr, err)
 		}
+	}
+	if err == nil && conn != nil && self.ConnWrapper != nil {
+		conn = self.ConnWrapper(conn)
 	}
 	return conn, err
 }
