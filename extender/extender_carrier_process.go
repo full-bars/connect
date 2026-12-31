@@ -124,4 +124,5 @@ func ResetProcessCarrierByteStats() {
 		processCarrierTraffic.connTotalUnknown[i].Store(0)
 	}
 	processCarrierTraffic.rate = extenderCarrierRate{}
+	processServiceByteCounts.reset()
 }

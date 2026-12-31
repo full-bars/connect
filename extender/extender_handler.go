@@ -54,6 +54,7 @@ func (self *extenderHandler) ServeHTTP(w http.ResponseWriter, req *http.Request)
 		// everything that is not the extender protocol looks like an ordinary
 		// host to whoever asked (A5)
 		server.usage.recordService(extenderUsageProxy)
+		extenderContextClientBytes(req.Context()).setService(extenderByteProxy)
 		server.proxy.serve(w, req)
 		return
 	}
@@ -68,6 +69,9 @@ func (self *extenderHandler) ServeHTTP(w http.ResponseWriter, req *http.Request)
 		return
 	}
 	server.usage.recordService(extenderUsageServiceIndex(header.Service))
+	byteService := server.byteService(header.Service)
+	extenderContextClientBytes(req.Context()).setService(byteService)
+	server.countStreamBytes(req, byteService, int(req.ContentLength), 0)
 	if !server.IsAllowedSecret(header) {
 		self.refuse(w, req, "header authorization", extenderFixedError("secret signature is not allowed"))
 		return
@@ -156,7 +160,7 @@ func (self *extenderHandler) ServeHTTP(w http.ResponseWriter, req *http.Request)
 	if probe != nil {
 		response.HopCount = header.HopCount
 	}
-	if !self.writeResponse(w, req, response) {
+	if !self.writeResponse(w, req, response, byteService) {
 		return
 	}
 
@@ -165,6 +169,7 @@ func (self *extenderHandler) ServeHTTP(w http.ResponseWriter, req *http.Request)
 		server.reportError("take over", err)
 		return
 	}
+	clientConn = server.countStreamConn(req, byteService, clientConn)
 	defer clientConn.Close()
 	if probe == nil {
 		carrier := extenderRequestCarrier(req)
@@ -273,6 +278,7 @@ func (self *extenderHandler) writeResponse(
 	w http.ResponseWriter,
 	req *http.Request,
 	response *protocol.ExtenderResponse,
+	byteService int,
 ) bool {
 	responseFrameBytes, err := connect.ExtenderResponseFrame(response)
 	if err != nil {
@@ -289,7 +295,9 @@ func (self *extenderHandler) writeResponse(
 	}
 	setClientWriteDeadline(w, self.server.settings.HeaderTimeout)
 	w.WriteHeader(http.StatusOK)
-	if _, err := w.Write(responseFrameBytes); err != nil {
+	n, err := w.Write(responseFrameBytes)
+	self.server.countStreamBytes(req, byteService, 0, n)
+	if err != nil {
 		self.server.reportError("response", err)
 		return false
 	}

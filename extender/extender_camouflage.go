@@ -403,6 +403,7 @@ func (self *extenderCamouflage) splice(ctx context.Context, clientConn net.Conn,
 		// connection ends; a spliced byte is never added to the O1 relay counts
 		self.server.camouflageSplicedCount.Add(1)
 		self.recordTargetSpliceBegin(target)
+		extenderContextClientBytes(ctx).setService(extenderByteSplice)
 		relayedByteCount := self.relaySplice(ctx, clientConn, siteConn, initialBytes)
 		self.recordTargetSpliceBytes(target, relayedByteCount)
 		self.endSplice(target)
@@ -540,6 +541,11 @@ func (self *extenderCamouflage) verifiedTargetCount() int {
 // lookup gets half of that, so a network that drops DoH leaves time for the
 // dial by name.
 func (self *extenderCamouflage) spliceDial(ctx context.Context, network string, target string) (net.Conn, error) {
+	conn, err := self.spliceDialConn(ctx, network, target)
+	return self.server.countOutboundConn(extenderByteSplice, conn), err
+}
+
+func (self *extenderCamouflage) spliceDialConn(ctx context.Context, network string, target string) (net.Conn, error) {
 	if self.isClosed() {
 		return nil, net.ErrClosed
 	}
@@ -604,7 +610,7 @@ func (self *extenderCamouflage) spliceDohCache() *connect.DohCache {
 		if dohSettings == nil {
 			dohSettings = carriedDohSettings()
 		}
-		self.dohCache = connect.NewDohCache(dohSettings)
+		self.dohCache = connect.NewDohCache(self.server.countOutboundDoh(extenderByteSplice, dohSettings))
 	})
 	if self.isClosed() {
 		return nil

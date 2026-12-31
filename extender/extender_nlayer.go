@@ -521,7 +521,7 @@ func (self *ExtenderServer) dialNLayerHopIndex(
 		}
 		return nil, nil, fmt.Errorf("the hop dial returned no connection or no response")
 	}
-	return hopConn, hopResponse, nil
+	return self.countOutboundConn(extenderByteNLayer, hopConn), hopResponse, nil
 }
 
 // Holds a hop whose dial failed for NLayerHoldTimeout. A hold that is placed

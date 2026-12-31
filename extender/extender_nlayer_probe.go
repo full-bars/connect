@@ -141,6 +141,7 @@ func (self *extenderHandler) serveNLayerProbe(
 	if len(chainEndPublicKey) == 0 {
 		chainEndPublicKey = hopResponse.PublicKey
 	}
+	byteService := server.byteService(connect.ExtenderServiceProbe)
 	if !self.writeResponse(w, req, &protocol.ExtenderResponse{
 		PublicKey:          server.PublicKey(),
 		ChallengeSignature: server.SignChallenge(header.Challenge),
@@ -148,7 +149,7 @@ func (self *extenderHandler) serveNLayerProbe(
 		ProbeNonce:         hopResponse.ProbeNonce,
 		HopCount:           hopResponse.HopCount,
 		ChainEndPublicKey:  chainEndPublicKey,
-	}) {
+	}, byteService) {
 		return
 	}
 
@@ -157,6 +158,7 @@ func (self *extenderHandler) serveNLayerProbe(
 		server.reportError("take over", err)
 		return
 	}
+	clientConn = server.countStreamConn(req, byteService, clientConn)
 	defer clientConn.Close()
 	// the attestation goes to the end and the verdict comes back, until the
 	// end closes after its verdict or the pinger goes away

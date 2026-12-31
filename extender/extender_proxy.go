@@ -196,7 +196,8 @@ func (self *extenderProxy) transportForNetwork(network string) *http.Transport {
 	}
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, _ string, address string) (net.Conn, error) {
-			return self.server.dialContext()(ctx, network, address)
+			conn, err := self.server.dialContext()(ctx, network, address)
+			return self.server.countOutboundConn(extenderByteProxy, conn), err
 		},
 		TLSClientConfig:       tlsConfig,
 		ForceAttemptHTTP2:     true,
@@ -333,6 +334,7 @@ func (self *extenderProxy) readRequestBody(req *http.Request) (io.Reader, error)
 	if 0 < maxByteCount && maxByteCount < int64(len(bodyBytes)) {
 		return nil, extenderFixedError("the request body is over its byte limit")
 	}
+	self.server.countStreamBytes(req, extenderByteProxy, len(bodyBytes), 0)
 	return bytes.NewReader(bodyBytes), nil
 }
 
@@ -389,7 +391,7 @@ func (self *extenderProxy) relayResponse(
 	settings := self.server.settings
 	proxyConn := extenderRequestProxyConn(req)
 	if settings.ProxyIdleTimeout <= 0 {
-		self.copyBody(w, body, proxyConn, nil)
+		self.copyBody(w, req, body, proxyConn, nil)
 		return
 	}
 
@@ -410,7 +412,7 @@ func (self *extenderProxy) relayResponse(
 			}
 		}
 	})
-	self.copyBody(w, body, proxyConn, progress)
+	self.copyBody(w, req, body, proxyConn, progress)
 	close(relayDone)
 }
 
@@ -418,6 +420,7 @@ func (self *extenderProxy) relayResponse(
 // progress so an idle watchdog can tell a slow site from a stalled one.
 func (self *extenderProxy) copyBody(
 	w http.ResponseWriter,
+	req *http.Request,
 	body io.Reader,
 	proxyConn *extenderProxyConn,
 	progress chan struct{},
@@ -436,7 +439,9 @@ func (self *extenderProxy) copyBody(
 				// the watchdog ends only the upstream request, so a client that
 				// stops reading is ended by the deadline of its write
 				setClientWriteDeadline(w, self.server.settings.ProxyIdleTimeout)
-				if _, writeErr := w.Write(buffer[0:relayByteCount]); writeErr != nil {
+				writeByteCount, writeErr := w.Write(buffer[0:relayByteCount])
+				self.server.countStreamBytes(req, extenderByteProxy, 0, writeByteCount)
+				if writeErr != nil {
 					return
 				}
 				if flusher != nil {
