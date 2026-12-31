@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -26,6 +27,12 @@ func newTestFallbackDirectory(t *testing.T) *ExtenderDirectory {
 func (self *ClientStrategy) parallelEvalErr(ctx context.Context, eval func(context.Context, *clientDialer) *evalResult, singleRound bool) (*evalResult, error) {
 	result := self.parallelEval(ctx, singleRound, eval)
 	if result == nil {
+		if err := self.ctx.Err(); err != nil {
+			return nil, fmt.Errorf("dial canceled: %w", err)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("dial canceled: %w", err)
+		}
 		return nil, context.DeadlineExceeded
 	}
 	return result, nil
@@ -202,13 +209,21 @@ func TestStage0RefusedAndStalledDirectDialsFallbackToExtender(t *testing.T) {
 		directory := newTestFallbackDirectory(t)
 		// 100ms request => ~50ms direct phase; 1 carrier per expansion, 2 total
 		strategy := newTestStage0Strategy(t, directory, 1, 2, 300*time.Millisecond)
+		// all dialers in one block, so a round that failed to skip direct
+		// after the direct phase would relaunch every direct dialer
+		strategy.settings.ParallelBlockSize = 8
 
 		var directCalls, extenderCalls atomic.Int32
+		directSeen := map[*clientDialer]int{}
+		var directSeenMu sync.Mutex
 		var firstModeMu sync.Mutex
 		var firstMode ExtenderConnectMode
 		res, err := strategy.parallelEvalErr(t.Context(), func(ctx context.Context, dialer *clientDialer) *evalResult {
 			if !dialer.fromDirectory {
 				directCalls.Add(1)
+				directSeenMu.Lock()
+				directSeen[dialer] += 1
+				directSeenMu.Unlock()
 				<-ctx.Done()
 				return &evalResult{err: ctx.Err()}
 			}
@@ -235,8 +250,21 @@ func TestStage0RefusedAndStalledDirectDialsFallbackToExtender(t *testing.T) {
 			t.Fatalf("expected second extender carrier winner, got %+v", res)
 		}
 		res.Close()
-		if directCalls.Load() != 1 {
-			t.Fatalf("expected direct dial to be skipped after directPhase, got %d direct calls", directCalls.Load())
+		// Every direct dialer may start in round 1, before the direct phase
+		// ends. After it ends, no direct dialer starts again: each is called
+		// once, never relaunched by round 2.
+		directSeenMu.Lock()
+		defer directSeenMu.Unlock()
+		if len(directSeen) == 0 {
+			t.Fatal("no direct dial ran")
+		}
+		for dialer, calls := range directSeen {
+			if calls != 1 {
+				t.Fatalf("direct dialer %s ran %d times: relaunched after directPhase", dialer.String(), calls)
+			}
+		}
+		if int(directCalls.Load()) != len(directSeen) {
+			t.Fatalf("direct calls = %d, want %d (each direct dialer once)", directCalls.Load(), len(directSeen))
 		}
 	})
 
@@ -379,6 +407,7 @@ func TestStage0LateResultsFromStalledDirectDial(t *testing.T) {
 		strategy := newTestStage0Strategy(t, directory, 1, 1, 400*time.Millisecond)
 
 		loserDone := make(chan struct{})
+		var loserDoneOnce sync.Once
 		var loserClosed atomic.Bool
 
 		res, err := strategy.parallelEvalErr(t.Context(), func(ctx context.Context, dialer *clientDialer) *evalResult {
@@ -386,7 +415,7 @@ func TestStage0LateResultsFromStalledDirectDial(t *testing.T) {
 				<-ctx.Done()
 				// Return a late result after the winner already closed handleCtx;
 				// run() must close it instead of leaking it.
-				defer close(loserDone)
+				defer loserDoneOnce.Do(func() { close(loserDone) })
 				return &evalResult{
 					h1Conn: &closingTrackH1Conn{onClose: func() { loserClosed.Store(true) }},
 				}
@@ -435,13 +464,14 @@ func TestStage0CancellationStopsFallbackAndCancelsInflight(t *testing.T) {
 		started := make(chan struct{})
 		inflightCanceled := make(chan struct{})
 		var once sync.Once
+		var canceledOnce sync.Once
 
 		done := make(chan error, 1)
 		go func() {
 			_, err := strategy.parallelEvalErr(reqCtx, func(ctx context.Context, dialer *clientDialer) *evalResult {
 				once.Do(func() { close(started) })
 				<-ctx.Done()
-				close(inflightCanceled)
+				canceledOnce.Do(func() { close(inflightCanceled) })
 				return &evalResult{err: ctx.Err()}
 			}, false)
 			done <- err

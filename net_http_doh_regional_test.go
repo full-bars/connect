@@ -430,8 +430,9 @@ func TestIrRecommendationIsShecanAndElectro(t *testing.T) {
 }
 
 // tr and tm have no recommendation and are no connection region: a user who
-// declared one is undisclosed, with the defaults' bootstrap plain servers, and
-// the tunnel uses the default resolvers. tr's was dropped on 2026-11-11
+// declared one is undisclosed, the tunnel uses the default resolvers, and the
+// pushed region asks no plain bootstrap server (a picked region is encrypted
+// only). tr's was dropped on 2026-11-11
 // because DoH works in Turkey (owner decision), so the apps never suggest
 // unencrypted dns on a Turkish exit; tm's because nothing could be verified
 // from inside Turkmenistan.
@@ -456,8 +457,11 @@ func TestTrAndTmHaveNoRecommendation(t *testing.T) {
 			t.Errorf("%s ingress strategy = %+v, want the defaults", countryCode, strategy)
 		}
 		for _, network := range []string{"udp", "udp4", "udp6", "tcp"} {
-			if got, want := bootstrapPlainDnsServers(IngressDohSettings(countryCode, nil, nil), network), bootstrapPlainDnsServers(IngressDohSettings("", nil, nil), network); !slices.Equal(got, want) {
-				t.Errorf("%s bootstrap plain dns %s = %v, want the undisclosed %v", countryCode, network, got, want)
+			if got := bootstrapPlainDnsServers(IngressDohSettings(countryCode, nil, nil), network); len(got) != 0 {
+				t.Errorf("%s bootstrap plain dns %s = %v, want none: a picked region is encrypted only", countryCode, network, got)
+			}
+			if got := bootstrapPlainDnsServers(IngressDohSettings("", nil, nil), network); len(got) == 0 {
+				t.Errorf("undisclosed bootstrap plain dns %s is empty", network)
 			}
 		}
 	}
