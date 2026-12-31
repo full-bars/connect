@@ -3818,6 +3818,11 @@ func (self *ClientStrategy) httpSerial(
 		if verifiedPool != nil && operation.endpoint != findProvidersHttpEndpoint {
 			attemptRequest = attemptRequest.WithContext(WithHttpRedirectsDisabled(attemptRequest.Context()))
 		}
+		if attemptRequest.Context().Value(singlePostAttemptKey{}) == true {
+			// a single-post attempt is one write: a redirect answer is final
+			// and must not send the POST to another URL
+			attemptRequest = attemptRequest.WithContext(WithHttpRedirectsDisabled(attemptRequest.Context()))
+		}
 		attemptRequest, contractDial := armContractControlDial(attemptRequest, dialer, httpClient)
 		dialStart := time.Now()
 		timing := &dialTiming{}
