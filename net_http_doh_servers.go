@@ -111,8 +111,23 @@ func DohBackupEnabled() bool {
 // effectiveDohSettings is settings with the named servers applied. It returns
 // settings itself when none apply, and never writes to the caller's values.
 func effectiveDohSettings(settings *DohSettings) *DohSettings {
+	if settings.fixedServers || settings.DnsResolverSettings == nil {
+		return settings
+	}
+	if settings.FollowIngressCountry {
+		settings = ingressDohSettings(settings, IngressCountryCode())
+	}
+	settings = userDohSettings(settings)
+	if settings.IngressCountryCode != "" {
+		// last, so nothing above can put a plain server back
+		settings = encryptedOnlyDohSettings(settings)
+	}
+	return settings
+}
+
+func userDohSettings(settings *DohSettings) *DohSettings {
 	servers := userDnsServers.Load()
-	if servers == nil || servers.Empty() || settings.fixedServers || settings.DnsResolverSettings == nil {
+	if servers == nil || servers.Empty() {
 		return settings
 	}
 	copied := *settings
@@ -129,6 +144,10 @@ func effectiveDohSettings(settings *DohSettings) *DohSettings {
 		resolver.RemoteDohUrlsIpv4 = slices.Concat(added, resolver.RemoteDohUrlsIpv4)
 		resolver.RemoteDohUrlsIpv6 = slices.Concat(added, resolver.RemoteDohUrlsIpv6)
 		copied.NamedRemoteDohUrls = slices.Concat(servers.DohUrls, settings.NamedRemoteDohUrls)
+		// a preset the owner also named is the owner's choice
+		copied.presetDohUrls = slices.DeleteFunc(slices.Clone(settings.presetDohUrls), func(u string) bool {
+			return slices.Contains(servers.DohUrls, u)
+		})
 		// a race would ask the default servers at the same moment, so every lookup
 		// gives the named servers the stagger
 		copied.DohServerRaceMaxInFlight = 0
@@ -205,7 +224,8 @@ func collectDohServerNames(settings *DohSettings) map[string]bool {
 }
 
 func (self *DohCache) view() *dohView {
-	generation := userDnsServersGeneration.Load()
+	// both counters only grow, so their sum changes when either does
+	generation := userDnsServersGeneration.Load() + ingressCountryGeneration.Load()
 	if view := self.currentView.Load(); view != nil && view.generation == generation {
 		return view
 	}

@@ -514,12 +514,16 @@ type DohSettings struct {
 	// does. Undisclosed, or a country without presets, queries the remote
 	// servers as listed.
 	RegionalRemoteDoh bool
+	// presetDohUrls are the NamedRemoteDohUrls that a connection region added.
+	presetDohUrls []string
 	// IngressCountryCode is the country the user declared they connect from
-	// (see net_http_doh_regional.go), "" when undisclosed. It picks the
-	// regional presets of `RegionalRemoteDoh` and the plain resolvers of
-	// the bootstrap fallback. Only the ingress (control-name) settings carry
-	// it; the egress (tunnel) settings never do.
+	// (see net_http_doh_regional.go), "" when undisclosed. With one, these
+	// settings ask no plain DNS.
 	IngressCountryCode string
+	// FollowIngressCountry applies the process country
+	// (SetIngressCountryCode) to these settings. Set it only for the names the
+	// provider needs to reach the platform.
+	FollowIngressCountry bool
 	// BootstrapPlainDnsDomains are the bootstrap names (the network space's
 	// own control names, matched as the name or a subdomain) that may fall
 	// back to unencrypted dns, and only after every encrypted resolver failed
@@ -1318,6 +1322,9 @@ func NewDohCache(settings *DohSettings) *DohCache {
 				return nil, err
 			}
 			current, lists := view()
+			if current.IngressCountryCode != "" {
+				return nil, errPlainDnsRefused
+			}
 			localAddrs := lists.dnsResolverAddrs(current, true, network)
 			if len(localAddrs) == 0 {
 				return nil, fmt.Errorf("no remote DNS resolvers configured")
@@ -1339,6 +1346,9 @@ func NewDohCache(settings *DohSettings) *DohCache {
 				return nil, err
 			}
 			current, lists := view()
+			if current.IngressCountryCode != "" {
+				return nil, errPlainDnsRefused
+			}
 			localAddrs := lists.dnsResolverAddrs(current, false, network)
 			if len(localAddrs) == 0 {
 				return nil, fmt.Errorf("no local DNS resolvers configured")
@@ -2399,8 +2409,15 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time, stal
 	// of the caller's own deadline (DohSettings.BootstrapPlainDnsReserve),
 	// after keeping at least the reserve for themselves. Every other name, and
 	// a caller with no deadline, give them all of it.
+	// Read again before each plain step: a region may be picked while this
+	// lookup runs.
+	encryptedOnly := func() bool {
+		return viewSettings.IngressCountryCode != "" ||
+			self.settings.FollowIngressCountry && IngressCountryCode() != "" ||
+			platformNameEncryptedOnly(q.Domain)
+	}
 	resolverCtx := ctx
-	if 0 < self.settings.BootstrapPlainDnsReserve && bootstrapPlainDnsName(self.settings, q.Domain) {
+	if 0 < self.settings.BootstrapPlainDnsReserve && bootstrapPlainDnsName(self.settings, q.Domain) && !encryptedOnly() {
 		if deadline, ok := ctx.Deadline(); ok {
 			if reserve := min(self.settings.BootstrapPlainDnsReserve, time.Until(deadline)-self.settings.BootstrapPlainDnsReserve); 0 < reserve {
 				var resolverCancel context.CancelFunc
@@ -2519,6 +2536,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time, stal
 	}
 
 	if len(addrExpirations) == 0 && lookupFamilyEnabled && (dohServerName || self.settings.DnsResolverSettings.EnableRemoteDns) &&
+		!encryptedOnly() &&
 		self.settings.MemoryTarget.Acquire(resolverCtx, dnsLookupReserveByteCount) {
 		// try the remote resolver
 		resolvedIps, err := self.remoteResolver.LookupIP(resolverCtx, lookupNetwork, q.Domain)
@@ -2550,6 +2568,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time, stal
 	}
 
 	if len(addrExpirations) == 0 && lookupFamilyEnabled && self.settings.DnsResolverSettings.EnableLocalDns &&
+		!encryptedOnly() &&
 		self.settings.MemoryTarget.Acquire(resolverCtx, dnsLookupReserveByteCount) {
 		// try the local resolver
 		resolvedIps, err := self.localResolver.LookupIP(resolverCtx, lookupNetwork, q.Domain)
@@ -2588,6 +2607,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time, stal
 
 	if len(addrExpirations) == 0 && !cacheMiss && lookupFamilyEnabled && plainCtx.Err() == nil &&
 		bootstrapPlainDnsName(self.settings, q.Domain) &&
+		!encryptedOnly() &&
 		self.settings.MemoryTarget.Acquire(plainCtx, dnsLookupReserveByteCount) {
 		// every encrypted resolver failed: the bootstrap plain dns fallback.
 		// Its answer is used but a miss is not taken as authoritative, so the

@@ -359,7 +359,7 @@ func (self *ConnectSettings) DialContext(ctx context.Context, network string, ad
 			// the proxy resolves names on its side; there is nothing to race
 			dialContext = self.proxyDialContext(netDialer)
 		} else {
-			dialContext = self.raceDialContext(netDialer)
+			dialContext = PlatformDialContext(self.raceDialContext(netDialer))
 		}
 	}
 

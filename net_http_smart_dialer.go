@@ -467,7 +467,9 @@ func (self *ClientStrategy) probeDialersWith(ctx context.Context, probe dialProb
 	}
 	dialers := make([]*clientDialer, 0, len(self.dialers))
 	for dialer := range self.dialers {
-		dialers = append(dialers, dialer)
+		if !dialer.fromDirectory {
+			dialers = append(dialers, dialer)
+		}
 	}
 	self.mutex.Unlock()
 	// a stable order keeps the probe sequence predictable in logs and tests
@@ -813,6 +815,7 @@ type dialTiming struct {
 	mutex         sync.Mutex
 	fresh         bool
 	establishTime time.Duration
+	wrote         bool
 }
 
 // trace attaches an httptrace to the request that records whether the
@@ -838,8 +841,25 @@ func (self *dialTiming) traceCtx(ctx context.Context, start time.Time) context.C
 			self.establishTime = time.Since(start)
 			self.mutex.Unlock()
 		},
+		WroteHeaders: func() {
+			self.mutex.Lock()
+			self.wrote = true
+			self.mutex.Unlock()
+		},
+		WroteRequest: func(httptrace.WroteRequestInfo) {
+			self.mutex.Lock()
+			self.wrote = true
+			self.mutex.Unlock()
+		},
 	}
 	return httptrace.WithClientTrace(ctx, trace)
+}
+
+// requestWritten reports whether request bytes were flushed to the wire.
+func (self *dialTiming) requestWritten() bool {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	return self.wrote
 }
 
 // sample returns whether a fresh connection was established and, if so, how

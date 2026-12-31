@@ -260,6 +260,16 @@ func TestBootstrapPlainDnsOnlyForBootstrapNames(t *testing.T) {
 			cache := newBootstrapTestCache(t, countryCode, transport, plainDns)
 
 			addrs, _ := cache.QueryResult(context.Background(), "A", "api.example.test")
+			if countryCode != "" {
+				// a picked region is encrypted only: no plain DNS fallback
+				if len(addrs) != 0 {
+					t.Fatalf("bootstrap lookup with region %q = %v, expected none", countryCode, addrs)
+				}
+				if names := plainDns.queried(); len(names) != 0 {
+					t.Fatalf("plain dns queried %v with region %q, expected none", names, countryCode)
+				}
+				return
+			}
 			if !slices.Equal(addrs, []netip.Addr{plainAnswer}) {
 				t.Fatalf("bootstrap lookup = %v, expected %v over plain dns", addrs, plainAnswer)
 			}
@@ -400,18 +410,18 @@ func TestBootstrapPlainDnsNotQueriedWhenDohAnswers(t *testing.T) {
 	}
 }
 
-// The plain servers of the fallback: those of the ingress country (cn), else
-// the local (host) resolvers.
+// The plain servers of the fallback: none with a region set (encrypted only),
+// else the local (host) resolvers.
 func TestBootstrapPlainDnsServers(t *testing.T) {
-	settings := internalDohSettings(IngressDohSettings("cn", nil, nil), []string{"example.test"})
-	if servers := bootstrapPlainDnsServers(settings, "udp4"); !slices.Equal(servers, RegionalDnsServerIps("cn")) || len(servers) == 0 {
-		t.Fatalf("cn servers = %v, expected %v", servers, RegionalDnsServerIps("cn"))
-	}
-	for _, countryCode := range []string{"", "us"} {
+	for _, countryCode := range []string{"cn", "us"} {
 		settings := internalDohSettings(IngressDohSettings(countryCode, nil, nil), []string{"example.test"})
-		if servers := bootstrapPlainDnsServers(settings, "udp4"); !slices.Equal(servers, DefaultDnsResolverSettings().LocalDnsIpv4) {
-			t.Fatalf("%q servers = %v, expected %v", countryCode, servers, DefaultDnsResolverSettings().LocalDnsIpv4)
+		if servers := bootstrapPlainDnsServers(settings, "udp4"); len(servers) != 0 {
+			t.Fatalf("%q servers = %v, expected none with region set", countryCode, servers)
 		}
+	}
+	settings := internalDohSettings(IngressDohSettings("", nil, nil), []string{"example.test"})
+	if servers := bootstrapPlainDnsServers(settings, "udp4"); !slices.Equal(servers, DefaultDnsResolverSettings().LocalDnsIpv4) {
+		t.Fatalf("empty region servers = %v, expected %v", servers, DefaultDnsResolverSettings().LocalDnsIpv4)
 	}
 }
 

@@ -265,7 +265,7 @@ func NewEgressClientStrategy(ctx context.Context, settings *ClientStrategySettin
 		base := egress.ConnectSettings
 		base.DialContextSettings = nil
 		inner := func(ctx context.Context, network string, addr string) (net.Conn, error) {
-			return base.NetDialer().DialContext(ctx, network, addr)
+			return PlatformDialContext(base.NetDialer().DialContext)(ctx, network, addr)
 		}
 		if base.ProxySettings != nil {
 			// the proxy resolves the family name on its side
@@ -1292,7 +1292,7 @@ func (self *ClientStrategy) resolveControlUDPAddrs(ctx context.Context, address 
 				}
 			}
 		}
-		resolved, err := resolver.LookupIPAddr(ctx, host)
+		resolved, err := lookupIPAddrGuarded(ctx, resolver, host)
 		if err != nil {
 			return nil, err
 		}

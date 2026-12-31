@@ -62,9 +62,15 @@ func NewBringYourApi(ctx context.Context, clientStrategy *ClientStrategy, apiUrl
 // while its outcome is unknown, and a caller that calls again starts another
 // (api_idempotency.go).
 func (self *BringYourApi) idempotentHttpPostRaw() HttpPostRawFunction {
-	return NewIdempotentOperation(self.idempotentOperationSettings).HttpPostRaw(func(ctx context.Context, requestUrl string, requestBodyBytes []byte, byJwt string) ([]byte, error) {
+	idempotent := NewIdempotentOperation(self.idempotentOperationSettings).HttpPostRaw(func(ctx context.Context, requestUrl string, requestBodyBytes []byte, byJwt string) ([]byte, error) {
 		return HttpPostWithStrategyRaw(ctx, self.clientStrategy, requestUrl, requestBodyBytes, byJwt)
 	})
+	return func(ctx context.Context, requestUrl string, requestBodyBytes []byte, byJwt string) ([]byte, error) {
+		if ctx.Value(singlePostAttemptKey{}) == true {
+			return HttpPostWithStrategyRaw(ctx, self.clientStrategy, requestUrl, requestBodyBytes, byJwt)
+		}
+		return idempotent(ctx, requestUrl, requestBodyBytes, byJwt)
+	}
 }
 
 // Measures the platform's clock into `clock` from the Date of each answer to

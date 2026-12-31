@@ -120,11 +120,16 @@ func (self *peerConnectionResolveNet) resolveIPAddr(
 			Zone: address.Zone(),
 		}, nil
 	}
-	addresses, err := self.resolverOrDefault().LookupNetIP(
-		ctx,
-		lookupNetwork,
-		host,
-	)
+	var addresses []netip.Addr
+	if platformNameEncryptedOnly(host) {
+		addresses, err = lookupPlatformNameEncrypted(ctx, lookupNetwork, host)
+	} else {
+		addresses, err = self.resolverOrDefault().LookupNetIP(
+			ctx,
+			lookupNetwork,
+			host,
+		)
+	}
 	if err != nil {
 		return nil, err
 	}

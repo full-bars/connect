@@ -55,6 +55,10 @@ func bootstrapPlainDnsServers(settings *DohSettings, network string) []string {
 // given, rather than read from the owner now: it leaves the regional ipv6
 // servers out, as for the remote resolvers.
 func bootstrapPlainDnsServersWithIpv6(settings *DohSettings, network string, ipv6Unroutable bool) []string {
+	if settings.IngressCountryCode != "" {
+		// a picked region is encrypted only
+		return nil
+	}
 	ingressDnsStrategy := IngressDnsStrategyForCountry(settings.IngressCountryCode)
 	if !settings.namedPlainDns && (0 < len(ingressDnsStrategy.PlainDnsIpv4) || 0 < len(ingressDnsStrategy.PlainDnsIpv6)) {
 		regionalSettings := *settings
