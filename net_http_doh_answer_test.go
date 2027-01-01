@@ -8,11 +8,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net/http"
 	"net/netip"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
 )
@@ -224,6 +227,128 @@ func TestDohQueryRefusesABodyThatDoesNotAnswer(t *testing.T) {
 				t.Fatalf("%s: error = %v", name, err)
 			}
 		})
+	}
+}
+
+func dohTestTruncated(wire []byte) []byte {
+	out := bytes.Clone(wire)
+	out[2] |= 0x02
+	return out
+}
+
+// A truncated NOERROR without a complete record of the asked type is no
+// usable answer to forward: the healthy server's answer is taken instead.
+func TestDohForwardRawTruncatedAnswerWithoutRecordIsNoAnswer(t *testing.T) {
+	badUrl := "https://192.0.2.81/dns-query"
+	goodUrl := "https://192.0.2.82/dns-query"
+	goodAddr := netip.MustParseAddr("198.51.100.25")
+	cases := []struct {
+		name string
+		make func(t *testing.T, query []byte, right []byte) []byte
+	}{
+		{"no record", func(t *testing.T, query []byte, _ []byte) []byte {
+			return dohTestTruncated(dohTestReplyWire(t, query, dnsmessage.RCodeSuccess))
+		}},
+		{"a record that is not there", func(t *testing.T, query []byte, _ []byte) []byte {
+			body := dohTestTruncated(dohTestReplyWire(t, query, dnsmessage.RCodeSuccess))
+			binary.BigEndian.PutUint16(body[6:8], 1)
+			return body
+		}},
+		{"a record cut short", func(t *testing.T, _ []byte, right []byte) []byte {
+			// keep the message to its question and answer, so the cut lands
+			// in the answer's record rather than a trailing record
+			var message dnsmessage.Message
+			if err := message.Unpack(right); err != nil {
+				t.Fatal(err)
+			}
+			message.Additionals = nil
+			bare, err := message.Pack()
+			if err != nil {
+				t.Fatal(err)
+			}
+			return dohTestTruncated(bare[:len(bare)-2])
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				settings := DefaultDohSettings()
+				settings.Log = NewNoopLogger()
+				settings.RequestTimeout = 5 * time.Second
+				settings.DohServerStagger = 0
+				cache := NewDohCache(settings)
+				defer cache.Close()
+				release := make(chan struct{})
+				cache.remoteClient.httpClient = &http.Client{Transport: dohRoundTripperFunc(func(request *http.Request) (*http.Response, error) {
+					query := dohTestRequestWire(t, request)
+					right := dohTestReplyWire(t, query, dnsmessage.RCodeSuccess, goodAddr)
+					body := right
+					if request.URL.Host == "192.0.2.81" {
+						body = c.make(t, query, right)
+					} else {
+						select {
+						case <-release:
+						case <-request.Context().Done():
+							return nil, request.Context().Err()
+						}
+					}
+					return &http.Response{
+						Status:     "200 OK",
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/dns-message"}},
+						Body:       io.NopCloser(bytes.NewReader(body)),
+						Request:    request,
+					}, nil
+				})}
+				done := make(chan dohForwardResult, 1)
+				go func() {
+					done <- cache.remoteClient.forwardRaw(context.Background(), []string{badUrl, goodUrl}, dnsmessage.TypeA, settings, "page.example")
+				}()
+				synctest.Wait()
+				close(release)
+				result := <-done
+				var message dnsmessage.Message
+				if err := message.Unpack(result.response); err != nil {
+					t.Fatalf("forwarded no message: %v", err)
+				}
+				if !result.usable || len(message.Answers) != 1 {
+					t.Fatalf("usable=%t answers=%d, want the healthy server's answer", result.usable, len(message.Answers))
+				}
+			})
+		})
+	}
+}
+
+// A truncated answer that holds a complete record of the asked type is still
+// forwarded.
+func TestDohForwardRawTakesATruncatedAnswerWithARecord(t *testing.T) {
+	url := "https://192.0.2.81/dns-query"
+	addr := netip.MustParseAddr("198.51.100.25")
+	settings := DefaultDohSettings()
+	settings.Log = NewNoopLogger()
+	settings.RequestTimeout = 5 * time.Second
+	settings.DohServerStagger = 0
+	cache := NewDohCache(settings)
+	defer cache.Close()
+	cache.remoteClient.httpClient = &http.Client{Transport: dohRoundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		query := dohTestRequestWire(t, request)
+		right := dohTestReplyWire(t, query, dnsmessage.RCodeSuccess, addr)
+		body := dohTestTruncated(right)
+		return &http.Response{
+			Status:     "200 OK",
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/dns-message"}},
+			Body:       io.NopCloser(bytes.NewReader(body)),
+			Request:    request,
+		}, nil
+	})}
+	result := cache.remoteClient.forwardRaw(context.Background(), []string{url}, dnsmessage.TypeA, settings, "page.example")
+	var message dnsmessage.Message
+	if err := message.Unpack(result.response); err != nil {
+		t.Fatalf("forwarded no message: %v", err)
+	}
+	if !result.usable || len(message.Answers) != 1 {
+		t.Fatalf("usable=%t answers=%d, want the truncated answer's record", result.usable, len(message.Answers))
 	}
 }
 

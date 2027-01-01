@@ -4398,7 +4398,9 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 					// a built-in endpoint's policy-filtered response is no answer: the next
 					// server is tried (see dohBuiltInEndpoints); a server the user chose is
 					// forwarded as it answers
-					usable := err == nil && dnsResponseUsable(data) &&
+					// a truncated NOERROR without a complete record of the asked type is no
+					// answer to forward: the server beside it may still have one
+					usable := err == nil && dnsResponseUsableFor(data, qType) &&
 						!(self.servers.guarded(dohUrl) && dnsResponseFiltered(data))
 					responded := err == nil && dnsResponseResponded(data)
 					self.stats.recordTimed(dohUrl, usable, time.Since(start), generation)
@@ -4568,6 +4570,36 @@ func dnsResponseUsable(response []byte) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// Whether a raw DNS response is usable for qType: as dnsResponseUsable, except
+// that a truncated NOERROR is usable only when it holds a complete record of
+// the asked type, since what was cut off says nothing about the name.
+func dnsResponseUsableFor(response []byte, qType dnsmessage.Type) bool {
+	if !dnsResponseUsable(response) {
+		return false
+	}
+	var p dnsmessage.Parser
+	header, err := p.Start(response)
+	if err != nil || header.RCode != dnsmessage.RCodeSuccess || !header.Truncated {
+		return true
+	}
+	if err := p.SkipAllQuestions(); err != nil {
+		return false
+	}
+	for {
+		answer, err := p.AnswerHeader()
+		if err != nil {
+			return false
+		}
+		complete := p.SkipAnswer() == nil
+		if answer.Type == qType || qType == dnsmessage.TypeALL {
+			return complete
+		}
+		if !complete {
+			return false
+		}
 	}
 }
 
