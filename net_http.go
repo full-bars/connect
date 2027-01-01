@@ -5164,7 +5164,7 @@ func (self *clientDialer) Update(handleCtx context.Context, err error) {
 		admissionOnly, limited := len(causes) != 0, false
 		var retryAfter time.Duration
 		for _, cause := range causes {
-			if cause.err == errExtenderMemoryBudget || cause.err == errPlainHttpRefused {
+			if cause.err == errExtenderMemoryBudget || cause.err == errPlainHttpRefused || altRequestNoVerdict(cause.err) {
 				continue
 			}
 			if limit, ok := cause.err.(*ExtenderLimitedError); ok && limit != nil && self.extenderConfig != nil {

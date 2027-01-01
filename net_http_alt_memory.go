@@ -22,10 +22,25 @@ import (
 const (
 	altMaxUploadBytes = 64 * 1024
 	altMaxHeaderBytes = 16 * 1024
+	// How long a request waits for the transport's one request slot before it
+	// moves on to the next route. The slot keeps the memory bound; one stalled
+	// request holding it must not queue every other request to its deadline.
+	altSlotWaitTimeout = 500 * time.Millisecond
 )
 
 var errAltRequestMemory = errors.New("alt HTTP request exceeds its retained upload budget")
+var errAltRequestSlotBusy = errors.New("alt HTTP request slot is busy")
 var errAltStoppedUpload = errors.New("alt HTTP upload ended by normal stream cancellation")
+
+// A request alt refused before writing anything says nothing about the route:
+// the transport rejects its shape or its one slot is in use elsewhere.
+func altRequestNoVerdict(err error) bool {
+	if err == errAltRequestMemory || err == errAltRequestSlotBusy {
+		return true
+	}
+	var unsupported *AltQuicUnsupportedRequestError
+	return errors.As(err, &unsupported)
+}
 
 // AltQuicUnsupportedRequestError lets a strategy select another carrier before
 // opening an alt socket or consuming the request body. Alt serves bounded API
@@ -230,13 +245,33 @@ func (self *altQuicBoundedTransport) RoundTrip(request *http.Request) (*http.Res
 		}
 		return nil, validation
 	}
+	slotWait := altSlotWaitTimeout
+	if deadline, ok := request.Context().Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			if request.Body != nil {
+				request.Body.Close()
+			}
+			return nil, request.Context().Err()
+		}
+		// Move on with time left for another route, not at the deadline.
+		slotWait = min(slotWait, remaining/2)
+	}
+	slotTimer := time.NewTimer(slotWait)
 	select {
 	case self.slot <- struct{}{}:
+		slotTimer.Stop()
 	case <-request.Context().Done():
+		slotTimer.Stop()
 		if request.Body != nil {
 			request.Body.Close()
 		}
 		return nil, request.Context().Err()
+	case <-slotTimer.C:
+		if request.Body != nil {
+			request.Body.Close()
+		}
+		return nil, errAltRequestSlotBusy
 	}
 	ctx, cancel := context.WithCancel(request.Context())
 	body := &altQuicUploadBody{ReadCloser: request.Body}
