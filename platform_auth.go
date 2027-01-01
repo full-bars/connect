@@ -44,6 +44,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	quic "github.com/urnetwork/quic-go"
 
@@ -187,8 +188,9 @@ type PlatformAuthSettings struct {
 	// one on a later answer: an h2 connection's proof rides the first answer
 	// the server makes on it, which can come after another stream's. 30 seconds.
 	HttpConnectionGrace time.Duration
-	// The http connections whose check is followed at once; past it the oldest
-	// is dropped uncounted. 64.
+	// The http connections whose check is pending at once; past it the oldest
+	// is dropped uncounted. A judged connection is not counted here: its verdict
+	// is kept as long as it lives. 64.
 	HttpConnectionCapacity int
 	// The bound of a proof request a refusing client makes on a new tcp
 	// connection before its credential. 10 seconds.
@@ -242,10 +244,14 @@ type PlatformAuthPolicy struct {
 	certificateHashes [][protocol.PlatformCertificateHashSize]byte
 	outcomes          map[string]uint64
 	unreported        map[string]uint32
-	// the http connections followed, by their keys
+	// the http connections whose check is pending, by their keys
 	// (platformAuthHttpConnectionKey), and the keys in order, oldest first
 	httpConnections     map[any]*platformAuthHttpConnection
 	httpConnectionOrder []any
+	// the judged connections, and the count at which the gone ones are next
+	// dropped (judgeHttpConnectionWithLock)
+	httpJudged           map[weak.Pointer[byte]]struct{}
+	httpJudgedSweepCount int
 	// the signers' certificates held, by hash, and their hashes oldest first
 	// (platform_signature.go)
 	signerCertificates      map[[protocol.PlatformCertificateHashSize]byte]*platformSignerCertificate
@@ -283,6 +289,7 @@ func NewPlatformAuthPolicy(
 		outcomes:        map[string]uint64{},
 		unreported:      map[string]uint32{},
 		httpConnections: map[any]*platformAuthHttpConnection{},
+		httpJudged:      map[weak.Pointer[byte]]struct{}{},
 
 		signerCertificates: map[[protocol.PlatformCertificateHashSize]byte]*platformSignerCertificate{},
 	}
