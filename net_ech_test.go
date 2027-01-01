@@ -227,6 +227,13 @@ func assertTestEchHellosHideEdgeName(t *testing.T, server *testTlsHelloServer, w
 	if len(serverNames) != wantCount {
 		t.Fatalf("captured %d hellos %q, want %d", len(serverNames), serverNames, wantCount)
 	}
+	assertTestEchPublicNamesOnly(t, serverNames)
+}
+
+// Fails unless every name is the public name. For a snapshot taken after a
+// parallel request, whose losing dials can still add hellos.
+func assertTestEchPublicNamesOnly(t *testing.T, serverNames []string) {
+	t.Helper()
 	for _, serverName := range serverNames {
 		if serverName != testEchPublicName {
 			t.Fatalf("a hello presented %q in the clear, want only the public name: %q", serverName, serverNames)
@@ -329,10 +336,7 @@ func TestEchStrategyWithConfigNeverPresentsEdgeName(t *testing.T) {
 	if len(serverNames) == 0 {
 		t.Fatal("no hello reached the edge")
 	}
-	if slices.Contains(serverNames, testTlsHelloServerName) {
-		t.Fatalf("a hello presented the edge name in the clear: %q", serverNames)
-	}
-	assertTestEchHellosHideEdgeName(t, server, len(serverNames))
+	assertTestEchPublicNamesOnly(t, serverNames)
 }
 
 // The no-config path is today's: a strategy without a store, one whose store
@@ -530,10 +534,7 @@ func TestEchSecondRejectionMovesOnWithoutPlainSni(t *testing.T) {
 		t.Fatalf("api response %q after %d stand-in dials, want ok over the stand-in", result.bodyBytes, standIn.dialCount.Load())
 	}
 	serverNames := testEchHelloServerNames(t, server)
-	if slices.Contains(serverNames, testTlsHelloServerName) {
-		t.Fatalf("a hello presented the edge name in the clear: %q", serverNames)
-	}
-	assertTestEchHellosHideEdgeName(t, server, len(serverNames))
+	assertTestEchPublicNamesOnly(t, serverNames)
 	if stats := settings.EchConfigStore.Stats(); stats.RejectedCount == 0 || stats.BlockedCount != 0 {
 		t.Fatalf("stats %+v, want rejections and no blocked judgment", stats)
 	}
