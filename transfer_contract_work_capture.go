@@ -261,7 +261,7 @@ func (self *ContractManager) runOriginalWorkCapture() {
 		return
 	}
 	transport := &http.Transport{Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true, MaxIdleConns: 4, MaxIdleConnsPerHost: 2, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second}
-	client := &http.Client{Timeout: 60 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := &http.Client{Timeout: 60 * time.Second, Transport: DefaultConnectSettings().PlatformAuthPolicy.GuardRoundTripper(settings.ApiUrl, transport), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	configuredClient := settings.HttpClient
 	if configuredClient == nil {
 		configuredClient = settings.httpClient

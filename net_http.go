@@ -3594,7 +3594,7 @@ func (self *ClientStrategy) HttpParallel(request *http.Request) (*httpResult, er
 		timing := &dialTiming{}
 		attemptRequest, platformAuthAttempt := self.PlatformAuthPolicy().armHttpRequest(attemptRequest, dialer)
 		sendTime := extenderCamouflageLocalNow()
-		response, err := platformAuthAttempt.do(httpClientForRequest(httpClient, attemptRequest), timing.trace(handleCtx, attemptRequest, dialStart))
+		response, err := platformAuthAttempt.do(httpClientForRequest(httpClient, attemptRequest), timing.trace(attemptRequest.Context(), attemptRequest, dialStart))
 		self.observeExtenderCamouflagePlatformTime(response, err, sendTime)
 		self.observeEchConfigList(response, err)
 		self.observeHttpResponse(handleCtx, info, response, err)

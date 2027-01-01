@@ -127,6 +127,10 @@ func newAltHttpClient(
 		tlsConfig *tls.Config,
 		quicConfig *quic.Config,
 	) (*quic.Conn, error) {
+		// alt carries no check, so a refusing client takes another route
+		if policy := settings.PlatformAuthPolicy; policy.Refuses(tlsConfig.ServerName) {
+			return nil, fmt.Errorf("%w: the alt route to %s is not checked", ErrPlatformAuthRefused, tlsConfig.ServerName)
+		}
 		return clientStrategy.dialAltQuic(ctx, whodis, tlsConfig, quicConfig)
 	}
 	return &http.Client{

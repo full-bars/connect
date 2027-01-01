@@ -199,6 +199,11 @@ func platformAuthUncheckedHost(serverName string) error {
 	return fmt.Errorf("%w: redirect to unchecked host %s", ErrPlatformAuthRefused, serverName)
 }
 
+// The refusal of a connection without tls.
+func platformAuthUnencryptedHost(serverName string) error {
+	return fmt.Errorf("%w: unencrypted connection to %s", ErrPlatformAuthRefused, serverName)
+}
+
 // Moves the attempt to the destination of the next hop.
 func (self *platformAuthHttpAttempt) redirect(next *http.Request) {
 	serverName := next.URL.Hostname()
@@ -338,6 +343,10 @@ func (self *PlatformAuthPolicy) sweepHttpConnections() {
 		}
 		return count
 	}()
+	// switched off since these connections were followed
+	if !self.checks() {
+		return
+	}
 	for range unavailableCount {
 		self.note("", PlatformAuthOutcomeUnavailable)
 	}
@@ -420,6 +429,15 @@ func (self *PlatformAuthPolicy) GuardHttpTransport(endpointUrl string, transport
 	tlsConfig := transport.TLSClientConfig
 	transport.Proxy = nil
 	transport.ForceAttemptHTTP2 = false
+	// net/http dials here for a plain http url, which only a redirect would ask
+	// for, and would carry the credential unencrypted
+	transport.DialContext = func(ctx context.Context, network string, address string) (net.Conn, error) {
+		if self.refuses() {
+			serverName, _, _ := net.SplitHostPort(address)
+			return nil, platformAuthUnencryptedHost(serverName)
+		}
+		return dialContext(ctx, network, address)
+	}
 	transport.DialTLSContext = func(ctx context.Context, network string, address string) (net.Conn, error) {
 		serverName, _, err := net.SplitHostPort(address)
 		if err != nil {
@@ -445,6 +463,55 @@ func (self *PlatformAuthPolicy) GuardHttpTransport(endpointUrl string, transport
 		}
 		return self.checkH1Dial(ctx, address, conn)
 	}
+}
+
+// GuardRoundTripper is GuardHttpTransport for a client that lives on across
+// settings changes: when refusing turns on, its later requests go out on a new
+// guarded copy of transport and the old pool's connections are closed.
+func (self *PlatformAuthPolicy) GuardRoundTripper(endpointUrl string, transport *http.Transport) http.RoundTripper {
+	if self == nil || transport == nil {
+		return transport
+	}
+	return &platformAuthRoundTripper{
+		policy:      self,
+		endpointUrl: endpointUrl,
+		base:        transport.Clone(),
+	}
+}
+
+type platformAuthRoundTripper struct {
+	policy      *PlatformAuthPolicy
+	endpointUrl string
+	// never used itself, so it can be cloned again
+	base *http.Transport
+
+	lock         sync.Mutex
+	current      *http.Transport
+	refusalCount uint64
+}
+
+func (self *platformAuthRoundTripper) transport() *http.Transport {
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	refusalCount := self.policy.refusalCount()
+	if self.current == nil || self.refusalCount != refusalCount {
+		if self.current != nil {
+			// a busy connection closes when it returns to this pool
+			self.current.CloseIdleConnections()
+		}
+		self.current = self.base.Clone()
+		self.policy.GuardHttpTransport(self.endpointUrl, self.current)
+		self.refusalCount = refusalCount
+	}
+	return self.current
+}
+
+func (self *platformAuthRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	return self.transport().RoundTrip(request)
+}
+
+func (self *platformAuthRoundTripper) CloseIdleConnections() {
+	self.transport().CloseIdleConnections()
 }
 
 // Asks for a proof on a new tcp connection before anything else is sent on

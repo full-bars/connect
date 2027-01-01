@@ -1158,7 +1158,7 @@ func (self *ExtenderDirectory) SetPostQuantumPolicy(policy *PlatformAuthPolicy) 
 // nothing was checked.
 func (self *ExtenderDirectory) checkPostQuantumRecord(record *protocol.ExtenderRecord, body *protocol.ExtenderRecordBody) (string, error) {
 	policy := self.postQuantumPolicy.Load()
-	if policy == nil || !policy.PostQuantum() {
+	if !policy.checks() {
 		return "", nil
 	}
 	held := func() bool {
@@ -1177,7 +1177,7 @@ func (self *ExtenderDirectory) checkPostQuantumRecord(record *protocol.ExtenderR
 // As checkPostQuantumRecord, for a revocation.
 func (self *ExtenderDirectory) checkPostQuantumRevocation(revocation *protocol.ExtenderRevocation, body *protocol.ExtenderRevocationBody) (string, error) {
 	policy := self.postQuantumPolicy.Load()
-	if policy == nil || !policy.PostQuantum() {
+	if !policy.checks() {
 		return "", nil
 	}
 	held := func() bool {

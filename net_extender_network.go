@@ -1481,7 +1481,7 @@ func (self *ExtenderNetworkClient) runFeed(
 			Subscribe:   self.settings.Subscribe,
 			// a PQ-on client takes the records with the operator's
 			// post-quantum proofs, which its directory checks (G8)
-			PostQuantum: self.directory.postQuantumPolicy.Load().PostQuantum(),
+			PostQuantum: self.directory.postQuantumPolicy.Load().checks(),
 		},
 	)
 	if err != nil {

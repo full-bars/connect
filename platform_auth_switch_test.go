@@ -347,3 +347,70 @@ func TestPlatformAuthSwitchDuringADialReconnectsItsSession(t *testing.T) {
 func TestPlatformAuthLiveSwitchKeepsAVerifiedSession(t *testing.T) {
 	runPlatformAuthTestSession(t, true, false)
 }
+
+// A redirect to plain http would send the token or the body unencrypted.
+func TestPlatformAuthGuardedTransportRefusesAPlainHttpRedirect(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		policy := newPlatformAuthTestPolicy(t, platformAuthTestKey(t, 0x01), nil)
+		policy.SetMode(PlatformAuthModeEnforce)
+		address, pool, requests := newPlatformAuthTestSwitchServer(t, true, "http://"+platformAuthTestApiHost+"/end")
+		policy.hostServices = map[string]string{platformAuthTestApiHost: protocol.PlatformServiceApi}
+		transport := &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: pool.CertPool},
+			DialContext: func(ctx context.Context, network string, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, address)
+			},
+		}
+		defer transport.CloseIdleConnections()
+		policy.GuardHttpTransport("https://"+platformAuthTestApiHost, transport)
+		request, err := http.NewRequest(method, "https://"+platformAuthTestApiHost+"/start", strings.NewReader("x"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Authorization", "Bearer synthetic")
+		response, err := (&http.Client{Transport: transport}).Do(request)
+		if response != nil {
+			response.Body.Close()
+		}
+		if !errors.Is(err, ErrPlatformAuthRefused) {
+			t.Fatalf("%s: err = %v, want a refusal", method, err)
+		}
+		for _, line := range requests.lines {
+			if strings.Contains(line, " /end ") {
+				t.Fatalf("%s: the redirect was followed: %q", method, requests.lines)
+			}
+		}
+	}
+}
+
+// A long lived client takes a new pool when refusing turns on.
+func TestPlatformAuthGuardRoundTripperRebuildsWhenRefusingTurnsOn(t *testing.T) {
+	policy := newPlatformAuthTestPolicy(t, platformAuthTestKey(t, 0x01), nil)
+	policy.SetMode(PlatformAuthModeLog)
+	policy.hostServices = map[string]string{platformAuthTestApiHost: protocol.PlatformServiceApi}
+	roundTripper := policy.GuardRoundTripper("https://"+platformAuthTestApiHost, &http.Transport{}).(*platformAuthRoundTripper)
+	before := roundTripper.transport()
+	if before.DialTLSContext != nil || roundTripper.transport() != before {
+		t.Fatalf("a checking client was guarded or rebuilt")
+	}
+	policy.SetMode(PlatformAuthModeEnforce)
+	after := roundTripper.transport()
+	if after == before || after.DialTLSContext == nil {
+		t.Fatalf("refusing turned on and the pool was kept")
+	}
+}
+
+// alt has no check, so a refusing client does not dial it.
+func TestPlatformAuthRefusingClientSkipsTheAltRoute(t *testing.T) {
+	policy := newPlatformAuthTestPolicy(t, platformAuthTestKey(t, 0x01), nil)
+	policy.SetMode(PlatformAuthModeEnforce)
+	policy.hostServices = map[string]string{platformAuthTestApiHost: protocol.PlatformServiceApi}
+	settings := DefaultClientStrategySettings()
+	settings.PlatformAuthPolicy = policy
+	client := newAltHttpClient(&ClientStrategy{ctx: context.Background(), settings: settings}, settings, false)
+	defer client.CloseIdleConnections()
+	_, err := client.Transport.(*altQuicBoundedTransport).transport.Dial(context.Background(), "", &tls.Config{ServerName: platformAuthTestApiHost}, nil)
+	if !errors.Is(err, ErrPlatformAuthRefused) {
+		t.Fatalf("err = %v, want a refusal", err)
+	}
+}
