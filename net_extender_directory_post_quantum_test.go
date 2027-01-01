@@ -198,3 +198,73 @@ func TestExtenderRecordWithoutPostQuantumProofVerifies(t *testing.T) {
 		t.Fatal("a record without a proof was copied")
 	}
 }
+
+// The directory's proof checks follow the policy's effective decision: off
+// checks neither records nor revocations even with the SDK's post-quantum
+// flag set, and log mode checks both even with the flag clear.
+func TestExtenderDirectoryProofChecksFollowEffectivePlatformAuthCheck(t *testing.T) {
+	root := platformAuthTestKey(t, 0x01)
+	signer := newPlatformSignatureTestSigner(t, root, 0x61, protocol.PlatformKeyPurposeExtenderDirectory)
+
+	t.Run("off with the post-quantum flag set checks nothing", func(t *testing.T) {
+		directory, rootPrivateKey, policy, clock := newTestPostQuantumExtenderDirectory(t, nil, signer)
+		policy.SetMode(PlatformAuthModeOff)
+		policy.SetPostQuantum(true)
+
+		record := signTestRecordWithProof(t, directory, rootPrivateKey, nil, "192.0.2.171", clock.Now())
+		if changed, err := directory.ApplyRecord(record, ExtenderSourceGossip); err != nil || !changed {
+			t.Fatalf("apply = %t, %v", changed, err)
+		}
+		body := &protocol.ExtenderRecordBody{}
+		if err := proto.Unmarshal(record.Body, body); err != nil {
+			t.Fatal(err)
+		}
+		revocation := signTestRevocation(t, rootPrivateKey, body.PublicKey, clock.Now().Add(time.Minute))
+		if changed, err := directory.ApplyRevocationSource(revocation, ExtenderSourceGossip); err != nil || !changed {
+			t.Fatalf("revocation = %t, %v", changed, err)
+		}
+		if outcomes := policy.Stats().Outcomes; len(outcomes) != 0 {
+			t.Fatalf("an off client counted %v", outcomes)
+		}
+	})
+
+	t.Run("log with the post-quantum flag clear checks both", func(t *testing.T) {
+		directory, rootPrivateKey, policy, clock := newTestPostQuantumExtenderDirectory(t, nil, signer)
+		policy.SetMode(PlatformAuthModeLog)
+		policy.SetPostQuantum(false)
+
+		proved := signTestRecordWithProof(t, directory, rootPrivateKey, signer, "192.0.2.172", clock.Now())
+		if changed, err := directory.ApplyRecord(proved, ExtenderSourceGossip); err != nil || !changed {
+			t.Fatalf("a proved record = %t, %v", changed, err)
+		}
+		missing := signTestRecordWithProof(t, directory, rootPrivateKey, nil, "192.0.2.173", clock.Now())
+		if changed, err := directory.ApplyRecord(missing, ExtenderSourceGossip); err != nil || !changed {
+			t.Fatalf("a record without a proof = %t, %v", changed, err)
+		}
+
+		provedBody := &protocol.ExtenderRecordBody{}
+		if err := proto.Unmarshal(proved.Body, provedBody); err != nil {
+			t.Fatal(err)
+		}
+		provedRevocation := signTestRevocation(t, rootPrivateKey, provedBody.PublicKey, clock.Now().Add(time.Minute))
+		provedRevocation.PostQuantumProof = signer.prove(t, protocol.ExtenderDirectoryKindRevocation, provedRevocation.Body)
+		if changed, err := directory.ApplyRevocationSource(provedRevocation, ExtenderSourceGossip); err != nil || !changed {
+			t.Fatalf("a proved revocation = %t, %v", changed, err)
+		}
+		missingBody := &protocol.ExtenderRecordBody{}
+		if err := proto.Unmarshal(missing.Body, missingBody); err != nil {
+			t.Fatal(err)
+		}
+		missingRevocation := signTestRevocation(t, rootPrivateKey, missingBody.PublicKey, clock.Now().Add(time.Minute))
+		if changed, err := directory.ApplyRevocationSource(missingRevocation, ExtenderSourceGossip); err != nil || !changed {
+			t.Fatalf("a revocation without a proof = %t, %v", changed, err)
+		}
+
+		if count := platformSignatureTestCount(policy, PlatformSignatureCheckExtenderDirectory, PlatformAuthOutcomeVerified); count != 2 {
+			t.Errorf("directory_verified = %d, want 2 (%v)", count, policy.Stats().Outcomes)
+		}
+		if count := platformSignatureTestCount(policy, PlatformSignatureCheckExtenderDirectory, PlatformAuthOutcomeUnavailable); count != 2 {
+			t.Errorf("directory_unavailable = %d, want 2 (%v)", count, policy.Stats().Outcomes)
+		}
+	})
+}

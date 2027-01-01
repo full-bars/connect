@@ -1,11 +1,17 @@
 package connect
 
 import (
+	"bufio"
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"testing"
 	"time"
 
@@ -123,5 +129,142 @@ func TestExtenderNetworkClientHelloCertificatesVerifyRecordProofs(t *testing.T) 
 	}
 	if count := platformSignatureTestCount(policy, PlatformSignatureCheckExtenderDirectory, PlatformAuthOutcomeVerified); count != 1 {
 		t.Fatalf("directory_verified = %d (%v)", count, policy.Stats().Outcomes)
+	}
+}
+
+// A local extender that answers the A3 stream request with an empty response
+// and records the feed request the client writes on the same stream, then ends
+// the sample so runFeed returns.
+func newTestExtenderFeedRequestServer(t *testing.T) (string, <-chan *protocol.ExtenderFeedRequest) {
+	t.Helper()
+	tlsCertificate, _ := platformAuthTestTlsCertificate(t)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	requests := make(chan *protocol.ExtenderFeedRequest, 1)
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				tlsConn := tls.Server(conn, &tls.Config{
+					Certificates: []tls.Certificate{tlsCertificate},
+					MinVersion:   tls.VersionTLS13,
+				})
+				if err := tlsConn.Handshake(); err != nil {
+					return
+				}
+				reader := bufio.NewReader(tlsConn)
+				request, err := http.ReadRequest(reader)
+				if err != nil {
+					return
+				}
+				io.Copy(io.Discard, request.Body)
+				request.Body.Close()
+				responseBytes, err := ExtenderResponseFrame(&protocol.ExtenderResponse{})
+				if err != nil {
+					return
+				}
+				if _, err := fmt.Fprintf(tlsConn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", len(responseBytes)); err != nil {
+					return
+				}
+				if _, err := tlsConn.Write(responseBytes); err != nil {
+					return
+				}
+				feedRequest, err := ReadExtenderFeedRequest(reader)
+				if err != nil {
+					return
+				}
+				requests <- feedRequest
+				WriteExtenderFeedFrame(tlsConn, &protocol.ExtenderFeedFrame{
+					Frame: &protocol.ExtenderFeedFrame_EndOfSample{EndOfSample: true},
+				})
+			}(conn)
+		}
+	}()
+	return listener.Addr().String(), requests
+}
+
+// The feed request asks for post-quantum proofs only when the directory's
+// policy checks: off never asks, even with the SDK's post-quantum flag set,
+// and log mode asks, even with the flag clear.
+func TestExtenderFeedRequestFollowsEffectivePlatformAuthCheck(t *testing.T) {
+	for _, c := range []struct {
+		name        string
+		mode        PlatformAuthMode
+		postQuantum bool
+		want        bool
+	}{
+		{name: "off with the post-quantum flag set", mode: PlatformAuthModeOff, postQuantum: true, want: false},
+		{name: "log with the post-quantum flag clear", mode: PlatformAuthModeLog, postQuantum: false, want: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			address, requests := newTestExtenderFeedRequestServer(t)
+			_, portText, err := net.SplitHostPort(address)
+			if err != nil {
+				t.Fatal(err)
+			}
+			port, err := strconv.Atoi(portText)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			clock := newTestClock()
+			networkClient, directory, _ := newTestExtenderNetworkClient(t, clock, func(settings *ExtenderNetworkClientSettings) {
+				settings.Subscribe = false
+			})
+			policy := newPlatformAuthTestPolicy(t, platformAuthTestKey(t, 0x01), nil)
+			policy.SetMode(c.mode)
+			policy.SetPostQuantum(c.postQuantum)
+			directory.SetPostQuantumPolicy(policy)
+
+			connectSettings := DefaultConnectSettings()
+			connectSettings.DialContextSettings = &DialContextSettings{
+				DialContext: func(ctx context.Context, network string, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, network, address)
+				},
+				PacketConnFactory: func(ctx context.Context) (net.PacketConn, error) {
+					return nil, fmt.Errorf("no packet endpoint in this test")
+				},
+			}
+			extenderConfig := &ExtenderConfig{
+				Profile: ExtenderProfile{
+					ConnectMode: ExtenderConnectModeTcpTls,
+					ServerName:  "front.example",
+					Port:        port,
+				},
+				Ip: netip.MustParseAddr("127.0.0.1"),
+			}
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := networkClient.runFeed(connectSettings, extenderConfig, nil)
+				done <- err
+			}()
+
+			select {
+			case request := <-requests:
+				if request.PostQuantum != c.want {
+					t.Fatalf("feed request PostQuantum = %t, want %t", request.PostQuantum, c.want)
+				}
+			case err := <-done:
+				t.Fatalf("the feed ended before sending its request: %v", err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("the feed request never arrived")
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("runFeed = %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("runFeed did not return after the sample ended")
+			}
+		})
 	}
 }
