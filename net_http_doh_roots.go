@@ -25,7 +25,12 @@ var dohRootCAs = sync.OnceValue(func() *x509.CertPool {
 		return nil
 	}
 	loggerOrDefault(nil).Infof("[doh]this host has no certificate store, secure DNS uses the built-in public roots")
-	return dohFallbackRootCAs()
+	roots := dohFallbackRootCAs()
+	// the DoH clients verify these chains through the verified-chain cache
+	// too (net_http_doh_tls.go). The roots' distrust dates depend on the
+	// certificates alone, so a remembered answer stays right.
+	processDohTlsVerifiedChainCache.addRootPool(roots)
+	return roots
 })
 
 // dohFallbackRootCAs builds the built-in copy of Mozilla's public roots.

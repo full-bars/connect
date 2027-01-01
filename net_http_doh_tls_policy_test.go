@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -77,5 +78,27 @@ func TestDohTlsKeepsTheTlsAuthPolicy(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "tlsauth=no256ecc") {
 		t.Fatalf("dial = %v, want the tlsauth refusal", err)
+	}
+}
+
+// A host with no certificate store verifies DoH under the built-in roots, and
+// that pool must be served by the verified-chain cache.
+func TestDohTlsCachesUnderTheBuiltInRoots(t *testing.T) {
+	switch runtime.GOOS {
+	case "windows", "darwin", "ios":
+		t.Skip("the platform always has a certificate store")
+	}
+	if !testDohTlsInChild(t, "SSL_CERT_FILE="+os.DevNull, "SSL_CERT_DIR="+t.TempDir()) {
+		return
+	}
+	if dohRootCAs() == nil {
+		t.Fatal("the child has a certificate store, so the test proves nothing")
+	}
+	settings := DefaultDohSettings()
+	settings.Log = NewNoopLogger()
+	settings.DnsResolverSettings = nil
+	transport := httpClientWithDialer(settings, (&net.Dialer{}).DialContext, &dohTlsNameCounts{}, nil).Transport.(*http.Transport)
+	if _, ok := transport.TLSClientConfig.ClientSessionCache.(*dohTlsSessionStore); !ok {
+		t.Fatalf("the client verifies without the cache (%T)", transport.TLSClientConfig.ClientSessionCache)
 	}
 }
