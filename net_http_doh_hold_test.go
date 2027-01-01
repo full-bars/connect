@@ -11,6 +11,8 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -409,18 +411,38 @@ func TestDohDownReturnedMissAtDeadlineIsCapped(t *testing.T) {
 	}
 }
 
-// A miss with no earlier stage left ends at once.
+// A miss with no earlier stage left ends at once: a refusal starts the next
+// server without waiting out the stagger.
 func TestDohDownMissEndsAtOnceAfterEarlierStages(t *testing.T) {
 	scripts := dohScripts(dohScript{say: "fail"}, dohScript{say: "nxdomain"})
 	dohScriptTest(t, true, scripts, func(t *testing.T, cache *DohCache) {
+		// a lookup that asks again also takes no time here, so count requests
+		var requestCount atomic.Int64
+		var askedHosts sync.Map
+		transport := cache.remoteClient.httpClient.Transport
+		cache.remoteClient.httpClient = &http.Client{Transport: dohSelfcheckRoundTripper(func(r *http.Request) (*http.Response, error) {
+			requestCount.Add(1)
+			askedHosts.Store(r.URL.Hostname(), true)
+			return transport.RoundTrip(r)
+		})}
 		_, authoritative, took := dohScriptQuery(cache, 15*time.Second, "A", "name.example.com")
-		if !authoritative || took != 3*cache.settings.DohServerStagger {
+		if !authoritative || took != 0 {
 			t.Errorf("authoritative=%t after %s", authoritative, took)
 		}
+		// ending at once must not mean an earlier stage was skipped
+		for host := range scripts {
+			if _, ok := askedHosts.Load(host); !ok {
+				t.Errorf("%s was not asked", host)
+			}
+		}
+		firstRequestCount := requestCount.Load()
 		// no deadline cut this one short, so it keeps the fallback lifetime (60s)
 		time.Sleep(cache.settings.MinCacheTtl + time.Second)
 		if _, authoritative, took = dohScriptQuery(cache, 15*time.Second, "A", "name.example.com"); !authoritative || took != 0 {
 			t.Errorf("not cached: authoritative=%t after %s", authoritative, took)
+		}
+		if count := requestCount.Load(); count != firstRequestCount {
+			t.Errorf("not cached: %d requests, want %d", count, firstRequestCount)
 		}
 	})
 }
