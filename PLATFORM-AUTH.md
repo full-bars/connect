@@ -175,6 +175,15 @@ dial: the connection is closed before the credential is sent, and the
 transport goes on to its other routes. PQ-off clients never refuse. There is
 no remote switch and no setting that turns it off.
 
+**Modes (this fork).** A process can set the policy's mode (`SetMode`) and
+install the policy in every default connect settings
+(`SetDefaultPlatformAuthPolicy`). `PlatformAuthModeRelease`, the default of a
+policy, behaves as above. `PlatformAuthModeLog` never refuses a connection or a
+signature, whatever a release gate says. `PlatformAuthModeEnforce` refuses a
+connection that fails the check, with no release gate. It leaves the signature
+checks of §11 and §12 to their own gates. A process turns the check off by
+installing a PQ-off policy or none.
+
 ## 7. The issuer
 
 One issuing job holds the root (owner decision D4). Every day, in a 30-minute
