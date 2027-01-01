@@ -398,3 +398,32 @@ func TestDialPreferenceIgnoresEmptyHost(t *testing.T) {
 		t.Fatalf("dials = %v, want the dial address only", got)
 	}
 }
+
+// A dial refused locally by a family pin is not a failure of the preferred
+// address and is not reported; a real refusal of the pinned family still is.
+func TestDialPreferenceDoesNotReportAFamilyPinRefusal(t *testing.T) {
+	seam := newTestFallbackDialSeam()
+	seam.errs[testPreferenceAddress(testPreferredAddr)] = syscall.ECONNREFUSED
+	seam.servers[testPreferenceHostAddress()] = newTestPreferenceListener(t)
+	preference := &testDialPreference{addrs: []netip.Addr{
+		testPreferredAddr,
+		testPreferredAddrIpv6,
+	}}
+	settings := DefaultClientStrategySettings()
+	settings.Log = NewNoopLogger()
+	settings.ConnectSettings = *testPreferenceSettings(preference, seam)
+	strategy := NewDirectClientStrategy(context.Background(), settings, 4)
+	defer strategy.Close()
+	conn, err := strategy.settings.ConnectSettings.DialContext(context.Background(), "tcp", testPreferenceHostAddress())
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	got := preference.ended()
+	if len(got) != 1 || got[0].host != testPreferenceHost || got[0].addr != testPreferredAddr || !errors.Is(got[0].err, syscall.ECONNREFUSED) {
+		t.Fatalf("preferred dials ended %+v, want only the ipv4 refusal", got)
+	}
+	if dialed := seam.dialed(); !slices.Equal(dialed, []string{testPreferenceAddress(testPreferredAddr), testPreferenceHostAddress()}) {
+		t.Fatalf("dials = %v, want the ipv4 preferred address then the name", dialed)
+	}
+}
