@@ -439,6 +439,8 @@ func TestDohCanceledResponseReadDoesNotBlockOnClose(t *testing.T) {
 // explicit Body.Close obligation.
 func TestDohLiveResponseReadClosesBody(t *testing.T) {
 	readErr := errors.New("invalid dns response framing")
+	// the complete read is an answer to the question the query asks
+	reply := dohTestReplyWire(t, dohTestQueryWire(t, "ownership.example.test", dnsmessage.TypeA), dnsmessage.RCodeSuccess, netip.MustParseAddr("203.0.113.7"))
 	for _, test := range []struct {
 		name       string
 		bodyReader func([]byte) (int, error)
@@ -446,7 +448,7 @@ func TestDohLiveResponseReadClosesBody(t *testing.T) {
 	}{
 		{
 			name:       "complete",
-			bodyReader: bytes.NewReader([]byte{0x01, 0x02}).Read,
+			bodyReader: bytes.NewReader(reply).Read,
 		},
 		{
 			name: "non-context read error",
@@ -518,8 +520,8 @@ func TestDohRouteForConnRejectsMissingEndpoint(t *testing.T) {
 // whose endpoint disappeared, but route observation is optional and the valid
 // DoH response must still reach the resolver.
 func TestDohQueryPreservesResponseWhenRouteEndpointMissing(t *testing.T) {
-	responseWire := []byte{0x01, 0x02, 0x03, 0x04}
 	remote := &net.TCPAddr{IP: net.ParseIP("192.0.2.20"), Port: 443}
+	var responseWire []byte
 	transport := dohRoundTripperFunc(func(request *http.Request) (*http.Response, error) {
 		trace := httptrace.ContextClientTrace(request.Context())
 		if trace == nil || trace.GotConn == nil {
@@ -528,11 +530,16 @@ func TestDohQueryPreservesResponseWhenRouteEndpointMissing(t *testing.T) {
 		trace.GotConn(httptrace.GotConnInfo{
 			Conn: &dohRouteConn{remote: remote},
 		})
+		body, err := dohTestReplyForRequest(request)
+		if err != nil {
+			return nil, err
+		}
+		responseWire = body
 		return &http.Response{
 			Status:     "200 OK",
 			StatusCode: http.StatusOK,
-			Header:     make(http.Header),
-			Body:       io.NopCloser(bytes.NewReader(responseWire)),
+			Header:     http.Header{"Content-Type": []string{"application/dns-message"}},
+			Body:       io.NopCloser(bytes.NewReader(body)),
 			Request:    request,
 		}, nil
 	})

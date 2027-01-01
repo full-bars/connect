@@ -43,11 +43,15 @@ func traceTestDohLookup(ctx context.Context, captureRoute bool) (*DohRoute, erro
 					trace.GotFirstResponseByte()
 				}
 			}
+			body, err := dohTestReplyForRequest(request)
+			if err != nil {
+				return nil, err
+			}
 			return &http.Response{
 				Status:     "200 OK",
 				StatusCode: http.StatusOK,
-				Header:     make(http.Header),
-				Body:       io.NopCloser(bytes.NewReader([]byte{1, 2, 3, 4})),
+				Header:     http.Header{"Content-Type": []string{"application/dns-message"}},
+				Body:       io.NopCloser(bytes.NewReader(body)),
 				Request:    request,
 			}, nil
 		})},

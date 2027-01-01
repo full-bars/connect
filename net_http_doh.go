@@ -4268,6 +4268,11 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 	if err != nil {
 		return nil, nil, fmt.Errorf("read %s: %w", logUrl, err)
 	}
+	// a body that is not an answer to this question is this server's failure,
+	// as another status is, and nothing of it is kept
+	if !dohResponseAnswers(data, wire) {
+		return nil, nil, fmt.Errorf("request %s: %w", logUrl, errDohAnswerMismatch)
+	}
 	return data, route.Load(), nil
 }
 
@@ -4977,7 +4982,9 @@ func parseDohWire(data []byte, qType dnsmessage.Type) *dohQueryResult {
 	}
 	result.Filtered = policyEde || (unspecified && !specified && len(result.Txts) == 0)
 	if len(result.AddrTtls) == 0 && len(result.Txts) == 0 {
-		result.Miss = true
+		// what was cut off says what the name has: a truncated answer without
+		// a record of the asked type is no miss
+		result.Miss = !header.Truncated
 	}
 	return result
 }
