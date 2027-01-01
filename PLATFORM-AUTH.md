@@ -183,8 +183,9 @@ When refusing turns on while a client runs, each dialer replaces its pooled API
 client, and each platform transport closes a session that did not pass the
 check and dials it again. A dial or request already in flight at that moment
 finishes as it started. A redirect from a checked host to an unchecked one is
-refused. API requests over the alt HTTP/3 dialers (`net_http_alt.go`) are not
-checked.
+refused. The alt HTTP/3 dialers (`net_http_alt.go`) carry no check, so a
+refusing client does not dial them and takes another route. A network that lets
+only alt through therefore has no API access under enforce.
 
 **Modes (this fork).** A process can set the policy's mode (`SetMode`) and
 install the policy in every default connect settings
