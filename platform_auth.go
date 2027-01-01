@@ -125,7 +125,9 @@ func (self *PlatformAuthRefusal) Is(target error) bool {
 	return target == ErrPlatformAuthRefused
 }
 
-// What a PQ-on policy does with a failed check (SetMode).
+// What a policy checks and what it does with a failed check (SetMode). Log,
+// Enforce and Off are a process's explicit choice and hold whatever
+// SetPostQuantum says; only Release follows the post-quantum setting.
 type PlatformAuthMode int32
 
 const (
@@ -136,6 +138,8 @@ const (
 	PlatformAuthModeLog
 	// a failed check refuses its connection, whatever the app's release is
 	PlatformAuthModeEnforce
+	// nothing is checked or asked
+	PlatformAuthModeOff
 )
 
 // The policy every DefaultConnectSettings made from now on carries.
@@ -302,7 +306,7 @@ func (self *PlatformAuthPolicy) PostQuantum() bool {
 // The service the policy checks a host's connections for, when it checks
 // them now: a PQ-on client and one of its hosts.
 func (self *PlatformAuthPolicy) service(host string) (string, bool) {
-	if self == nil || !self.postQuantum.Load() {
+	if !self.checks() {
 		return "", false
 	}
 	service, ok := self.hostServices[NormalizeExtenderNetworkHost(host)]
@@ -325,10 +329,26 @@ func (self *PlatformAuthPolicy) SetMode(mode PlatformAuthMode) {
 	self.mode.Store(int32(mode))
 }
 
-// Whether a failed check refuses its connection: a PQ-on client in enforce
-// mode, or in release mode with an app release at or after RefuseFromRelease.
+// Whether the policy checks at all: an explicit log or enforce mode, or
+// release mode for a PQ-on client.
+func (self *PlatformAuthPolicy) checks() bool {
+	if self == nil {
+		return false
+	}
+	switch PlatformAuthMode(self.mode.Load()) {
+	case PlatformAuthModeLog, PlatformAuthModeEnforce:
+		return true
+	case PlatformAuthModeOff:
+		return false
+	}
+	return self.postQuantum.Load()
+}
+
+// Whether a failed check refuses its connection: in enforce mode, or in
+// release mode for a PQ-on client with an app release at or after
+// RefuseFromRelease.
 func (self *PlatformAuthPolicy) refuses() bool {
-	if self == nil || !self.postQuantum.Load() {
+	if !self.checks() {
 		return false
 	}
 	switch PlatformAuthMode(self.mode.Load()) {

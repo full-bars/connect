@@ -181,8 +181,10 @@ install the policy in every default connect settings
 policy, behaves as above. `PlatformAuthModeLog` never refuses a connection or a
 signature, whatever a release gate says. `PlatformAuthModeEnforce` refuses a
 connection that fails the check, with no release gate. It leaves the signature
-checks of §11 and §12 to their own gates. A process turns the check off by
-installing a PQ-off policy or none.
+checks of §11 and §12 to their own gates. `PlatformAuthModeOff` checks and
+asks nothing. `Log`, `Enforce` and `Off` hold whatever `SetPostQuantum` says,
+because an sdk network space sets that from its devices' settings on the same
+policy. Only `Release` follows it.
 
 ## 7. The issuer
 

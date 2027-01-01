@@ -162,3 +162,39 @@ func TestPlatformAuthLogModeNeverRefusesASignature(t *testing.T) {
 		}
 	}
 }
+
+// A process's explicit mode holds whatever a later SetPostQuantum says, as an
+// sdk network space does when a device's setting changes. Release mode still
+// follows the post-quantum setting.
+func TestPlatformAuthExplicitModeOutlivesThePostQuantumSetting(t *testing.T) {
+	policy := newPlatformAuthTestPolicy(t, platformAuthTestKey(t, 0x01), nil)
+	for _, c := range []struct {
+		mode        PlatformAuthMode
+		postQuantum bool
+		applies     bool
+		refuses     bool
+	}{
+		{mode: PlatformAuthModeRelease, postQuantum: false},
+		{mode: PlatformAuthModeRelease, postQuantum: true, applies: true},
+		{mode: PlatformAuthModeLog, postQuantum: false, applies: true},
+		{mode: PlatformAuthModeEnforce, postQuantum: false, applies: true, refuses: true},
+		{mode: PlatformAuthModeOff, postQuantum: true},
+	} {
+		policy.SetMode(c.mode)
+		policy.SetPostQuantum(c.postQuantum)
+		if got := policy.Applies(platformAuthTestApiHost); got != c.applies {
+			t.Errorf("mode %d post quantum %t: Applies = %t", c.mode, c.postQuantum, got)
+		}
+		if got := policy.Refuses(platformAuthTestApiHost); got != c.refuses {
+			t.Errorf("mode %d post quantum %t: Refuses = %t", c.mode, c.postQuantum, got)
+		}
+		if c.mode == PlatformAuthModeOff {
+			if query := policy.SignatureRequestQuery(PlatformSignatureCheckKeyHistory); query != "" {
+				t.Errorf("off asks for a signature: %q", query)
+			}
+			if err := policy.noteSignature(PlatformSignatureCheckKeyHistory, PlatformAuthOutcomeUnavailable); err != nil {
+				t.Errorf("off refuses a signature: %v", err)
+			}
+		}
+	}
+}

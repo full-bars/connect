@@ -198,7 +198,7 @@ func (self *PlatformAuthPolicy) holdSignerCertificate(purpose protocol.PlatformK
 // Keeps signer certificates of a purpose that arrived together, such as the
 // directory signers' of a hello answer. A PQ-off client keeps none.
 func (self *PlatformAuthPolicy) HoldSignerCertificates(purpose protocol.PlatformKeyPurpose, encodedCertificates [][]byte) {
-	if self == nil || !self.postQuantum.Load() {
+	if !self.checks() {
 		return
 	}
 	for _, encoded := range encodedCertificates {
@@ -231,7 +231,7 @@ func (self *PlatformAuthPolicy) signerCertificate(purpose protocol.PlatformKeyPu
 // protocol.PlatformAuthMaxHeldCertificateCount. "" for a PQ-off client, which
 // asks for nothing.
 func (self *PlatformAuthPolicy) SignatureRequestQuery(check string) string {
-	if self == nil || !self.postQuantum.Load() {
+	if !self.checks() {
 		return ""
 	}
 	purpose := platformSignatureCheckPurpose(check)
@@ -291,7 +291,7 @@ func PlatformCertificateHeld(held [][protocol.PlatformCertificateHashPrefixSize]
 // client whose release is at or after the check's gate. Log mode never
 // refuses (SetMode).
 func (self *PlatformAuthPolicy) refusesSignature(check string) bool {
-	if self == nil || !self.postQuantum.Load() || PlatformAuthMode(self.mode.Load()) == PlatformAuthModeLog {
+	if !self.checks() || PlatformAuthMode(self.mode.Load()) == PlatformAuthModeLog {
 		return false
 	}
 	gate := self.settings.ExtenderDirectoryRefuseFromRelease
@@ -353,7 +353,7 @@ func (self *PlatformAuthPolicy) CheckKeyHistoryAttestation(
 	attestation *protocol.KeyHistoryAttestation,
 	postQuantum *ClientKeyHistoryPostQuantum,
 ) error {
-	if self == nil || !self.postQuantum.Load() {
+	if !self.checks() {
 		return nil
 	}
 	outcome := func() string {
@@ -395,7 +395,7 @@ func (self *PlatformAuthPolicy) CheckExtenderDirectoryProof(kind uint8, body []b
 // nothing. The directory keeps the outcome beside a record it holds once the
 // record's proof is dropped (ExtenderDirectory.checkPostQuantumRecord).
 func (self *PlatformAuthPolicy) checkExtenderDirectoryProof(kind uint8, body []byte, encodedProof []byte) (string, error) {
-	if self == nil || !self.postQuantum.Load() {
+	if !self.checks() {
 		return "", nil
 	}
 	outcome := func() string {
