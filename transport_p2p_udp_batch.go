@@ -205,6 +205,9 @@ type p2pUdpBatchConn struct {
 	spaceMonitor      *Monitor
 	writeDeadlineLock sync.Mutex
 	writeDeadline     time.Time
+	// writeDeadlineMonitor wakes writes waiting for queue space whenever the
+	// write deadline changes, so they can re-evaluate it.
+	writeDeadlineMonitor *Monitor
 	// connected is set for a socket from DialUDP, which has one peer and
 	// refuses every WriteTo* with net.ErrWriteToConnected.
 	connected bool
@@ -220,14 +223,15 @@ func newP2pUdpBatchConn(
 ) *p2pUdpBatchConn {
 	ctx, cancel := context.WithCancel(context.Background())
 	batchConnection := &p2pUdpBatchConn{
-		UDPConn:      connection,
-		ctx:          ctx,
-		cancel:       cancel,
-		writes:       make(chan p2pUdpQueuedWrite, queueSize),
-		batchSize:    batchSize,
-		writer:       newP2pUdpBatchWriter(connection, network, batchSize, connected),
-		spaceMonitor: NewMonitor(),
-		connected:    connected,
+		UDPConn:              connection,
+		ctx:                  ctx,
+		cancel:               cancel,
+		writes:               make(chan p2pUdpQueuedWrite, queueSize),
+		batchSize:            batchSize,
+		writer:               newP2pUdpBatchWriter(connection, network, batchSize, connected),
+		spaceMonitor:         NewMonitor(),
+		writeDeadlineMonitor: NewMonitor(),
+		connected:            connected,
 	}
 	batchConnection.workerWaitGroup.Add(1)
 	go HandleError(batchConnection.run)
@@ -386,21 +390,31 @@ func (self *p2pUdpBatchConn) enqueue(
 		address: address,
 	}
 
-	self.writeDeadlineLock.Lock()
-	deadline := self.writeDeadline
-	self.writeDeadlineLock.Unlock()
 	var timer *time.Timer
-	if !deadline.IsZero() {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			MessagePoolReturn(ownedPacket)
-			return 0, os.ErrDeadlineExceeded
+	defer func() {
+		if timer != nil {
+			timer.Stop()
 		}
-		timer = time.NewTimer(remaining)
-		defer timer.Stop()
-	}
+	}()
 	for {
 		spaceNotify := self.spaceMonitor.NotifyChannel()
+		deadlineNotify := self.writeDeadlineMonitor.NotifyChannel()
+		self.writeDeadlineLock.Lock()
+		deadline := self.writeDeadline
+		self.writeDeadlineLock.Unlock()
+		var timerChannel <-chan time.Time
+		if deadline.IsZero() {
+			if timer != nil {
+				timer.Stop()
+			}
+		} else {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				MessagePoolReturn(ownedPacket)
+				return 0, os.ErrDeadlineExceeded
+			}
+			timerChannel = resetOrCreateTimer(&timer, remaining)
+		}
 		self.stateLock.Lock()
 		if self.closed {
 			err := self.writeError
@@ -418,21 +432,11 @@ func (self *p2pUdpBatchConn) enqueue(
 		default:
 			self.stateLock.Unlock()
 		}
-		if timer == nil {
-			select {
-			case <-self.ctx.Done():
-			case <-spaceNotify:
-				continue
-			}
-		} else {
-			select {
-			case <-self.ctx.Done():
-			case <-spaceNotify:
-				continue
-			case <-timer.C:
-				MessagePoolReturn(ownedPacket)
-				return 0, os.ErrDeadlineExceeded
-			}
+		select {
+		case <-self.ctx.Done():
+		case <-spaceNotify:
+		case <-deadlineNotify:
+		case <-timerChannel:
 		}
 	}
 }
@@ -533,11 +537,13 @@ func (self *p2pUdpBatchConn) ReadFromUDPAddrPort(
 // SetWriteDeadline bounds how long a write waits for queue space, and a direct
 // write on the caller's side. It never reaches the socket: a socket write
 // deadline that passes fails every later write of the worker with
-// os.ErrDeadlineExceeded, and the worker ends the socket for good.
+// os.ErrDeadlineExceeded, and the worker ends the socket for good. A waiting
+// write is woken to re-evaluate the new deadline.
 func (self *p2pUdpBatchConn) SetWriteDeadline(deadline time.Time) error {
 	self.writeDeadlineLock.Lock()
 	self.writeDeadline = deadline
 	self.writeDeadlineLock.Unlock()
+	self.writeDeadlineMonitor.NotifyAll()
 	return nil
 }
 
@@ -547,6 +553,7 @@ func (self *p2pUdpBatchConn) SetDeadline(deadline time.Time) error {
 	self.writeDeadlineLock.Lock()
 	self.writeDeadline = deadline
 	self.writeDeadlineLock.Unlock()
+	self.writeDeadlineMonitor.NotifyAll()
 	return self.UDPConn.SetReadDeadline(deadline)
 }
 
