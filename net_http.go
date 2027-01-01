@@ -4722,9 +4722,11 @@ type clientDialer struct {
 	// to its own answer (ClientStrategy.noteSilentRouteCopies)
 	silentCopyHold silentRouteCopyHold
 
-	httpClient      *http.Client
-	httpPool        *clientHttpPool
-	websocketDialer *websocket.Dialer
+	httpClient *http.Client
+	httpPool   *clientHttpPool
+	// the policy's refusalCount when the pooled client was made
+	platformAuthRefusalCount uint64
+	websocketDialer          *websocket.Dialer
 	// the strategy's body share, which bounds the HTTP/2 stream receive
 	// window of the api client this dialer builds
 	// (responseBodyHttp2StreamWindowByteCount); nil outside a strategy. Set
@@ -4770,6 +4772,7 @@ var errClientDialerRetired = errors.New("client dialer retired")
 // resets remain reusable; an acquired request releases its owner after the
 // complete response has been materialized.
 func (self *clientDialer) HttpClient() *http.Client {
+	self.retireUncheckedPool()
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
 	return self.httpClientWithLock()
@@ -4778,6 +4781,7 @@ func (self *clientDialer) HttpClient() *http.Client {
 // The evaluation lease covers lazy response consumption and cancellation,
 // not just the client.Do call that returns response headers.
 func (self *clientDialer) acquireHttpClient() (*http.Client, *clientHttpPool) {
+	self.retireUncheckedPool()
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
 	httpClient := self.httpClientWithLock()
@@ -4785,6 +4789,31 @@ func (self *clientDialer) acquireHttpClient() (*http.Client, *clientHttpPool) {
 		return nil, nil
 	}
 	return httpClient, self.httpPool
+}
+
+// A pool made before refusing turned on may hold a connection that was never
+// checked (platform_auth.go). It is retired, so a busy connection closes once
+// its responses finish.
+func (self *clientDialer) retireUncheckedPool() {
+	httpPool := func() *clientHttpPool {
+		self.mutex.Lock()
+		defer self.mutex.Unlock()
+		if self.settings == nil {
+			return nil
+		}
+		refusalCount := self.settings.PlatformAuthPolicy.refusalCount()
+		if self.platformAuthRefusalCount == refusalCount {
+			return nil
+		}
+		self.platformAuthRefusalCount = refusalCount
+		httpPool := self.httpPool
+		self.httpClient = nil
+		self.httpPool = nil
+		return httpPool
+	}()
+	if httpPool != nil {
+		httpPool.retire()
+	}
 }
 
 // Constructs one owner with the cached client under the dialer lock.
@@ -5789,6 +5818,9 @@ func doHttpPostStreamRaw(
 	if direct := platformDirectHttpTransport(); direct != nil {
 		// js/wasm: the browser's fetch, which no custom dialer can reach
 		transport = direct
+	} else if native, ok := transport.(*http.Transport); ok {
+		// a refusing PQ-on client checks the connection before the token
+		settings.PlatformAuthPolicy.GuardHttpTransport(req.URL.String(), native)
 	}
 	client := &http.Client{Transport: transport, CheckRedirect: apiCheckRedirect}
 	release := ownOneRequestHttpClient(client)

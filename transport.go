@@ -3188,6 +3188,8 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		// read after the auth snapshot (transport_client_limit.go)
 		clientLimitResetGeneration := self.clientLimitResetGeneration()
 		clientId, _ := auth.ClientId()
+		// taken before the dial (runPlatformAuthWatch)
+		platformAuthRefusalChanged := self.clientStrategy.PlatformAuthPolicy().refusalChanged()
 
 		reconnect := NewReconnect(self.settings.ReconnectTimeout)
 		// every kick after this point belongs to this iteration: it skips the
@@ -3610,6 +3612,13 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					if reason != connectionCloseNetworkChange || !self.kicked(kickGeneration) {
 						closedByHold.Store(true)
 					}
+					handleCancel()
+					ws.Close()
+				})
+			})
+
+			startConnectionWorker(func() {
+				self.runPlatformAuthWatch(handleCtx, platformAuthRefusalChanged, ws.UnderlyingConn(), func() {
 					handleCancel()
 					ws.Close()
 				})
@@ -4462,6 +4471,8 @@ func (self *PlatformTransport) runH3(
 		// read after the auth snapshot (transport_client_limit.go)
 		clientLimitResetGeneration := self.clientLimitResetGeneration()
 		clientId, _ := auth.ClientId()
+		// taken before the dial (runPlatformAuthWatch)
+		platformAuthRefusalChanged := self.clientStrategy.PlatformAuthPolicy().refusalChanged()
 
 		reconnect := NewReconnect(self.settings.ReconnectTimeout)
 		// every kick after this point belongs to this iteration (see the h1
@@ -4997,6 +5008,12 @@ func (self *PlatformTransport) runH3(
 					}
 					handleCancel()
 					conn.CloseWithError(0, reason)
+				})
+			})
+			startConnectionWorker(func() {
+				self.runPlatformAuthWatch(handleCtx, platformAuthRefusalChanged, conn, func() {
+					handleCancel()
+					conn.CloseWithError(0, "platform auth")
 				})
 			})
 
