@@ -49,8 +49,8 @@ package connect
 // refused for that even where its chain would also fail.
 //
 // Served are the clients whose configuration Go itself would verify (no
-// verification callback, not skipped, no ech, not in fips 140 mode) with the
-// client's own session store, against a root pool registered with the cache or
+// verification callback, not skipped, no ech, not in fips 140 mode, no tlsauth
+// policy in GODEBUG) with the client's own session store, against a root pool registered with the cache or
 // the system roots where Go verifies against them itself. On windows, darwin
 // and ios Go asks the platform's verifier for the system roots, which may
 // consult more than the certificate bytes, so a client there with the system
@@ -73,7 +73,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"os"
+	"runtime/debug"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -122,6 +125,39 @@ func GetDohTlsHandshakeStats() DohTlsHandshakeStats {
 	}
 }
 
+// Whether this process runs with a tlsauth policy: Go's tls then refuses a
+// chain by the key types of its certificates, in a filter it runs only with a
+// verification of its own. Go reads the setting once, as the process starts,
+// so the environment is taken here at the same time.
+var processTlsAuthPolicySet = func() func() bool {
+	environment := os.Getenv("GODEBUG")
+	return sync.OnceValue(func() bool {
+		settings := []string{environment}
+		if info, ok := debug.ReadBuildInfo(); ok {
+			for _, setting := range info.Settings {
+				if setting.Key == "DefaultGODEBUG" {
+					settings = append(settings, setting.Value)
+				}
+			}
+		}
+		return tlsAuthPolicySet(settings...)
+	})
+}()
+
+// Whether any of the GODEBUG settings lists names a tlsauth policy other than
+// "all", Go's default. A later "all" that overrides one is not weighed: the
+// clients then verify in full, which is never wrong.
+func tlsAuthPolicySet(godebugs ...string) bool {
+	for _, godebug := range godebugs {
+		for _, setting := range strings.Split(godebug, ",") {
+			if value, ok := strings.CutPrefix(setting, "tlsauth="); ok && value != "" && value != "all" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Whether Go verifies a chain against the system roots itself, with a nil
 // root pool, rather than asking the platform's verifier (crypto/x509
 // `Certificate.Verify`).
@@ -159,9 +195,9 @@ func newDohTlsChainVerifier(cache *tlsVerifiedChainCache, config *tls.Config, se
 	if config.InsecureSkipVerify || config.VerifyPeerCertificate != nil || config.VerifyConnection != nil {
 		return nil
 	}
-	// ech verifies a rejection differently, and fips 140 mode filters the
-	// verified chains
-	if config.EncryptedClientHelloConfigList != nil || fips140.Enabled() {
+	// ech verifies a rejection differently, and fips 140 mode and a tlsauth
+	// policy filter the verified chains
+	if config.EncryptedClientHelloConfigList != nil || fips140.Enabled() || processTlsAuthPolicySet() {
 		return nil
 	}
 	// a session cache of the caller's may hold sessions of other
