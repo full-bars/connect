@@ -175,6 +175,17 @@ dial: the connection is closed before the credential is sent, and the
 transport goes on to its other routes. PQ-off clients never refuse. There is
 no remote switch and no setting that turns it off.
 
+The check proves who the server is. It does not require or look at the key
+exchange group, so it gives no post-quantum confidentiality: a connection with
+a classical key exchange can be `verified`.
+
+When refusing turns on while a client runs, each dialer replaces its pooled API
+client, and each platform transport closes a session that did not pass the
+check and dials it again. A dial or request already in flight at that moment
+finishes as it started. A redirect from a checked host to an unchecked one is
+refused. API requests over the alt HTTP/3 dialers (`net_http_alt.go`) are not
+checked.
+
 **Modes (this fork).** A process can set the policy's mode (`SetMode`) and
 install the policy in every default connect settings
 (`SetDefaultPlatformAuthPolicy`). `PlatformAuthModeRelease`, the default of a
