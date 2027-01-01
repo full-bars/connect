@@ -244,11 +244,14 @@ func newTestTlsChainServer(t testing.TB, certificate tls.Certificate, maxVersion
 // A Chrome-hello handshaker of one dial path, verifying through cache; nil
 // leaves the verification to uTLS, as before the cache.
 func newTestTlsChainHandshaker(cache *tlsVerifiedChainCache) *clientTlsHandshaker {
-	return &clientTlsHandshaker{
-		chrome:             true,
-		chromeSessionCache: newChromeSessionCache(),
-		chainCache:         cache,
+	handshaker := &clientTlsHandshaker{
+		chrome:           true,
+		chromeCompatible: true,
 	}
+	// the first handshake would otherwise replace cache with the process one
+	handshaker.initChromeCaches()
+	handshaker.chainCache = cache
+	return handshaker
 }
 
 func newTestTlsChainCache(clock *testTlsChainClock, rootPools ...*x509.CertPool) *tlsVerifiedChainCache {
