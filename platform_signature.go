@@ -288,9 +288,10 @@ func PlatformCertificateHeld(held [][protocol.PlatformCertificateHashPrefixSize]
 }
 
 // Whether a failed check of a signature refuses what it signed: a PQ-on
-// client whose release is at or after the check's gate.
+// client whose release is at or after the check's gate. Log mode never
+// refuses (SetMode).
 func (self *PlatformAuthPolicy) refusesSignature(check string) bool {
-	if self == nil || !self.postQuantum.Load() {
+	if self == nil || !self.postQuantum.Load() || PlatformAuthMode(self.mode.Load()) == PlatformAuthModeLog {
 		return false
 	}
 	gate := self.settings.ExtenderDirectoryRefuseFromRelease

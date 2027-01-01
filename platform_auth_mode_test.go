@@ -134,3 +134,31 @@ func redirectDial(address string) DialContextFunction {
 		return (&net.Dialer{}).DialContext(ctx, network, address)
 	}
 }
+
+// Log mode never refuses a signature either, even past a release that the
+// signature's gate names. The other modes leave it to the gate.
+func TestPlatformAuthLogModeNeverRefusesASignature(t *testing.T) {
+	root := platformAuthTestKey(t, 0x01)
+	for _, check := range []string{PlatformSignatureCheckKeyHistory, PlatformSignatureCheckExtenderDirectory} {
+		for _, c := range []struct {
+			mode   PlatformAuthMode
+			gate   string
+			refuse bool
+		}{
+			{mode: PlatformAuthModeRelease, gate: "2026.12.9", refuse: true},
+			{mode: PlatformAuthModeLog, gate: "2026.12.9", refuse: false},
+			{mode: PlatformAuthModeEnforce, gate: "2026.12.9", refuse: true},
+			{mode: PlatformAuthModeEnforce, gate: "", refuse: false},
+		} {
+			settings := DefaultPlatformAuthSettings()
+			settings.KeyHistoryRefuseFromRelease = c.gate
+			settings.ExtenderDirectoryRefuseFromRelease = c.gate
+			policy := newPlatformAuthTestPolicy(t, root, settings)
+			policy.SetMode(c.mode)
+			err := policy.noteSignature(check, PlatformAuthOutcomeUnavailable)
+			if (err != nil) != c.refuse {
+				t.Errorf("%s mode %d gate %q: err = %v, want refused = %t", check, c.mode, c.gate, err, c.refuse)
+			}
+		}
+	}
+}
