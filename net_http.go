@@ -2605,11 +2605,13 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 
 		networkId = self.networkIdSnapshot()
 		dialerWeights, limitedUntil, dialerGeneration := self.dialerWeightsSnapshot(webSocketOnly)
+		self.filterRefusedAlt(ctx, dialerWeights)
 		dialerCount := len(dialerWeights)
 		// the last resort starts late, or with the others where it last won
 		lastResortDialers = []*clientDialer{}
+		holdBackAlt := apiRequest && hasNonAltDialer(dialerWeights)
 		for dialer := range dialerWeights {
-			if dialer.lastResort {
+			if dialer.lastResort || holdBackAlt && dialer.unprovenAlt() {
 				lastResortDialers = append(lastResortDialers, dialer)
 				delete(dialerWeights, dialer)
 			}
@@ -3320,6 +3322,7 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 		self.collapseExtenderDialers()
 
 		dialerWeights, _, dialerGeneration := self.dialerWeightsSnapshot(false)
+		self.filterRefusedAlt(ctx, dialerWeights)
 		retiredSnapshot := false
 
 		// in the weighted order a race draws (parallelEval), so among the
@@ -3554,6 +3557,74 @@ func validateHttpRequestForAttempts(request *http.Request) error {
 	return nil
 }
 
+// recordApiRoute counts one attempt for the route metrics
+// (net_http_route_stats.go). The response body is read only for the selected
+// result here, so rx bytes of a lazy body are added when it is read.
+func (self *ClientStrategy) recordApiRoute(ctx context.Context, dialer *clientDialer, request *http.Request, result *evalResult, duration time.Duration) {
+	proxied := self.settings != nil && self.settings.ProxySettings != nil
+	rxByteCount := len(result.bodyBytes)
+	if result.err == nil && result.materialize != nil {
+		materialize := result.materialize
+		result.materialize = func() error {
+			err := materialize()
+			if err == nil {
+				globalApiRouteStats.recordRxBytes(dialer, proxied, len(result.bodyBytes))
+			}
+			return err
+		}
+		rxByteCount = 0
+	}
+	globalApiRouteStats.record(ctx, dialer, proxied, result.err, duration, request.ContentLength, rxByteCount)
+}
+
+// The api host of the request a race is for, so that the choice of dialers can
+// depend on it.
+type apiHostKey struct{}
+
+func withApiHost(request *http.Request) context.Context {
+	return context.WithValue(request.Context(), apiHostKey{}, request.URL.Hostname())
+}
+
+// Drops the alt routes from a round's weights when the client refuses the
+// request's host unchecked, so that no attempt is spent on a dial that can
+// only be refused (platform_auth.go).
+func (self *ClientStrategy) filterRefusedAlt(ctx context.Context, weights map[*clientDialer]float32) {
+	host, ok := ctx.Value(apiHostKey{}).(string)
+	if !ok || !self.PlatformAuthPolicy().Refuses(host) {
+		return
+	}
+	for dialer := range weights {
+		if dialer.altRoute {
+			delete(weights, dialer)
+		}
+	}
+}
+
+// An alt route that has never worked counts as healthy, and over dropped udp
+// it says nothing until the request's time is gone. While another kind of route
+// is there to try, such a dialer is not one of the proven routes: a race holds
+// it back as it does a last resort, and a serial request leaves it to the
+// hello race. It is then tried after AltWhodisLateStart, or at once when the
+// others have failed.
+func hasNonAltDialer(weights map[*clientDialer]float32) bool {
+	for dialer := range weights {
+		if !dialer.altRoute {
+			return true
+		}
+	}
+	return false
+}
+
+func (self *clientDialer) unprovenAlt() bool {
+	return self.altRoute && !self.hasSucceeded()
+}
+
+// A refusal of an alt route says this client does not use it, not that the
+// route failed.
+func (self *clientDialer) refusedUnchecked(err error) bool {
+	return self.altRoute && errors.Is(err, ErrPlatformAuthRefused)
+}
+
 func (self *ClientStrategy) HttpParallel(request *http.Request) (*httpResult, error) {
 	if err := validateHttpRequestForAttempts(request); err != nil {
 		return nil, err
@@ -3610,6 +3681,7 @@ func (self *ClientStrategy) HttpParallel(request *http.Request) (*httpResult, er
 		timing.observe(dialer, err)
 
 		result := newEvalResultFromHttpResponseWithLedger(response, err, self.settings.MaxHttpResponseBodyBytes, self.responseBodyLedger())
+		self.recordApiRoute(handleCtx, dialer, attemptRequest, result, time.Since(dialStart))
 		relayDone(result.err)
 		result.dialer = dialer
 		result.httpPool = httpPool
@@ -3620,7 +3692,7 @@ func (self *ClientStrategy) HttpParallel(request *http.Request) (*httpResult, er
 	if request.Method == http.MethodGet {
 		preferredHedgeDelay = self.settings.GetPreferredRouteHedgeDelay
 	}
-	result := self.parallelEvalWithRouteHedge(request.Context(), false, eval, preferredHttpAttemptContext, preferredHedgeDelay)
+	result := self.parallelEvalWithRouteHedge(withApiHost(request), false, eval, preferredHttpAttemptContext, preferredHedgeDelay)
 	logical.finish(result)
 	if result == nil {
 		err := causes.exhausted(request.Context(), self.ctx)
@@ -3846,6 +3918,7 @@ func (self *ClientStrategy) httpSerial(
 		timing.observe(dialer, err)
 
 		result := newEvalResultFromHttpResponseWithLedger(response, err, self.settings.MaxHttpResponseBodyBytes, self.responseBodyLedger())
+		self.recordApiRoute(handleCtx, dialer, attemptRequest, result, time.Since(dialStart))
 		relayDone(result.err)
 		if result.err != nil && noReplay && timing.requestWritten() {
 			result.terminal = true
@@ -3898,6 +3971,7 @@ func (self *ClientStrategy) httpSerial(
 		timing.observe(dialer, err)
 
 		result := newEvalResultFromHttpResponseWithLedger(response, err, self.settings.MaxHttpResponseBodyBytes, self.responseBodyLedger())
+		self.recordApiRoute(handleCtx, dialer, attemptRequest, result, time.Since(dialStart))
 		relayDone(result.err)
 		result.dialer = dialer
 		result.httpPool = httpPool
@@ -3935,7 +4009,7 @@ func (self *ClientStrategy) httpSerial(
 	// of its own dials a socket for each attempt, so none can have gone
 	// silent.
 	hedge := !oneRequestClient && httpRequestHedgeable(request, self.settings.HedgeKeyedPosts)
-	result := self.serialEvalWithAttemptContext(request.Context(), eval, helloEval, preferredHttpAttemptContext, serialTimeout, tryVerifiedOrigin, hedge)
+	result := self.serialEvalWithAttemptContext(withApiHost(request), eval, helloEval, preferredHttpAttemptContext, serialTimeout, tryVerifiedOrigin, hedge)
 	logical.finish(result)
 	if result == nil {
 		observeAuthStrategyEnd(request.Context(), self.ctx)
@@ -4684,6 +4758,10 @@ type clientDialer struct {
 	// dialers use it for an http3 round tripper (L4). A dialer that carries
 	// one has no dialTlsContext, so it is api only.
 	httpClientFactory func() *http.Client
+	// altRoute marks the alt dialers. They run no platform-auth check, so a
+	// client that refuses unchecked hosts leaves them out, and an alt route
+	// that has never worked is held back while another kind of route exists.
+	altRoute bool
 
 	extenderConfig *ExtenderConfig
 	// where an extender dialer of a strategy that only reads its directory
@@ -5072,6 +5150,9 @@ func (self *clientDialer) Weight() float32 {
 // removal policy of E1. The directory is an external object, so it is called
 // with no lock held.
 func (self *clientDialer) Update(handleCtx context.Context, err error) {
+	if self.refusedUnchecked(err) {
+		return
+	}
 	if err != nil {
 		if handleCtx.Err() != nil {
 			return

@@ -89,11 +89,15 @@ func newAltDialers(clientStrategy *ClientStrategy, settings *ClientStrategySetti
 			httpClientFactory: func() *http.Client {
 				return newAltHttpClient(clientStrategy, settings, whodis)
 			},
+			altRoute: true,
 			settings: settings,
 		})
 	}
 	return dialers
 }
+
+// how long an alt handshake may hear nothing
+const altHandshakeIdleTimeout = 5 * time.Second
 
 // One alt dialer's api client: an http3 round tripper whose quic dial goes to
 // the alt addresses while everything above it -- the request, the host header,
@@ -109,7 +113,9 @@ func newAltHttpClient(
 		// which is the api name alt holds the certificate for (L1, L3)
 		TLSClientConfig: newClientTlsConfig(settings.TlsConfig, nil),
 		QUICConfig: &quic.Config{
-			HandshakeIdleTimeout: settings.ConnectTimeout + settings.TlsTimeout,
+			// a dropped path must fail while the request has time for
+			// another route, and be recorded as this route's failure
+			HandshakeIdleTimeout: min(settings.ConnectTimeout+settings.TlsTimeout, altHandshakeIdleTimeout),
 			MaxIdleTimeout:       settings.IdleConnTimeout,
 			// the size every QUIC path carries, as the platform carrier's:
 			// quic-go's own 1280 doesn't fit a path with IPv6's least MTU,
@@ -134,8 +140,9 @@ func newAltHttpClient(
 		return clientStrategy.dialAltQuic(ctx, whodis, tlsConfig, quicConfig)
 	}
 	return &http.Client{
-		Transport: bounded,
-		Timeout:   settings.RequestTimeout,
+		Transport:     bounded,
+		Timeout:       settings.RequestTimeout,
+		CheckRedirect: apiCheckRedirect,
 	}
 }
 

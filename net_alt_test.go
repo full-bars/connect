@@ -41,7 +41,33 @@ func TestAltUrlFromPlatformUrl(t *testing.T) {
 			altUrl:      "https://alt.space.example",
 		},
 		{
-			// an explicit port is the destination, so it is kept
+			// the default port of its scheme is not an explicit one
+			platformUrl: "https://connect-v4.example.com:443",
+			altUrl:      "https://alt-v4.example.com",
+		},
+		{
+			platformUrl: "wss://connect.example.com:443",
+			altUrl:      "wss://alt.example.com",
+		},
+		{
+			platformUrl: "ws://connect.example.com:80",
+			altUrl:      "ws://alt.example.com",
+		},
+		{
+			platformUrl: "http://connect-v6.example.com:80",
+			altUrl:      "http://alt-v6.example.com",
+		},
+		{
+			// a port that is not the default of its scheme stays
+			platformUrl: "wss://connect.example.com:80",
+			altUrl:      "wss://alt.example.com:80",
+		},
+		{
+			platformUrl: "ws://connect.example.com:443",
+			altUrl:      "ws://alt.example.com:443",
+		},
+		{
+			// a non-default explicit port is the destination, so it is kept
 			platformUrl: "https://connect.example.com:8443",
 			altUrl:      "https://alt.example.com:8443",
 		},
