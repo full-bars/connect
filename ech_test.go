@@ -286,7 +286,7 @@ func TestEchStoreSourcePrecedence(t *testing.T) {
 	if changed, _ := store.SetConfigList(bundleList, EchConfigSourceBundle); changed {
 		t.Fatal("a bundle replaced the edge's word that it has no ech")
 	}
-	if plan, ok := store.plan("api.ech-test.example"); ok {
+	if plan, ok := store.Egress(nil).plan("api.ech-test.example"); ok {
 		t.Fatalf("a store without a list planned %+v", plan)
 	}
 
@@ -315,17 +315,17 @@ func TestEchQuicTlsConfigOffersTheListAndKeepsRetryConfigs(t *testing.T) {
 
 	var nilStore *EchConfigStore
 	base := &tls.Config{ServerName: testTlsHelloServerName}
-	if config, observe := nilStore.quicTlsConfig(base); config != base {
+	if config, observe := nilStore.Egress(nil).quicTlsConfig(base); config != base {
 		t.Fatal("a nil store changed the config")
 	} else {
 		observe(errors.New("any"))
 	}
 	other := &tls.Config{ServerName: "api.other.example"}
-	if config, _ := store.quicTlsConfig(other); config != other || config.EncryptedClientHelloConfigList != nil {
+	if config, _ := store.Egress(nil).quicTlsConfig(other); config != other || config.EncryptedClientHelloConfigList != nil {
 		t.Fatal("a name that is not an edge name was offered ech")
 	}
 
-	config, observe := store.quicTlsConfig(base)
+	config, observe := store.Egress(nil).quicTlsConfig(base)
 	if config == base || !slices.Equal(config.EncryptedClientHelloConfigList, firstList) || config.MinVersion != tls.VersionTLS13 {
 		t.Fatalf("config offers %x from tls %x", config.EncryptedClientHelloConfigList, config.MinVersion)
 	}
@@ -341,12 +341,12 @@ func TestEchQuicTlsConfigOffersTheListAndKeepsRetryConfigs(t *testing.T) {
 	if state := store.State(); !slices.Equal(state.ConfigList, retryList) {
 		t.Fatalf("retry configs not kept: %x", state.ConfigList)
 	}
-	_, observe = store.quicTlsConfig(base)
+	_, observe = store.Egress(nil).quicTlsConfig(base)
 	observe(&tls.ECHRejectionError{})
 	if state := store.State(); len(state.ConfigList) != 0 || state.Source != EchConfigSourceEdge {
 		t.Fatalf("the edge's word that it has none not kept: %+v", state)
 	}
-	if config, _ := store.quicTlsConfig(base); config != base {
+	if config, _ := store.Egress(nil).quicTlsConfig(base); config != base {
 		t.Fatal("a cleared store offered ech")
 	}
 }
@@ -388,7 +388,7 @@ func TestEchQuicHandshakeAccepted(t *testing.T) {
 	}()
 
 	store := newTestEchStore(t, testEchConfigList(t, key))
-	config, observe := store.quicTlsConfig(&tls.Config{
+	config, observe := store.Egress(nil).quicTlsConfig(&tls.Config{
 		ServerName: testTlsHelloServerName,
 		RootCAs:    rootCertPool,
 		NextProtos: []string{"ech-test"},
@@ -414,7 +414,7 @@ func TestEchQuicHandshakeAccepted(t *testing.T) {
 	// a stale config is rejected with the edge's current one, which the
 	// next dial offers
 	stale := newTestEchStore(t, testEchConfigList(t, newTestEchKey(t, 4)))
-	config, observe = stale.quicTlsConfig(&tls.Config{
+	config, observe = stale.Egress(nil).quicTlsConfig(&tls.Config{
 		ServerName: testTlsHelloServerName,
 		RootCAs:    rootCertPool,
 		NextProtos: []string{"ech-test"},

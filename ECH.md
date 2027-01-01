@@ -325,11 +325,18 @@ The store (connect `net_ech.go` `EchConfigStore`) is the space's, shared by
 its strategy and transports. Its edge names are the space's api, platform and
 gossip names and their family names (sdk `spaceEchEdgeHosts`).
 
-**With a config list, where ECH is not judged blocked**, every normal and
+The list is shared. The failure count and the blocked judgment are **per
+egress**: the direct path, and each proxy (`ProxySettings.Key`, its address and
+user). A strategy dials on the egress of its `ConnectSettings.ProxySettings`, so
+a censor on one proxy cannot make the direct path or another proxy send edge
+names in the clear. Strategies that differ only in an injected
+`DialContextSettings` count as the direct path.
+
+**With a config list, where ECH is not judged blocked on the egress**, every normal and
 resilient dial to an edge name offers ECH, with Go's hello carrying the list
 (`echClientHandshake`, tls 1.3 required):
 
-1. accepted: the dial succeeds, and the network's failure count resets;
+1. accepted: the dial succeeds, and the egress's failure count resets;
 2. rejected with retry configs: they replace the stored list and the dial is
    tried once more with them;
 3. rejected again, or the handshake failed: the dial fails, and the race goes
@@ -345,19 +352,20 @@ QUIC dial counts nothing, since a network may filter udp whatever the hello
 carries.
 
 **Without a list, for a name that is not an edge name, or where ECH is judged
-blocked:** exactly today's dial, Chrome hello and name in the clear, plus the
+blocked on the egress:** exactly today's dial, Chrome hello and name in the clear, plus the
 extenders. `TestEchWithoutConfigDialsAsBefore` pins this.
 
 **How "ECH works here" is learned.** A failed ECH handshake after its tcp
-connect succeeded counts against the current network; a connect failure and a
-canceled dial count nothing (neither says anything about ECH). Three such
-failures with no acceptance between them (`EchSettings.BlockedFailureCount`)
-judge ECH blocked on the network, which one round of the race reaches where a
-censor blocks ECH, since all five dialers fail together. A blocked network is
-dialed as today for an hour (`EchSettings.BlockedTimeout`) or until the
-network changes (`AddNetworkChangeListener`), then ECH is tried again. The
-judgment is in memory, for the current network: no host supplies a stable
-network id today.
+connect succeeded counts against the egress on the current network; a connect
+failure and a canceled dial count nothing (neither says anything about ECH).
+Three such failures with no acceptance between them
+(`EchSettings.BlockedFailureCount`) judge ECH blocked on that egress, which one
+round of the race reaches where a censor blocks ECH, since all five dialers fail
+together. A blocked egress is dialed as today, with the edge name in the clear,
+for an hour (`EchSettings.BlockedTimeout`) or until the network changes
+(`AddNetworkChangeListener`), then ECH is tried again. The judgment is in
+memory, for the current network: no host supplies a stable network id today.
+The store remembers at most 4096 egresses.
 
 **Go's hello, not Chrome's.** uTLS can put a real ECH extension in its Chrome
 hello, which would blend with Chrome's ECH traffic; that is a later change,

@@ -159,7 +159,7 @@ func (self *ClientStrategy) dialAltQuic(
 	}
 	// the api name travels encrypted while the ECH store plans it
 	// (net_ech.go); the dial's outcome keeps the edge's retry configs
-	tlsConfig, observeEch := self.settings.EchConfigStore.quicTlsConfig(tlsConfig)
+	tlsConfig, observeEch := self.echEgress().quicTlsConfig(tlsConfig)
 	candidates, source, err := self.altDialCandidatesProgressive(ctx, whodis, serverName)
 	if err != nil {
 		return nil, err

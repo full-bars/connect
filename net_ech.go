@@ -3,44 +3,47 @@ package connect
 // net_ech.go — encrypted client hello (ECH) on the dials to the platform's
 // own edge names (ECH.md).
 //
-// An EchConfigStore holds one space's edge config list and what its dials
-// learned about ECH on the current network. A strategy whose settings carry
-// one (ClientStrategySettings.EchConfigStore) dials an edge name with ECH
-// from its normal and resilient dialers, and the platform's QUIC dials (the
-// h3 transport and the alt api dialers) offer ECH from it. Without a store,
-// for a name that is not an edge name, without a config list, or where ECH
-// counts as blocked, every dial is what it was before the store existed.
+// An EchConfigStore holds one space's edge config list. Its dials learn about
+// ECH per egress: the direct path, and each proxy (`ProxySettings.Key`), taken
+// as an EchEgress (`EchConfigStore.Egress`). A dial goes through an egress, so
+// one egress's failures never turn ECH off on another. A strategy whose
+// settings carry a store (ClientStrategySettings.EchConfigStore) dials from its
+// normal and resilient dialers, and the platform's QUIC dials (the h3
+// transport and the alt api dialers) offer ECH, each on the egress of its
+// ConnectSettings.ProxySettings. Without a store, for a
+// name that is not an edge name, without a config list, or where ECH counts as
+// blocked on the egress, every dial is what it was before the store existed.
 //
-// The dial order with a config list (`EchConfigStore.dialTls`):
+// The dial order with a config list (`EchEgress.dialTls`):
 //   - the dial offers ECH: the outer hello carries the config's public name
-//     and the edge name travels encrypted. Every normal and resilient dial
-//     to an edge name does, so none presents the edge name in the clear;
+//     and the edge name travels encrypted;
 //   - an edge that rejects ECH with retry configs (its keys rotated) is
 //     dialed once more with them, which also replaces the stored list;
 //   - a second rejection, or a failed handshake, fails the dial, and the
-//     strategy's race moves on to its other dialers, the extenders;
+//     caller's race moves on to its other dialers;
 //   - an edge that rejects ECH with no retry configs has no ECH keys, and
 //     says so authenticated by its certificate for the public name: the list
 //     is cleared and this dial and the later ones go without ECH, as before.
 //
-// How "ECH works here" is learned: an accepted handshake resets the
-// network's failure count. A failed handshake after its tcp connect
-// succeeded counts against the current network, a connect failure and a
-// canceled dial do not, since neither says anything about ECH. Once
-// `EchSettings.BlockedFailureCount` failures run without an acceptance
-// between them, ECH counts as blocked on the network: dials there go without
-// ECH, as before, until `EchSettings.BlockedTimeout` passes or the network
-// changes (`AddNetworkChangeListener`). QUIC outcomes never count: a network
-// may filter udp whatever its hellos carry. The judgment is the store's,
-// shared by every strategy that dials with it.
+// How "ECH works here" is learned: an accepted handshake resets the egress's
+// failure count. A failed handshake after its tcp connect succeeded counts
+// against the egress on the current network; a connect failure and a canceled
+// dial do not, since neither says anything about ECH. Once
+// `EchSettings.BlockedFailureCount` failures run without an acceptance between
+// them, ECH counts as blocked on that egress: its dials go without ECH, WITH
+// THE EDGE NAME IN THE CLEAR, until `EchSettings.BlockedTimeout` passes or the
+// network changes (`AddNetworkChangeListener`). That is a choice of
+// availability over hiding the name. QUIC outcomes never count: a network may
+// filter udp whatever its hellos carry.
 //
-// Config lists come from the edge itself (`EchConfigSourceEdge`): the
-// `X-UR-Ech-Config-List` header of a verified response from an edge name
-// (`observeResponse`), and a rejection's retry configs, which the edge's
-// certificate for the public name authenticates. A list built into the app
+// The config list is shared by every egress. It changes only on the edge's
+// authenticated word (`EchConfigSourceEdge`): the `X-UR-Ech-Config-List`
+// header of a verified response from an edge name (`observeResponse`), and a
+// rejection's retry configs, which the edge's certificate for the public name
+// authenticates, so a proxy cannot forge one. A list built into the app
 // (`EchConfigSourceBundle`) never replaces one the edge sent, nor the edge's
-// authenticated word that it has none. The owner persists the store's state
-// (`State`, `RestoreState`, `AddChangeListener`).
+// word that it has none. The owner persists the store's state (`State`,
+// `RestoreState`, `AddChangeListener`).
 //
 // Safe for concurrent use.
 
@@ -48,6 +51,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"slices"
@@ -94,7 +98,7 @@ func DefaultEchSettings() *EchSettings {
 type EchSettings struct {
 	// Log, when set, is used by the store. nil resolves to `DefaultLogger()`.
 	Log Logger
-	// The failed ECH handshakes on one network, each after its tcp connect
+	// The failed ECH handshakes on one egress and network, each after its tcp connect
 	// succeeded and with no accepted handshake between them, after which ECH
 	// counts as blocked there. Three: one round of the strategy's race fails
 	// every normal and resilient dialer at once where a censor blocks ECH,
@@ -129,10 +133,10 @@ type EchStats struct {
 	NoEchCount uint64
 	// failed ECH handshakes after a tcp connect
 	FailureCount uint64
-	// times a network was judged blocked
+	// times an egress was judged blocked
 	BlockedCount uint64
 	// dials to an edge name without ECH while a config list was held, because
-	// ECH counted as blocked on the network
+	// ECH counted as blocked on the egress
 	PlainCount uint64
 	// config lists taken, from any source
 	UpdateCount uint64
@@ -153,11 +157,53 @@ type EchConfigStore struct {
 	// advances on every network change, so an outcome planned on an earlier
 	// network counts for nothing
 	networkGeneration uint64
-	// the current network's failures since its last acceptance
-	networkFailureCount int
-	networkBlocked      bool
-	networkBlockedUntil time.Time
-	stats               EchStats
+	// what each egress learned on the current network, by egress key. Only an
+	// egress with a failure since its last acceptance has an entry.
+	egressStates map[string]*echEgressState
+	stats        EchStats
+}
+
+// One egress's failures and judgment on the current network.
+type echEgressState struct {
+	failureCount int
+	blocked      bool
+	blockedUntil time.Time
+}
+
+// The most egresses the store remembers failures of. Proxy lists churn, so
+// entries of proxies that left are bounded rather than kept for good.
+const echEgressMaxCount = 4096
+
+// The direct path's egress key. A proxy's key carries a prefix, so no proxy
+// address can spell it.
+const echDirectEgressKey = ""
+
+// EchEgress is one path's view of a store: the store's config list, with the
+// path's own failure count and blocked judgment. Only an egress dials, so a
+// judgment cannot be shared between paths by accident. A nil EchEgress dials
+// as before the store existed.
+type EchEgress struct {
+	store *EchConfigStore
+	key   string
+	// for log lines: never a proxy credential
+	label string
+}
+
+// The egress of dials through proxySettings, the direct path when it is nil.
+// A proxy is identified as everywhere else, by ProxySettings.Key: its address
+// and user. A nil store has no egress.
+func (self *EchConfigStore) Egress(proxySettings *ProxySettings) *EchEgress {
+	if self == nil {
+		return nil
+	}
+	if proxySettings == nil {
+		return &EchEgress{store: self, key: echDirectEgressKey, label: "direct"}
+	}
+	return &EchEgress{
+		store: self,
+		key:   "proxy|" + proxySettings.Key(),
+		label: fmt.Sprintf("proxy[%d] (%s)", proxySettings.Index, proxySettings.Address),
+	}
 }
 
 // A store for the edge names edgeHosts, with no config list. It follows the
@@ -175,6 +221,7 @@ func NewEchConfigStore(ctx context.Context, edgeHosts []string, settings *EchSet
 		edgeHosts:       normalizedEdgeHosts,
 		now:             time.Now,
 		changeCallbacks: NewCallbackList[func()](),
+		egressStates:    map[string]*echEgressState{},
 	}
 	unsubNetworkChange := AddNetworkChangeListener(store.networkChanged)
 	context.AfterFunc(ctx, unsubNetworkChange)
@@ -288,55 +335,58 @@ func (self *EchConfigStore) networkChanged() {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	self.networkGeneration += 1
-	self.networkFailureCount = 0
-	self.networkBlocked = false
-	self.networkBlockedUntil = time.Time{}
+	clear(self.egressStates)
 }
 
-// One planned ECH dial: the list it offers and the network it was planned on.
+// One planned ECH dial: the list it offers, and the network and egress it was
+// planned on.
 type echDialPlan struct {
 	configList []byte
 	generation uint64
+	egress     *EchEgress
 }
 
-// The ECH dial to host, or false when the dial goes as it did before the
-// store existed: host is not an edge name, no list is held, or ECH counts
-// as blocked on the network.
-func (self *EchConfigStore) plan(host string) (*echDialPlan, bool) {
-	if self == nil || !self.EdgeHost(host) {
+// The ECH dial to host from this egress, or false when the dial goes as it did
+// before the store existed: host is not an edge name, no list is held, or ECH
+// counts as blocked on the egress.
+func (self *EchEgress) plan(host string) (*echDialPlan, bool) {
+	if self == nil || !self.store.EdgeHost(host) {
 		return nil, false
 	}
-	self.stateLock.Lock()
-	defer self.stateLock.Unlock()
-	if len(self.state.ConfigList) == 0 {
+	store := self.store
+	store.stateLock.Lock()
+	defer store.stateLock.Unlock()
+	if len(store.state.ConfigList) == 0 {
 		return nil, false
 	}
-	if self.networkBlocked {
-		if self.settings.BlockedTimeout <= 0 || self.now().Before(self.networkBlockedUntil) {
-			self.stats.PlainCount += 1
+	if egressState := store.egressStates[self.key]; egressState != nil && egressState.blocked {
+		if store.settings.BlockedTimeout <= 0 || store.now().Before(egressState.blockedUntil) {
+			store.stats.PlainCount += 1
 			return nil, false
 		}
 		// the judgment lapsed: ECH is tried here again
-		self.networkBlocked = false
-		self.networkFailureCount = 0
+		delete(store.egressStates, self.key)
 	}
 	return &echDialPlan{
-		configList: self.state.ConfigList,
-		generation: self.networkGeneration,
+		configList: store.state.ConfigList,
+		generation: store.networkGeneration,
+		egress:     self,
 	}, true
 }
 
-// An accepted handshake over tcp: ECH works on the plan's network.
+// An accepted handshake over tcp: ECH works on the plan's egress and network.
 func (self *EchConfigStore) noteAccepted(plan *echDialPlan) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	self.stats.AcceptedCount += 1
 	if plan.generation == self.networkGeneration {
-		self.networkFailureCount = 0
+		if egressState := self.egressStates[plan.egress.key]; egressState != nil && !egressState.blocked {
+			delete(self.egressStates, plan.egress.key)
+		}
 	}
 }
 
-// An accepted handshake over quic, which counts nothing about the network.
+// An accepted handshake over quic, which counts nothing about the egress.
 func (self *EchConfigStore) noteQuicAccepted() {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
@@ -391,21 +441,46 @@ func (self *EchConfigStore) noteFailure(plan *echDialPlan) {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
 		self.stats.FailureCount += 1
-		if plan.generation != self.networkGeneration || self.networkBlocked {
+		if plan.generation != self.networkGeneration {
 			return
 		}
-		self.networkFailureCount += 1
-		if 0 < self.settings.BlockedFailureCount && self.settings.BlockedFailureCount <= self.networkFailureCount {
-			self.networkBlocked = true
-			self.networkBlockedUntil = self.now().Add(self.settings.BlockedTimeout)
-			self.networkFailureCount = 0
+		egressState := self.egressStates[plan.egress.key]
+		if egressState == nil {
+			self.makeEgressRoomWithLock()
+			egressState = &echEgressState{}
+			self.egressStates[plan.egress.key] = egressState
+		}
+		if egressState.blocked {
+			return
+		}
+		egressState.failureCount += 1
+		if 0 < self.settings.BlockedFailureCount && self.settings.BlockedFailureCount <= egressState.failureCount {
+			egressState.blocked = true
+			egressState.blockedUntil = self.now().Add(self.settings.BlockedTimeout)
+			egressState.failureCount = 0
 			self.stats.BlockedCount += 1
 			blocked = true
 		}
 	}()
 	if blocked {
-		self.log.Infof("[ech]ech counts as blocked on this network after %d failed handshakes: dialing without ech for %s or until the network changes\n", self.settings.BlockedFailureCount, self.settings.BlockedTimeout)
+		self.log.Infof("[ech]ech counts as blocked on this network after %d failed handshakes: dialing without ech for %s or until the network changes (%s)\n", self.settings.BlockedFailureCount, self.settings.BlockedTimeout, plan.egress.label)
 	}
+}
+
+// Drops one egress's entry when the map is full: one that is not blocked if
+// there is one, since losing a count costs less than losing a judgment.
+func (self *EchConfigStore) makeEgressRoomWithLock() {
+	if len(self.egressStates) < echEgressMaxCount {
+		return
+	}
+	dropKey := ""
+	for key, egressState := range self.egressStates {
+		dropKey = key
+		if !egressState.blocked {
+			break
+		}
+	}
+	delete(self.egressStates, dropKey)
 }
 
 // One tls dial whose handshake offers echConfigList, or none when it is nil.
@@ -414,9 +489,9 @@ func (self *EchConfigStore) noteFailure(plan *echDialPlan) {
 type echTlsDialFunction func(ctx context.Context, echConfigList []byte, handshakeStarted *atomic.Bool) (net.Conn, error)
 
 // Runs one tls dial of serverName through dial, with ECH where the store
-// plans it, in the dial order of the file header. A nil store dials as
-// before.
-func (self *EchConfigStore) dialTls(ctx context.Context, serverName string, dial echTlsDialFunction) (net.Conn, error) {
+// plans it on this egress, in the dial order of the file header. A nil egress
+// dials as before.
+func (self *EchEgress) dialTls(ctx context.Context, serverName string, dial echTlsDialFunction) (net.Conn, error) {
 	plan, ok := self.plan(serverName)
 	if !ok {
 		return dial(ctx, nil, nil)
@@ -427,27 +502,27 @@ func (self *EchConfigStore) dialTls(ctx context.Context, serverName string, dial
 		var handshakeStarted atomic.Bool
 		conn, err := dial(ctx, configList, &handshakeStarted)
 		if err == nil {
-			self.noteAccepted(plan)
+			self.store.noteAccepted(plan)
 			return conn, nil
 		}
 		var rejection *tls.ECHRejectionError
 		if errors.As(err, &rejection) {
 			if len(rejection.RetryConfigList) == 0 {
-				self.noteNoEch()
+				self.store.noteNoEch()
 				return dial(ctx, nil, nil)
 			}
 			if !retried {
-				if retryConfigList, ok := self.noteRetry(rejection.RetryConfigList); ok {
+				if retryConfigList, ok := self.store.noteRetry(rejection.RetryConfigList); ok {
 					configList = retryConfigList
 					retried = true
 					continue
 				}
 			}
-			self.noteRejected()
+			self.store.noteRejected()
 			return nil, err
 		}
 		if handshakeStarted.Load() && ctx.Err() == nil {
-			self.noteFailure(plan)
+			self.store.noteFailure(plan)
 		}
 		return nil, err
 	}
@@ -479,13 +554,13 @@ func echClientHandshake(ctx context.Context, conn net.Conn, config *tls.Config, 
 var errEchNotAccepted = errors.New("ech: the handshake completed without ech")
 
 // The tls config of one quic dial to config.ServerName: config itself when
-// the store plans no ECH dial, or a clone that offers the config list. The
+// the egress plans no ECH dial, or a clone that offers the config list. The
 // returned function takes the dial's outcome, nil for an established
 // connection, and keeps what it says about the edge's keys: the retry
 // configs of a rejection, which the next dial offers, or the edge's word
-// that it has no ECH. A nil store returns config and a function that does
+// that it has no ECH. A nil egress returns config and a function that does
 // nothing.
-func (self *EchConfigStore) quicTlsConfig(config *tls.Config) (*tls.Config, func(error)) {
+func (self *EchEgress) quicTlsConfig(config *tls.Config) (*tls.Config, func(error)) {
 	if config == nil {
 		return config, func(error) {}
 	}
@@ -500,7 +575,7 @@ func (self *EchConfigStore) quicTlsConfig(config *tls.Config) (*tls.Config, func
 	}
 	return echConfig, func(err error) {
 		if err == nil {
-			self.noteQuicAccepted()
+			self.store.noteQuicAccepted()
 			return
 		}
 		var rejection *tls.ECHRejectionError
@@ -509,11 +584,11 @@ func (self *EchConfigStore) quicTlsConfig(config *tls.Config) (*tls.Config, func
 			return
 		}
 		if len(rejection.RetryConfigList) == 0 {
-			self.noteNoEch()
+			self.store.noteNoEch()
 			return
 		}
-		if _, ok := self.noteRetry(rejection.RetryConfigList); !ok {
-			self.noteRejected()
+		if _, ok := self.store.noteRetry(rejection.RetryConfigList); !ok {
+			self.store.noteRejected()
 		}
 	}
 }
@@ -522,6 +597,12 @@ func (self *EchConfigStore) quicTlsConfig(config *tls.Config) (*tls.Config, func
 // without one.
 func (self *ClientStrategy) EchConfigStore() *EchConfigStore {
 	return self.settings.EchConfigStore
+}
+
+// The strategy's egress of its ECH store: its proxy, or the direct path. Nil
+// without a store.
+func (self *ClientStrategy) echEgress() *EchEgress {
+	return self.settings.EchConfigStore.Egress(self.settings.ProxySettings)
 }
 
 // Keeps the config list one attempt's response carries, as the store takes

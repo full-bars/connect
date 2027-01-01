@@ -114,6 +114,7 @@ func newResilientEchDialTlsContext(
 	tlsHandshaker := newClientTlsHandshaker(connectSettings.TlsClientHelloFingerprint, baseTlsConfig)
 	tlsHandshaker.keyExchangePolicy = connectSettings.KeyExchangePolicy
 	tlsHandshaker.fragmented = true
+	echEgress := echConfigStore.Egress(connectSettings.ProxySettings)
 	return func(
 		ctx context.Context,
 		network string,
@@ -191,7 +192,7 @@ func newResilientEchDialTlsContext(
 					ctx, connectSettings, "tcp", addr, connectSettings.DialContext, handshake)
 			})
 		}
-		conn, err := echConfigStore.dialTls(ctx, host, dial)
+		conn, err := echEgress.dialTls(ctx, host, dial)
 		if err != nil {
 			return nil, err
 		}

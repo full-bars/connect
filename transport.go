@@ -4552,11 +4552,11 @@ func (self *PlatformTransport) runH3(
 			// the platform name travels encrypted while the strategy's ECH
 			// store plans it (net_ech.go); the dial's outcome keeps the edge's
 			// retry configs
-			var echConfigStore *EchConfigStore
+			var echEgress *EchEgress
 			if self.clientStrategy != nil {
-				echConfigStore = self.clientStrategy.EchConfigStore()
+				echEgress = self.clientStrategy.echEgress()
 			}
-			tlsConfig, observeEch := echConfigStore.quicTlsConfig(tlsConfig)
+			tlsConfig, observeEch := echEgress.quicTlsConfig(tlsConfig)
 
 			// the candidate addresses in dial order, and how each socket is
 			// wrapped for the mode. A pending family requires a confirmed

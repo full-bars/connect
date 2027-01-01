@@ -764,7 +764,7 @@ func newNormalDialTlsContext(
 	tlsHandshaker := newClientTlsHandshaker(settings.TlsClientHelloFingerprint, tlsConfig)
 	tlsHandshaker.keyExchangePolicy = settings.KeyExchangePolicy
 	// an edge name is dialed with ECH while the store plans it (net_ech.go)
-	echConfigStore := settings.EchConfigStore
+	echEgress := settings.EchConfigStore.Egress(settings.ProxySettings)
 	// Every dial takes the explicit path below, including the mobile shape
 	// (no proxy, no injected dial context) that used to shortcut to a raw
 	// tls.Dialer here. That shortcut bypassed ConnectSettings.DialContext, so
@@ -838,7 +838,7 @@ func newNormalDialTlsContext(
 			// an unsplittable address fails in the handshake, as before
 			serverName, _, _ = net.SplitHostPort(addr)
 		}
-		conn, err := echConfigStore.dialTls(ctx, serverName, dial)
+		conn, err := echEgress.dialTls(ctx, serverName, dial)
 		if err != nil {
 			return nil, err
 		}
