@@ -378,3 +378,23 @@ func TestDialPreferenceIsAskedOnceAboveTheResolver(t *testing.T) {
 		t.Fatalf("dials = %v, want the preferred address and then the name, once each", got)
 	}
 }
+
+// An empty host from ":443" has nothing to resolve and is not asked of the
+// preference.
+func TestDialPreferenceIgnoresEmptyHost(t *testing.T) {
+	seam := newTestFallbackDialSeam()
+	seam.servers[":443"] = newTestPreferenceListener(t)
+	preference := &testDialPreference{addrs: []netip.Addr{testPreferredAddr}}
+	settings := testPreferenceSettings(preference, seam)
+	conn, err := settings.DialContext(context.Background(), "tcp", ":443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if got := preference.asked(); 0 < len(got) {
+		t.Fatalf("asked for %v, want no question of an empty host", got)
+	}
+	if got := seam.dialed(); !slices.Equal(got, []string{":443"}) {
+		t.Fatalf("dials = %v, want the dial address only", got)
+	}
+}
