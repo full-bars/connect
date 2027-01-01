@@ -3110,7 +3110,19 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 		if winner.err != nil || winner.dialer == nil {
 			return nil
 		}
-		return eval(handleCtx, winner.dialer).Selected()
+		// A busy alt slot refused the write before sending anything, so
+		// the one attempt is still unspent: retry within the deadline.
+		for {
+			result := eval(handleCtx, winner.dialer).Selected()
+			if result != nil && altRequestSlotBusy(result.err) {
+				result.releaseAfterUse(handleCtx)
+				if handleCtx.Err() != nil {
+					return nil
+				}
+				continue
+			}
+			return result
+		}
 	}
 
 	// once per request: later passes must not give direct a new share
@@ -3318,6 +3330,7 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 		// the round's start, which its pause before the next round runs from
 		roundPace := NewPacedReconnect(retryTimeout)
 		roundAttempted := false
+		slotBusyRound := false
 
 		self.collapseExtenderDialers()
 
@@ -3405,7 +3418,9 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 			dialDur := time.Since(startDial)
 			if result != nil {
 				retiredSnapshot = retiredSnapshot || result.err == errClientDialerRetired
-				if result.Selected().err == nil || result.terminal || ctx.Value(singlePostAttemptKey{}) == true {
+				selectedErr := result.Selected().err
+				if selectedErr == nil || result.terminal ||
+					(ctx.Value(singlePostAttemptKey{}) == true && !altRequestSlotBusy(selectedErr)) {
 					attemptCancel()
 					// Always logged: which transport carried the dial is the
 					// one line an operator reads to see the dialer working.
@@ -3423,6 +3438,9 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 						self.log.Infof("🌐 [net][s]select: %s = %s dur=%dms\n", result.dialer.String(), result.err, dialDur.Milliseconds())
 					}
 				}
+				if altRequestSlotBusy(selectedErr) {
+					slotBusyRound = true
+				}
 				result.releaseAfterUse(attemptCtx)
 			}
 			attemptErr := attemptCtx.Err()
@@ -3432,6 +3450,12 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 				// failure, not cancellation of the caller's request.
 				dialer.Update(handleCtx, attemptErr)
 			}
+		}
+
+		if slotBusyRound && ctx.Value(singlePostAttemptKey{}) == true {
+			// The round wrote nothing: only busy slot refusals. Retry the
+			// routes within the request's own deadline without a hello.
+			continue
 		}
 
 		if !retirementRefreshed && retiredSnapshot && self.canRefreshRetiredSnapshot(dialerGeneration, false) {
