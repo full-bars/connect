@@ -45,9 +45,11 @@ type extenderCarrierPort struct {
 }
 
 // Binds one tcp carrier port and adds the listener to what Close interrupts.
-func (self *ExtenderServer) bindTcpCarrier(port int) (net.Listener, *extenderOwnedListener, error) {
+func (self *ExtenderServer) bindTcpCarrier(port int, quiet bool) (net.Listener, *extenderOwnedListener, error) {
 	carrier := connect.ExtenderCarrierTcp
-	log.Printf("🌉 [extender] bind attempt transport=tcp port=%d carrier=%s", port, carrier)
+	if !quiet {
+		log.Printf("🌉 [extender] bind attempt transport=tcp port=%d carrier=%s", port, carrier)
+	}
 	listener, err := self.listenTcp(fmt.Sprintf(":%d", port))
 	if err != nil {
 		// Ownership transfers for every non-nil callback result, even when
@@ -55,12 +57,16 @@ func (self *ExtenderServer) bindTcpCarrier(port int) (net.Listener, *extenderOwn
 		if listener != nil {
 			listener.Close()
 		}
-		self.logBindFailed(carrier, "tcp", port, err)
+		if !quiet {
+			self.logBindFailed(carrier, "tcp", port, err)
+		}
 		return nil, nil, err
 	}
 	if listener == nil {
 		err := fmt.Errorf("extender listener factory returned nil")
-		self.logBindFailed(carrier, "tcp", port, err)
+		if !quiet {
+			self.logBindFailed(carrier, "tcp", port, err)
+		}
 		return nil, nil, err
 	}
 	ownedListener, ok := self.addListener(listener)
@@ -75,9 +81,12 @@ func (self *ExtenderServer) bindTcpCarrier(port int) (net.Listener, *extenderOwn
 func (self *ExtenderServer) bindUdpCarrier(
 	port int,
 	connectMode connect.ExtenderConnectMode,
+	quiet bool,
 ) (net.PacketConn, *extenderOwnedCloser, error) {
 	carrier := connect.ExtenderCarrierForConnectMode(connectMode)
-	log.Printf("🌉 [extender] bind attempt transport=udp port=%d carrier=%s", port, carrier)
+	if !quiet {
+		log.Printf("🌉 [extender] bind attempt transport=udp port=%d carrier=%s", port, carrier)
+	}
 	listenPacket := net.ListenPacket
 	if self.settings.ListenPacket != nil {
 		listenPacket = self.settings.ListenPacket
@@ -87,12 +96,16 @@ func (self *ExtenderServer) bindUdpCarrier(
 		if packetConn != nil {
 			packetConn.Close()
 		}
-		self.logBindFailed(carrier, "udp", port, err)
+		if !quiet {
+			self.logBindFailed(carrier, "udp", port, err)
+		}
 		return nil, nil, err
 	}
 	if packetConn == nil {
 		err := fmt.Errorf("extender packet listener factory returned nil")
-		self.logBindFailed(carrier, "udp", port, err)
+		if !quiet {
+			self.logBindFailed(carrier, "udp", port, err)
+		}
 		return nil, nil, err
 	}
 	ownedCloser, ok := self.addCloser(func() { packetConn.Close() })
@@ -110,17 +123,20 @@ func (self *ExtenderServer) logBindFailed(carrier, transport string, port int, e
 }
 
 // Serves one tcp carrier port for the life of the server, from the listener
-// ListenAndServe bound.
+// ListenAndServe bound, or from its first retry when that bind failed with
+// `startErr`.
 func (self *ExtenderServer) superviseTcpCarrier(
 	port int,
 	listener net.Listener,
 	ownedListener *extenderOwnedListener,
+	startErr error,
 ) {
 	carrierPort := &extenderCarrierPort{
 		carrier: connect.ExtenderCarrierTcp,
 		port:    port,
-		serving: true,
+		serving: startErr == nil,
 	}
+	neverBound := startErr != nil
 	serveOn := func(listener net.Listener, ownedListener *extenderOwnedListener) func() error {
 		return func() error {
 			defer func() {
@@ -130,28 +146,36 @@ func (self *ExtenderServer) superviseTcpCarrier(
 			return self.serveTcpCarrier(carrierPort, listener)
 		}
 	}
-	self.superviseCarrier(carrierPort, serveOn(listener, ownedListener), func() (func() error, error) {
-		listener, ownedListener, err := self.bindTcpCarrier(port)
+	var serve func() error
+	if startErr == nil {
+		serve = serveOn(listener, ownedListener)
+	}
+	self.superviseCarrier(carrierPort, serve, startErr, func() (func() error, error) {
+		listener, ownedListener, err := self.bindTcpCarrier(port, neverBound)
 		if err != nil {
 			return nil, err
 		}
+		neverBound = false
 		return serveOn(listener, ownedListener), nil
 	})
 }
 
 // Serves one udp carrier port for the life of the server, from the endpoint
-// ListenAndServe bound.
+// ListenAndServe bound, or from its first retry when that bind failed with
+// `startErr`.
 func (self *ExtenderServer) superviseUdpCarrier(
 	port int,
 	connectMode connect.ExtenderConnectMode,
 	packetConn net.PacketConn,
 	ownedCloser *extenderOwnedCloser,
+	startErr error,
 ) {
 	carrierPort := &extenderCarrierPort{
 		carrier: connect.ExtenderCarrierForConnectMode(connectMode),
 		port:    port,
-		serving: true,
+		serving: startErr == nil,
 	}
+	neverBound := startErr != nil
 	serveOn := func(packetConn net.PacketConn, ownedCloser *extenderOwnedCloser) func() error {
 		return func() error {
 			defer func() {
@@ -161,11 +185,16 @@ func (self *ExtenderServer) superviseUdpCarrier(
 			return self.serveQuicCarrier(port, connectMode, packetConn)
 		}
 	}
-	self.superviseCarrier(carrierPort, serveOn(packetConn, ownedCloser), func() (func() error, error) {
-		packetConn, ownedCloser, err := self.bindUdpCarrier(port, connectMode)
+	var serve func() error
+	if startErr == nil {
+		serve = serveOn(packetConn, ownedCloser)
+	}
+	self.superviseCarrier(carrierPort, serve, startErr, func() (func() error, error) {
+		packetConn, ownedCloser, err := self.bindUdpCarrier(port, connectMode, neverBound)
 		if err != nil {
 			return nil, err
 		}
+		neverBound = false
 		return serveOn(packetConn, ownedCloser), nil
 	})
 }
@@ -173,9 +202,12 @@ func (self *ExtenderServer) superviseUdpCarrier(
 // Runs `serve`, and each time it ends under a live server reports the port lost,
 // binds it again through `rebind` on a backoff with jitter, and reports it back.
 // `serve` releases its socket when it returns, so the port is free to bind again.
+// A nil `serve` is a port that did not bind at start: it goes straight to the
+// retries, and `startErr`, already reported, is not reported again.
 func (self *ExtenderServer) superviseCarrier(
 	carrierPort *extenderCarrierPort,
 	serve func() error,
+	startErr error,
 	rebind func() (func() error, error),
 ) {
 	settings := self.settings
@@ -184,29 +216,36 @@ func (self *ExtenderServer) superviseCarrier(
 	stableTimeout := positiveDurationOr(settings.CarrierRebuildStableTimeout, 5*time.Minute)
 	backoff := minBackoff
 
+	bindError := ""
+	if startErr != nil {
+		bindError = startErr.Error()
+	}
+
 	for {
-		serveTime := time.Now()
-		err := runCarrierStep(serve)
-		if self.ctx.Err() != nil {
-			return
-		}
-		if err == nil {
-			err = extenderFixedError("the carrier stopped serving")
-		}
-		// the error can name a client address, so only its class leaves here
-		err = extenderErrorClass(err)
-		connect.DefaultLogger().Errorf(
-			"🌉 [extender] the %s carrier on port %d ended and will be rebuilt: %s\n",
-			carrierPort.carrier,
-			carrierPort.port,
-			err,
-		)
-		self.carrierPortLost(carrierPort, err)
-		if stableTimeout <= time.Since(serveTime) {
-			backoff = minBackoff
+		if serve != nil {
+			serveTime := time.Now()
+			err := runCarrierStep(serve)
+			if self.ctx.Err() != nil {
+				return
+			}
+			if err == nil {
+				err = extenderFixedError("the carrier stopped serving")
+			}
+			// the error can name a client address, so only its class leaves here
+			err = extenderErrorClass(err)
+			connect.DefaultLogger().Errorf(
+				"🌉 [extender] the %s carrier on port %d ended and will be rebuilt: %s\n",
+				carrierPort.carrier,
+				carrierPort.port,
+				err,
+			)
+			self.carrierPortLost(carrierPort, err)
+			if stableTimeout <= time.Since(serveTime) {
+				backoff = minBackoff
+			}
+			bindError = ""
 		}
 
-		bindError := ""
 		for {
 			select {
 			case <-self.ctx.Done():
@@ -475,7 +514,7 @@ func (self *ExtenderServer) carrierPortBindFailed(carrierPort *extenderCarrierPo
 			self.carrierListenErrs[carrierPort.carrier] = err
 		}
 	}()
-	if carrierPort.carrier == connect.ExtenderCarrierDns {
+	if carrierPort.carrier != connect.ExtenderCarrierTcp {
 		self.setUdpPortListenError(carrierPort.port, err)
 	}
 	self.notifyListenError(carrierPort, err)
@@ -497,7 +536,7 @@ func (self *ExtenderServer) carrierPortServing(carrierPort *extenderCarrierPort)
 		return true
 	}()
 	if changed {
-		if carrierPort.carrier == connect.ExtenderCarrierDns {
+		if carrierPort.carrier != connect.ExtenderCarrierTcp {
 			self.setUdpPortListenError(carrierPort.port, nil)
 		}
 		self.notifyCarriersChange()

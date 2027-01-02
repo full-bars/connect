@@ -1187,9 +1187,10 @@ func (self *ExtenderServer) startConnectionWithCarrier(connection net.Conn, carr
 // ListenAndServe owns every accepted listener and connection until shutdown.
 //
 // Each carrier is bound independently (G2): a bind that fails is reported
-// through ListenErrorHandler, disables that carrier, and leaves the others
-// serving, because an extender that cannot take udp 443 is still a working
-// extender on tcp 443. Only a failure of every carrier is an error. A
+// through ListenErrorHandler, leaves that port out until a retry binds it, and
+// leaves the others serving, because an extender that cannot take udp 443 is
+// still a working extender on tcp 443. Only a failure of every carrier is an
+// error, and then nothing is retried. A
 // configuration mistake -- two udp carriers on one port -- is not a bind
 // failure and is reported before anything is bound.
 //
@@ -1198,9 +1199,9 @@ func (self *ExtenderServer) startConnectionWithCarrier(connection net.Conn, carr
 // being assembled. A Close that lands while a carrier is binding ends the call
 // with no error, as a Close after the carriers are up does.
 //
-// Once serving, the call ends only with Close or the context: each carrier that
-// bound is supervised on its own, so a failure of one is logged and retried and
-// never touches the others (extender_carrier.go).
+// Once serving, the call ends only with Close or the context: each port is
+// supervised on its own, so a failure of one is logged and retried and never
+// touches the others (extender_carrier.go).
 func (self *ExtenderServer) ListenAndServe() error {
 	if !self.beginWorker() {
 		// shutdown started before serving, which is not a bind failure
@@ -1251,6 +1252,8 @@ func (self *ExtenderServer) ListenAndServe() error {
 	boundListeners := []*boundListener{}
 	boundPacketConns := []*boundPacketConn{}
 	bindErrs := []error{}
+	// the supervision of each port that did not bind, which retries it
+	retries := []func(){}
 	defer func() {
 		for _, bound := range boundListeners {
 			bound.listener.Close()
@@ -1267,7 +1270,7 @@ func (self *ExtenderServer) ListenAndServe() error {
 			continue
 		}
 
-		listener, ownedListener, err := self.bindTcpCarrier(port)
+		listener, ownedListener, err := self.bindTcpCarrier(port, false)
 		if errors.Is(err, errExtenderServerClosing) {
 			// shutdown started while binding, which is not a bind failure
 			return nil
@@ -1275,6 +1278,7 @@ func (self *ExtenderServer) ListenAndServe() error {
 		if err != nil {
 			self.reportListenError(connect.ExtenderCarrierTcp, err)
 			bindErrs = append(bindErrs, err)
+			retries = append(retries, func() { self.superviseTcpCarrier(port, nil, nil, err) })
 			continue
 		}
 		boundListeners = append(boundListeners, &boundListener{
@@ -1298,7 +1302,7 @@ func (self *ExtenderServer) ListenAndServe() error {
 		}
 		carrier := connect.ExtenderCarrierForConnectMode(connectMode)
 
-		packetConn, ownedCloser, err := self.bindUdpCarrier(port, connectMode)
+		packetConn, ownedCloser, err := self.bindUdpCarrier(port, connectMode, false)
 		if errors.Is(err, errExtenderServerClosing) {
 			// shutdown started while binding, which is not a bind failure
 			return nil
@@ -1307,6 +1311,7 @@ func (self *ExtenderServer) ListenAndServe() error {
 			self.reportListenError(carrier, err)
 			self.setUdpPortListenError(port, err)
 			bindErrs = append(bindErrs, err)
+			retries = append(retries, func() { self.superviseUdpCarrier(port, connectMode, nil, nil, err) })
 			continue
 		}
 		self.setUdpPortListenError(port, nil)
@@ -1357,7 +1362,7 @@ func (self *ExtenderServer) ListenAndServe() error {
 		// with nothing looking after it, and is for the owner to replace
 		go connect.HandleError(func() {
 			defer self.endWorker()
-			self.superviseTcpCarrier(bound.port, bound.listener, bound.ownedListener)
+			self.superviseTcpCarrier(bound.port, bound.listener, bound.ownedListener, nil)
 		}, self.cancel)
 	}
 
@@ -1368,7 +1373,17 @@ func (self *ExtenderServer) ListenAndServe() error {
 		}
 		go connect.HandleError(func() {
 			defer self.endWorker()
-			self.superviseUdpCarrier(bound.port, bound.connectMode, bound.packetConn, bound.ownedCloser)
+			self.superviseUdpCarrier(bound.port, bound.connectMode, bound.packetConn, bound.ownedCloser, nil)
+		}, self.cancel)
+	}
+
+	for _, retry := range retries {
+		if !self.beginWorker() {
+			return nil
+		}
+		go connect.HandleError(func() {
+			defer self.endWorker()
+			retry()
 		}, self.cancel)
 	}
 
