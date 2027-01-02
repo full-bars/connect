@@ -6274,7 +6274,10 @@ func (self *TcpSequence) Run() {
 	if self.connectedRace != nil && !synthetic && socket != nil && self.ctx.Err() == nil {
 		self.connectedRace.connected.Store(true)
 	}
-	defer socket.Close()
+	var closeOnce sync.Once
+	closeSocket := func() { closeOnce.Do(func() { socket.Close() }) }
+	defer closeSocket()
+	var uploadFailed atomic.Bool
 	egressDial.afterConnect(socket)
 	if tcpConn, ok := socket.(*net.TCPConn); ok {
 		// the default dialer ran the buffer control hook before connecting;
@@ -6491,11 +6494,14 @@ func (self *TcpSequence) Run() {
 				writePayload.memory.release()
 			}
 		}()
-		// Only a half-closed upstream leaves the flow running; every other end
-		// of the writer ends it.
+		// A failed write closes the socket to wake the reader. Let the reader
+		// finish retaining any bytes in hand and own the final reset.
 		halfClosed := false
 		defer func() {
-			if halfClosed {
+			if uploadFailed.Load() {
+				closeSocket()
+				closeDirection()
+			} else if halfClosed {
 				closeDirection()
 			} else {
 				self.cancel()
@@ -6575,7 +6581,7 @@ func (self *TcpSequence) Run() {
 			clear(batch)
 			clear(bufferStorage)
 			if err != nil {
-				// timeout or socket error
+				uploadFailed.Store(true)
 				return
 			}
 			if closed {
@@ -6697,6 +6703,7 @@ func (self *TcpSequence) Run() {
 
 			readStart, err := readDeadline.begin()
 			if err != nil {
+				awaitSourceAfterError()
 				return
 			}
 
@@ -6810,9 +6817,17 @@ func (self *TcpSequence) Run() {
 			}
 
 			if err != nil {
-				if err == io.EOF {
-					// closed (FIN)
-					// propagate the FIN and close the sequence
+				if err == io.EOF && !uploadFailed.Load() {
+					// Hold the first FIN behind outstanding data, just as
+					// recovery does. The reader is the only producer.
+					self.mutex.Lock()
+					for self.ctx.Err() == nil && self.returnByteCount != 0 {
+						receiveAckCond.Wait()
+					}
+					self.mutex.Unlock()
+					if self.ctx.Err() != nil || uploadFailed.Load() {
+						return
+					}
 					self.log.V(2).Infof("[final]FIN\n")
 					var finPacket []byte
 					var finErr error
@@ -7249,6 +7264,11 @@ func (self *TcpSequence) Run() {
 				nextSeq = self.sendSeq
 			}()
 
+			if uploadFailed.Load() {
+				// Keep taking return ACKs without promising further upload delivery.
+				returnSendItem(sendItem)
+				return true
+			}
 			if sendItem.tcp.syn {
 				// Until the source ACKs the synthesized handshake, an identical
 				// SYN means its SYN-ACK was lost and must be retransmitted. Once

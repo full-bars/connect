@@ -224,6 +224,11 @@ func TestProviderTcpSourceHalfCloseDeliversTheResponse(t *testing.T) {
 
 		f.upstream.(*halfClosePipeConn).CloseWrite()
 		synctest.Wait()
+		if got := f.base.takeControls(); len(got) != 0 {
+			t.Fatalf("before response ACK: %+v", got)
+		}
+		f.send(tcpFlagAck, finSeq+1, nil)
+		synctest.Wait()
 		controls = f.base.takeControls()
 		if len(controls) != 1 || !controls[0].fin || !controls[0].ack || controls[0].rst || controls[0].payloadByteCount != 0 {
 			t.Fatalf("the upstream's EOF reached the source as %+v, want its FIN", controls)
@@ -259,6 +264,12 @@ func TestProviderTcpUpstreamCloseWaitsForTheSourceFin(t *testing.T) {
 		f.upstream.(*halfClosePipeConn).CloseWrite()
 		synctest.Wait()
 		controls := f.base.takeControls()
+		if len(controls) != 1 || controls[0].payloadByteCount != len(response) || controls[0].fin {
+			t.Fatalf("before response ACK: %+v", controls)
+		}
+		f.send(tcpFlagAck, finSeq, nil)
+		synctest.Wait()
+		controls = append(controls, f.base.takeControls()...)
 		if len(controls) != 2 || controls[0].payloadByteCount != len(response) || controls[0].fin ||
 			!controls[1].fin || controls[1].payloadByteCount != 0 {
 			t.Fatalf("the response and the upstream's FIN reached the source as %+v", controls)

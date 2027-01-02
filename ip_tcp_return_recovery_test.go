@@ -95,6 +95,9 @@ func checkTcpReturnHole(t *testing.T, initial uint32, dropOffset int, payloadSiz
 			}
 			ack()
 		}
+		if tcp.fin && tcp.seq != next {
+			t.Error("FIN ahead of missing data")
+		}
 		if tcp.fin && tcp.seq == next {
 			finReceived = true
 			next++
@@ -119,6 +122,17 @@ func checkTcpReturnHole(t *testing.T, initial uint32, dropOffset int, payloadSiz
 		t.Fatal(err)
 	}
 	synctest.Wait()
+	if _, ok := dialed.(tcpReturnWriteFailure); ok {
+		upload := MessagePoolGet(41)
+		clear(upload)
+		upload[0] = 0x45
+		upload[40] = 1
+		if sent, err := sequence.send(&TcpSendItem{ipPacket: upload, tcp: parsedTcp{seq: base, ack: true, ackNumber: next, windowSize: math.MaxUint16, payload: upload[40:]}}, -1); !sent {
+			MessagePoolReturn(upload)
+			t.Fatalf("upload admission: %v", err)
+		}
+		synctest.Wait()
+	}
 	if closeOrigin {
 		origin.Close()
 		synctest.Wait()
@@ -337,4 +351,15 @@ func TestTcpReturnCacheSkipsAlreadyAcknowledgedReadAhead(t *testing.T) {
 	if budget.UsedByteCount() != 0 || len(sequence.returnChunks) != 0 {
 		t.Fatal("read-ahead ACK left a chunk behind the recovery cursor")
 	}
+}
+
+type tcpReturnWriteFailure struct{ net.Conn }
+
+func (tcpReturnWriteFailure) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestTcpReturnKeepsRecoveryAfterUploadFailure(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		checkTcpReturnHole(t, 100, 4, 8, 2100*time.Millisecond, false, 4, func(c net.Conn) net.Conn { return tcpReturnWriteFailure{c} })
+	})
 }
