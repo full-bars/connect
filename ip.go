@@ -6657,6 +6657,33 @@ func (self *TcpSequence) Run() {
 			readPackets.close()
 		}()
 
+		// An origin that fails ends the download like one that closes: a return
+		// the source lost is replayed only while the flow lives. The reset goes
+		// at once, and again from the deferred close once the source has every
+		// byte, because it ignores one that arrives past a hole.
+		awaitSourceAfterError := func() {
+			var packet []byte
+			var err error
+			func() {
+				self.mutex.Lock()
+				defer self.mutex.Unlock()
+				if self.ctx.Err() == nil && self.returnByteCount != 0 {
+					packet, err = self.RstAck()
+				}
+			}()
+			if packet == nil || err != nil {
+				return
+			}
+			if !readPackets.offer(packet) {
+				MessagePoolReturn(packet)
+			}
+			self.mutex.Lock()
+			defer self.mutex.Unlock()
+			for self.ctx.Err() == nil && self.returnByteCount != 0 {
+				receiveAckCond.Wait()
+			}
+		}
+
 		buffer := make([]byte, self.tcpBufferSettings.ReadBufferByteCount)
 		// the reader owns the socket's read deadline
 		readDeadline := newIoDeadline(self.tcpBufferSettings.ReadTimeout, socket.SetReadDeadline)
@@ -6821,13 +6848,11 @@ func (self *TcpSequence) Run() {
 					}
 					self.mutex.Unlock()
 					return
-				} else if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-					if self.log.V(2).Enabled() {
+				} else {
+					if netErr, ok := err.(net.Error); ok && netErr.Timeout() && self.log.V(2).Enabled() {
 						self.log.Infof("[f%d]timeout\n", forwardIter)
 					}
-					return
-				} else {
-					// some other error
+					awaitSourceAfterError()
 					return
 				}
 			}

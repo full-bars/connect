@@ -3,9 +3,12 @@ package connect
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"math"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -16,7 +19,7 @@ import (
 // Transfer has already returned success at this boundary. The synthetic
 // source models a TUN/kernel dropping one inner segment and cumulatively
 // acknowledging only contiguous bytes. Every event runs in virtual time.
-func checkTcpReturnHole(t *testing.T, initial uint32, dropOffset int, payloadSize int, deadline time.Duration, closeOrigin bool, ipVersion int) {
+func checkTcpReturnHole(t *testing.T, initial uint32, dropOffset int, payloadSize int, deadline time.Duration, closeOrigin bool, ipVersion int, wrapOrigin ...func(net.Conn) net.Conn) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	local, origin := net.Pipe()
@@ -29,7 +32,11 @@ func checkTcpReturnHole(t *testing.T, initial uint32, dropOffset int, payloadSiz
 		settings.Mtu += Ipv6HeaderSize - Ipv4HeaderSizeWithoutExtensions
 		sourceIp, destinationIp = net.ParseIP("2001:db8::2"), net.ParseIP("2001:db8:1::2")
 	}
-	settings.DialContextSettings = &DialContextSettings{DialContext: func(context.Context, string, string) (net.Conn, error) { return local, nil }}
+	dialed := local
+	for _, wrap := range wrapOrigin {
+		dialed = wrap(dialed)
+	}
+	settings.DialContextSettings = &DialContextSettings{DialContext: func(context.Context, string, string) (net.Conn, error) { return dialed, nil }}
 	base := initial + 1
 	next := base
 	pending := map[uint32][]byte{}
@@ -37,6 +44,9 @@ func checkTcpReturnHole(t *testing.T, initial uint32, dropOffset int, payloadSiz
 	var callbackMutex sync.Mutex
 	dataPackets := 0
 	dropped, finReceived := false, false
+	// the bytes the source had taken when a reset reached it that it accepts,
+	// one at the next byte it expects (RFC 5961)
+	resetAt := -1
 	var sequence *TcpSequence
 	ack := func() {
 		packet := MessagePoolGet(40)
@@ -61,6 +71,9 @@ func checkTcpReturnHole(t *testing.T, initial uint32, dropOffset int, payloadSiz
 		if tcp.syn {
 			ack()
 			return
+		}
+		if tcp.rst && tcp.seq == next && resetAt < 0 {
+			resetAt = len(received)
 		}
 		if len(tcp.payload) != 0 {
 			dataPackets++
@@ -121,9 +134,34 @@ func checkTcpReturnHole(t *testing.T, initial uint32, dropOffset int, payloadSiz
 	if dropOffset < 0 && dataPackets != (payloadSize+3)/4 {
 		t.Fatalf("healthy flow emitted %d packets for %d bytes", dataPackets, payloadSize)
 	}
-	if closeOrigin && !finReceived {
+	if closeOrigin && len(wrapOrigin) == 0 && !finReceived {
 		t.Fatal("origin EOF discarded data or FIN recovery")
 	}
+	if 0 < len(wrapOrigin) && resetAt != len(want) {
+		t.Fatalf("the reset came after %d of %d bytes", resetAt, len(want))
+	}
+}
+
+// An origin whose end is a read error instead of EOF.
+type tcpReturnResetOrigin struct{ net.Conn }
+
+func (self tcpReturnResetOrigin) Read(b []byte) (int, error) {
+	n, err := self.Conn.Read(b)
+	if err == io.EOF {
+		err = errors.New("connection reset by peer")
+	}
+	return n, err
+}
+
+// The origin resets its connection while the source still misses a segment.
+// The segment is replayed, and the source is reset once it has every byte.
+func TestTcpReturnKeepsRecoveryAfterOriginReset(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		checkTcpReturnHole(t, 100, 4, 8, 2100*time.Millisecond, true, 4, func(conn net.Conn) net.Conn {
+			return tcpReturnResetOrigin{conn}
+		})
+	})
 }
 
 func TestTcpReturnRecoversLostMiddleAfterTransferDelivery(t *testing.T) {
@@ -144,6 +182,46 @@ func TestTcpReturnRecoveryCrossesSequenceWrap(t *testing.T) {
 func TestTcpReturnKeepsRecoveryAfterOriginEof(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) { checkTcpReturnHole(t, 100, 4, 8, 2100*time.Millisecond, true, 4) })
+}
+
+// A source that has not yet acknowledged the data still gets the reset at once,
+// so that a flow canceled while it waits has reset its source already.
+func TestTcpReturnOriginResetIsSentBeforeTheAcks(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		local, origin := net.Pipe()
+		settings := DefaultTcpBufferSettingsWithBufferSize(16)
+		settings.Log = NewNoopLogger()
+		settings.DialContextSettings = &DialContextSettings{DialContext: func(context.Context, string, string) (net.Conn, error) {
+			return tcpReturnResetOrigin{local}, nil
+		}}
+		var resets atomic.Int32
+		sequence := NewTcpSequence(ctx, func(_ TransferPath, _ protocol.ProvideMode, _ *IpPath, packet []byte) {
+			if packet[int(packet[0]&0x0f)*4+13]&tcpFlagRst != 0 {
+				resets.Add(1)
+			}
+		}, SourceId(NewId()), protocol.ProvideMode_Network, 4,
+			net.IPv4(192, 0, 2, 2).To4(), 41000, net.IPv4(198, 51, 100, 2).To4(), 443, 100, settings)
+		done := make(chan struct{})
+		go func() { defer close(done); sequence.Run() }()
+		defer func() { cancel(); origin.Close(); <-done }()
+		packet := MessagePoolGet(40)
+		if accepted, err := sequence.send(&TcpSendItem{ipPacket: packet, tcp: parsedTcp{syn: true, seq: 100, windowSize: math.MaxUint16}}, -1); !accepted {
+			MessagePoolReturn(packet)
+			t.Fatalf("SYN admission: %v", err)
+		}
+		synctest.Wait()
+		if _, err := origin.Write([]byte("data")); err != nil {
+			t.Fatal(err)
+		}
+		origin.Close()
+		synctest.Wait()
+		if n := resets.Load(); n != 1 {
+			t.Fatalf("%d resets before any acknowledgement, want 1", n)
+		}
+	})
 }
 
 func TestTcpReturnHealthyPathDoesNotReplay(t *testing.T) {
