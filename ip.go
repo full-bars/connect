@@ -6274,10 +6274,7 @@ func (self *TcpSequence) Run() {
 	if self.connectedRace != nil && !synthetic && socket != nil && self.ctx.Err() == nil {
 		self.connectedRace.connected.Store(true)
 	}
-	var closeOnce sync.Once
-	closeSocket := func() { closeOnce.Do(func() { socket.Close() }) }
-	defer closeSocket()
-	var uploadFailed atomic.Bool
+	defer socket.Close()
 	egressDial.afterConnect(socket)
 	if tcpConn, ok := socket.(*net.TCPConn); ok {
 		// the default dialer ran the buffer control hook before connecting;
@@ -6494,14 +6491,11 @@ func (self *TcpSequence) Run() {
 				writePayload.memory.release()
 			}
 		}()
-		// A failed write closes the socket to wake the reader. Let the reader
-		// finish retaining any bytes in hand and own the final reset.
+		// Only a half-closed upstream leaves the flow running; every other end
+		// of the writer ends it.
 		halfClosed := false
 		defer func() {
-			if uploadFailed.Load() {
-				closeSocket()
-				closeDirection()
-			} else if halfClosed {
+			if halfClosed {
 				closeDirection()
 			} else {
 				self.cancel()
@@ -6581,7 +6575,7 @@ func (self *TcpSequence) Run() {
 			clear(batch)
 			clear(bufferStorage)
 			if err != nil {
-				uploadFailed.Store(true)
+				// timeout or socket error
 				return
 			}
 			if closed {
@@ -6663,33 +6657,6 @@ func (self *TcpSequence) Run() {
 			readPackets.close()
 		}()
 
-		// An origin that fails ends the download like one that closes: a return
-		// the source lost is replayed only while the flow lives. The reset goes
-		// at once, and again from the deferred close once the source has every
-		// byte, because it ignores one that arrives past a hole.
-		awaitSourceAfterError := func() {
-			var packet []byte
-			var err error
-			func() {
-				self.mutex.Lock()
-				defer self.mutex.Unlock()
-				if self.ctx.Err() == nil && self.returnByteCount != 0 {
-					packet, err = self.RstAck()
-				}
-			}()
-			if packet == nil || err != nil {
-				return
-			}
-			if !readPackets.offer(packet) {
-				MessagePoolReturn(packet)
-			}
-			self.mutex.Lock()
-			defer self.mutex.Unlock()
-			for self.ctx.Err() == nil && self.returnByteCount != 0 {
-				receiveAckCond.Wait()
-			}
-		}
-
 		buffer := make([]byte, self.tcpBufferSettings.ReadBufferByteCount)
 		// the reader owns the socket's read deadline
 		readDeadline := newIoDeadline(self.tcpBufferSettings.ReadTimeout, socket.SetReadDeadline)
@@ -6703,7 +6670,6 @@ func (self *TcpSequence) Run() {
 
 			readStart, err := readDeadline.begin()
 			if err != nil {
-				awaitSourceAfterError()
 				return
 			}
 
@@ -6817,17 +6783,9 @@ func (self *TcpSequence) Run() {
 			}
 
 			if err != nil {
-				if err == io.EOF && !uploadFailed.Load() {
-					// Hold the first FIN behind outstanding data, just as
-					// recovery does. The reader is the only producer.
-					self.mutex.Lock()
-					for self.ctx.Err() == nil && self.returnByteCount != 0 {
-						receiveAckCond.Wait()
-					}
-					self.mutex.Unlock()
-					if self.ctx.Err() != nil || uploadFailed.Load() {
-						return
-					}
+				if err == io.EOF {
+					// closed (FIN)
+					// propagate the FIN and close the sequence
 					self.log.V(2).Infof("[final]FIN\n")
 					var finPacket []byte
 					var finErr error
@@ -6863,11 +6821,13 @@ func (self *TcpSequence) Run() {
 					}
 					self.mutex.Unlock()
 					return
-				} else {
-					if netErr, ok := err.(net.Error); ok && netErr.Timeout() && self.log.V(2).Enabled() {
+				} else if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+					if self.log.V(2).Enabled() {
 						self.log.Infof("[f%d]timeout\n", forwardIter)
 					}
-					awaitSourceAfterError()
+					return
+				} else {
+					// some other error
 					return
 				}
 			}
@@ -7264,11 +7224,6 @@ func (self *TcpSequence) Run() {
 				nextSeq = self.sendSeq
 			}()
 
-			if uploadFailed.Load() {
-				// Keep taking return ACKs without promising further upload delivery.
-				returnSendItem(sendItem)
-				return true
-			}
 			if sendItem.tcp.syn {
 				// Until the source ACKs the synthesized handshake, an identical
 				// SYN means its SYN-ACK was lost and must be retransmitted. Once
